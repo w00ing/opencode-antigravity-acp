@@ -22,17 +22,27 @@ function readTemplate(file: string): string | undefined {
       closeSync(fd)
     }
   } catch {
-    // Missing or unreadable configuration leaves the prompt unchanged.
+    // Missing or unreadable files are unavailable for selection.
   }
 }
 
+function selectTemplate(homeDir: string, agent?: string): string | undefined {
+  const override = process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE
+  if (override) return readTemplate(override)
+
+  const config = join(homeDir, ".config", "opencode")
+  if (agent && /^[a-zA-Z0-9_-]+$/.test(agent)) {
+    const specific = readTemplate(join(config, `antigravity-acp-preamble-${agent}.md`))
+    if (specific !== undefined) return specific
+  }
+  return readTemplate(join(config, "antigravity-acp-preamble.md"))
+}
+
 /** Read the optional owner preamble without forwarding filesystem errors. */
-export function readAcpPreamble(sessionID: string, directory: string, homeDir = homedir()): string | undefined {
+export function readAcpPreamble(sessionID: string, directory: string, homeDir = homedir(), agent?: string): string | undefined {
   if (process.env.ANTIGRAVITY_ACP_PREAMBLE === "off") return
 
-  const file = process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE
-    || join(homeDir, ".config", "opencode", "antigravity-acp-preamble.md")
-  const template = readTemplate(file)
+  const template = selectTemplate(homeDir, agent)
   if (template === undefined) return
 
   const rendered = template.replace(/\{\{(SESSION_ID|DIRECTORY)\}\}/g,

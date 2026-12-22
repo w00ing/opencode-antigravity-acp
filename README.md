@@ -152,7 +152,9 @@ Names take precedence over fallback kinds. Multi-edit cards map the first replac
 
 ## Optional preamble
 
-The zero-system-injection default is unchanged. To opt in, create `~/.config/opencode/antigravity-acp-preamble.md` under your home directory or point `ANTIGRAVITY_ACP_PREAMBLE_FILE` to another file. No preamble is sent unless the selected file exists, is readable, and renders to nonblank text. An override does not fall back to the default file. `ANTIGRAVITY_ACP_PREAMBLE=off` disables both paths.
+The zero-system-injection default is unchanged. To opt in, create `~/.config/opencode/antigravity-acp-preamble.md` for a shared preamble or `~/.config/opencode/antigravity-acp-preamble-<agent>.md` for a specific agent. For example, add `antigravity-acp-preamble-orchestrator.md` alongside the shared file to customize `orchestrator` while `lead` uses the shared file.
+
+`ANTIGRAVITY_ACP_PREAMBLE=off` disables all preambles. Otherwise, a nonempty `ANTIGRAVITY_ACP_PREAMBLE_FILE` selects only that path, with no fallback even if unreadable. Without an override, the bridge tries the agent file first for names matching `^[a-zA-Z0-9_-]+$`. It uses the shared file if the name is absent or invalid, or the agent file is missing, unreadable, or too large. A selected file that renders to blank text suppresses the preamble without falling back.
 
 The preamble is a separate text block at the start of the first prompt to a new ACP session, before any handoff history and the latest user message. It is not resent on follow-ups. The delivered marker is persisted per session once the first prompt settles (a failed first prompt retries with the preamble), so a plugin reload does not repeat an already-delivered preamble; a resumed session with no stored marker — including a warmed session reloaded before its first prompt — counts as delivered rather than injecting mid-conversation. The bridge substitutes `{{SESSION_ID}}` (the OpenCode session ID) and `{{DIRECTORY}}` (the session's working directory). It omits lines matching internal OpenCode control signatures, ignores files larger than 64 KiB, and caps the rendered text at 4,000 characters.
 
@@ -172,7 +174,7 @@ Set these in the environment of the process that loads the plugin.
 | :--- | :--- |
 | `ANTIGRAVITY_ACP_NATIVE_TOOLS` | On by default; `off` restores `acp_<name>` and raw inputs. |
 | `ANTIGRAVITY_ACP_PREAMBLE` | `off` disables the preamble, even if a file is configured. Otherwise a populated file is required. |
-| `ANTIGRAVITY_ACP_PREAMBLE_FILE` | Overrides `~/.config/opencode/antigravity-acp-preamble.md`. |
+| `ANTIGRAVITY_ACP_PREAMBLE_FILE` | A nonempty path overrides both agent and shared preambles, with no fallback. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS` | Only `1` enables logging. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE` | Overrides `antigravity-acp-toolcalls.jsonl` in the OS temporary directory. |
 

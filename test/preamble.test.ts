@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { Effect } from "effect"
 import type { AcpContentBlock, AcpProcess, AcpProcessOptions } from "../src/acp-client.js"
@@ -15,6 +15,7 @@ const sessionID = "oc-session"
 const directory = "/workspace/project"
 let home: string
 let preamblePath: string
+const agentPath = (agent: string) => join(dirname(preamblePath), `antigravity-acp-preamble-${agent}.md`)
 
 beforeEach(() => {
   previousSwitch = process.env.ANTIGRAVITY_ACP_PREAMBLE
@@ -69,15 +70,56 @@ test("ANTIGRAVITY_ACP_PREAMBLE=off disables a populated file", () => {
   expect(readAcpPreamble(sessionID, directory, home)).toBeUndefined()
 })
 
-test("the preamble file override takes precedence over the default, but not off", () => {
+test("selects a valid agent file and renders and sanitizes it instead of the default", () => {
   writeFileSync(preamblePath, "default")
+  writeFileSync(agentPath("Review_2-A"), "{{SESSION_ID}} @ {{DIRECTORY}}\ntools.opencode.session_move()\nDone")
+  expect(readAcpPreamble(sessionID, directory, home, "Review_2-A")).toBe(`${sessionID} @ ${directory}\nDone`)
+  expect(readAcpPreamble(sessionID, directory, home, "lead")).toBe("default")
+  expect(readAcpPreamble(sessionID, directory, home)).toBe("default")
+})
+
+test("invalid agent names never select an existing candidate, including traversal outside the config directory", () => {
+  writeFileSync(preamblePath, "default")
+  for (const agent of ["", "bad.name", "two words", "review@2", "nested/name", "x/../../escaped"]) {
+    const decoy = agentPath(agent)
+    mkdirSync(dirname(decoy), { recursive: true })
+    writeFileSync(decoy, "must not be read")
+    expect(readAcpPreamble(sessionID, directory, home, agent)).toBe("default")
+  }
+})
+
+test("unavailable agent files fall back, but readable blank or filtered files suppress the default", () => {
+  writeFileSync(preamblePath, "default")
+  mkdirSync(agentPath("directory"))
+  // A self-loop makes openSync fail even when tests run as root.
+  symlinkSync(agentPath("unreadable"), agentPath("unreadable"))
+  writeFileSync(agentPath("oversize"), "x".repeat(64 * 1024 + 1))
+  for (const agent of ["directory", "unreadable", "oversize", "missing"]) {
+    expect(readAcpPreamble(sessionID, directory, home, agent)).toBe("default")
+  }
+  for (const value of ["", " \n\t", "tools.opencode.session_move()"]) {
+    writeFileSync(agentPath("orchestrator"), value)
+    expect(readAcpPreamble(sessionID, directory, home, "orchestrator")).toBeUndefined()
+  }
+})
+
+test("a nonempty override excludes both candidates even when unavailable, but off wins", () => {
+  writeFileSync(preamblePath, "default")
+  writeFileSync(agentPath("orchestrator"), "agent")
+  const read = () => readAcpPreamble(sessionID, directory, home, "orchestrator")
+  process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE = ""
+  expect(read()).toBe("agent")
+  process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE = home
+  expect(read()).toBeUndefined()
   const override = join(home, "custom.md")
   process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE = override
-  expect(readAcpPreamble(sessionID, directory, home)).toBeUndefined()
+  expect(read()).toBeUndefined()
   writeFileSync(override, "custom for {{SESSION_ID}}")
-  expect(readAcpPreamble(sessionID, directory, home)).toBe(`custom for ${sessionID}`)
+  expect(read()).toBe(`custom for ${sessionID}`)
   process.env.ANTIGRAVITY_ACP_PREAMBLE = "off"
-  expect(readAcpPreamble(sessionID, directory, home)).toBeUndefined()
+  expect(read()).toBeUndefined()
+  delete process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE
+  expect(read()).toBeUndefined()
 })
 
 test("strips internal control lines after rendering placeholders", () => {
@@ -121,9 +163,9 @@ function mockBridge(onSetModel?: () => void, shared?: SharedBridgeState) {
   } as never, "/fallback", (id) => {
     if (bridge.getState(id).connected) warmInstalled.resolve()
   }, {
-    readPreamble: (id, cwd) => {
+    readPreamble: (id, cwd, _homeDir, agent) => {
       preambleReads.push(id)
-      return readAcpPreamble(id, cwd, home)
+      return readAcpPreamble(id, cwd, home, agent)
     },
     createProc: (options: AcpProcessOptions) => {
       const proc = {
@@ -173,6 +215,27 @@ function mockBridge(onSetModel?: () => void, shared?: SharedBridgeState) {
     }),
   }
 }
+
+test("a warmed bridge selects the snapshot agent at dispatch and reads its preamble only once", async () => {
+  writeFileSync(preamblePath, "default")
+  writeFileSync(agentPath("orchestrator"), "orchestrate {{SESSION_ID}}")
+  const { bridge, prompts, send, warmInstalled, preambleReads } = mockBridge()
+  try {
+    await bridge.setCodeMode(sessionID, false)
+    await bridge.warmSession(sessionID)
+    await warmInstalled
+    bridge.updateContextSnapshot(sessionID, { systemText: "", agent: "orchestrator", tools: {} })
+    await send([user("first")])
+    await send([user("second")])
+    expect(preambleReads).toEqual([sessionID])
+    expect(prompts).toEqual([
+      { id: "agy-1", blocks: [text(`orchestrate ${sessionID}`), text("first")] },
+      { id: "agy-1", blocks: [text("second")] },
+    ])
+  } finally {
+    await bridge.disposeAll()
+  }
+})
 
 test("prepends only once per session/new, including warmed sessions and handoffs", async () => {
   writeFileSync(preamblePath, "{{SESSION_ID}} @ {{DIRECTORY}}")

@@ -2864,7 +2864,7 @@ export class SessionBridgeManager {
           if (s.pendingPreambleSessionId === acpSessionId) {
             consumedPreambleSessionId = acpSessionId
             s.pendingPreambleSessionId = undefined
-            const preamble = bridge.readPreamble(s.sessionID, s.cwd)
+            const preamble = bridge.readPreamble(s.sessionID, s.cwd, undefined, s.contextSnapshot?.agent)
             if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
           }
           const pending = proc.prompt(acpSessionId, promptBlocks)
