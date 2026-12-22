@@ -244,7 +244,83 @@ describe("SessionBridgeManager native ACP tool results", () => {
     }
   })
 
-  async function streamToolUpdates(updates: readonly AcpSessionUpdate[]) {
+  test.each([
+    ["wrapper first", undefined],
+    ["HTTP first", undefined],
+    ["native tool open", { name: "read_file", rawInput: { Path: "/repo/a" } }],
+    ["other MCP open", {
+      name: "call_mcp_tool", title: "oc.subagent",
+      rawInput: { ServerName: "other", ToolName: "subagent", Arguments: { ServerName: "oc" } },
+    }],
+  ] as const)("dispatches subagent once before the oc wrapper completes (%s)", async (order, blocker) => {
+    const sessionID = "ses-oc-relay"
+    const headers = { "x-opencode-session-id": sessionID }
+    const args = { agent: "explore", prompt: "Find the entry point" }
+    const rawInput = { ServerName: "oc", ToolName: "subagent", Arguments: args }
+    const wrapper = { sessionUpdate: "tool_call", toolCallId: "wrapper", name: "call_mcp_tool", status: "in_progress", rawInput }
+    let send!: (update: AcpSessionUpdate) => void
+    let reply: unknown
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: ({ onUpdate }) => ({
+        isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-relay" }), setModel: async () => {},
+        setMode: async () => {}, notifyCancel: () => {}, dispose: async () => {},
+        prompt: async (sid: string) => {
+          send = (update) => onUpdate!(sid, update)
+          if (order !== "HTTP first") send(wrapper)
+          if (blocker) send({ sessionUpdate: "tool_call", toolCallId: "other", status: "in_progress", ...blocker })
+          const response = await fetch(bridge.mcpRelay.urlForSession(sessionID), {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${bridge.mcpRelay.token}` },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "subagent", arguments: args } }),
+          })
+          // Like agy, only report completion once the MCP request has returned.
+          reply = await response.json()
+          send({ sessionUpdate: "tool_call_update", toolCallId: "wrapper", status: "completed",
+            name: order === "HTTP first" ? "read_file" : undefined })
+          return { stopReason: "end_turn" }
+        },
+      } as any),
+    })
+    try {
+      bridge.updateContextSnapshot(sessionID, {
+        systemText: "", agent: "build", tools: { subagent: { description: "Delegate", input: {} } },
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const user = { role: "user", content: [{ type: "text", text: "Delegate" }] }
+      const { stream } = await lm.doStream({ prompt: [user], headers } as any)
+      const turn = (bridge as any).sessions.get(sessionID).activeTurn
+      await waitFor(() => turn.pendingMcpCalls.size === 1)
+      if (order === "HTTP first") send(wrapper)
+      await waitFor(() => !turn.flushTimer)
+      if (blocker) {
+        expect(turn.dispatchedCallIds.size).toBe(0)
+        send({ sessionUpdate: "tool_call_update", toolCallId: "other", status: "completed", rawOutput: "external" })
+      }
+      expect(turn.dispatchedCallIds.size).toBe(1)
+      const first = await readAllParts(stream)
+      expect(first.some((p) => (p.toolCallId ?? p.id) === "wrapper")).toBe(false)
+      const calls = first.filter((p) => p.type === "tool-call")
+      if (blocker) {
+        expect(calls.shift()).toMatchObject({ toolCallId: "other", providerExecuted: true })
+        expect(first.find((p) => p.type === "tool-result")).toMatchObject({ toolCallId: "other", result: "external" })
+      }
+      expect(calls).toHaveLength(1)
+      expect(calls[0]).toMatchObject({ toolName: "subagent", providerExecuted: false, input: JSON.stringify(args) })
+      expect(first.at(-1)?.finishReason?.unified).toBe("tool-calls")
+      const next = await readAllParts((await lm.doStream({
+        prompt: [user, { role: "tool", content: [{ type: "tool-result", toolCallId: calls[0].toolCallId,
+          toolName: "subagent", output: { type: "text", value: "src/index.ts" } }] }], headers,
+      } as any)).stream)
+      expect(reply).toMatchObject({ result: { content: [{ type: "text", text: "src/index.ts" }], isError: false } })
+      expect(next.some((p) => p.type.startsWith("tool-"))).toBe(false)
+      expect(next.at(-1)?.finishReason?.unified).toBe("stop")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  async function streamToolUpdates(updates: readonly AcpSessionUpdate[], codeModeEnabled = true) {
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: ({ onUpdate }) => ({
         isClosed: false,
@@ -262,6 +338,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
       } as any),
     })
     try {
+      if (!codeModeEnabled) await bridge.setCodeMode("ses-native-tools", false)
       const lm = bridge.createLanguageModel("gemini-4-neon")
       const { stream } = await lm.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "Check the tool result" }] }],
@@ -301,8 +378,18 @@ describe("SessionBridgeManager native ACP tool results", () => {
     const parts = await streamToolUpdates([
       { sessionUpdate: "tool_call", toolCallId: "relay", name: "mcp_oc_execute", kind: "execute" },
       { sessionUpdate: "tool_call_update", toolCallId: "relay", name: "run_command", status: "completed" },
+      { sessionUpdate: "tool_call", toolCallId: "generic", name: "call_mcp_tool", args: { ServerName: "oc", ToolName: "execute" } },
+      { sessionUpdate: "tool_call", toolCallId: "generic", name: "run_command", status: "completed" },
     ])
     expect(parts.filter((p) => ["tool-input-start", "tool-call", "tool-result"].includes(p.type))).toEqual([])
+  })
+
+  test("keeps an oc MCP call visible when the relay is disabled", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "external", name: "call_mcp_tool", status: "completed",
+        rawInput: { ServerName: "oc", ToolName: "subagent" } },
+    ], false)
+    expect(parts.find((p) => p.type === "tool-call")).toMatchObject({ toolCallId: "external", providerExecuted: true })
   })
 
   test("restores legacy display names and raw inputs with native tools off", async () => {

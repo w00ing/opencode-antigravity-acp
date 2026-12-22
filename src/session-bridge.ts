@@ -2307,15 +2307,22 @@ export class SessionBridgeManager {
       let displayName = turn.activeNativeTools.get(callId)
       if (displayName === undefined) {
         const name = String(update.name ?? update.kind ?? "tool")
-        // Relayed MCP calls already have their own OpenCode tool parts.
-        if (name.startsWith("mcp_oc_")) {
+        const rawInput = update.rawInput ?? update.args ?? {}
+        // agy 1.6 wraps relay calls in call_mcp_tool. Tracking the wrapper as
+        // native would block the very MCP dispatch it is waiting for.
+        const ocWrapper =
+          s.codeModeEnabled &&
+          name === "call_mcp_tool" &&
+          typeof rawInput === "object" &&
+          "ServerName" in rawInput && rawInput.ServerName === "oc" &&
+          "ToolName" in rawInput && typeof rawInput.ToolName === "string" && rawInput.ToolName.trim() !== ""
+        if (name.startsWith("mcp_oc_") || ocWrapper) {
           turn.relayedUpdateIds.add(callId)
           return
         }
         if (kind !== "tool_call") return
 
         this.closeOpenBlocks(turn)
-        const rawInput = update.rawInput ?? update.args ?? {}
         const { toolName, input } = mapNativeTool(name, update.kind, rawInput)
         displayName = toolName
         turn.activeNativeTools.set(callId, displayName)
