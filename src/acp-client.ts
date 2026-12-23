@@ -13,6 +13,22 @@ export class AgyNotFoundError extends Error {
   }
 }
 
+export class AcpTransportClosedError extends Error {
+  constructor(
+    readonly reason:
+      | "stdout_end"
+      | "stdout_close"
+      | "stdout_error"
+      | "stdin_close"
+      | "stdin_error"
+      | "stdin_write"
+      | "process_exit",
+  ) {
+    super("ACP transport closed")
+    this.name = "AcpTransportClosedError"
+  }
+}
+
 // Quota is recognised only from the structured ACP error (data.status), never from message text or a bare code.
 export function isStructuredQuotaError(err: unknown): boolean {
   const data = (err as { acpData?: unknown } | null | undefined)?.acpData
@@ -516,11 +532,13 @@ export class AcpProcess {
   private decoder = new StringDecoder("utf8")
   private stderrDecoder = new StringDecoder("utf8")
   private stderrLines: string[] = []
-  private closed = false
+  private closeError?: Error
+  private exited = false
   private exitNotified = false
   private binary: string
+  private readonly injected: boolean
 
-  constructor(private readonly options: AcpProcessOptions) {
+  constructor(private readonly options: AcpProcessOptions, child?: ChildProcessWithoutNullStreams) {
     const args = ["acp", "--stdio", "--process-per-session"]
     if (options.dangerouslySkipPermissions) {
       args.push("--dangerously-skip-permissions")
@@ -529,37 +547,32 @@ export class AcpProcess {
       if (dir) args.push("--add-dir", dir)
     }
 
-    const binary = options.binaryPath ?? resolveAgyBinary()
+    const binary = options.binaryPath ?? (child ? "agy" : resolveAgyBinary())
     this.binary = binary
-    this.proc = spawn(
-      binary,
-      args,
-      buildAgySpawnOptions(options),
-    ) as ChildProcessWithoutNullStreams
+    this.injected = child !== undefined
+    this.proc = child ?? (spawn(binary, args, buildAgySpawnOptions(options)) as ChildProcessWithoutNullStreams)
 
-    this.proc.stdin.on("error", (err) => {
-      this.closed = true
-      this.failAllPending(err)
-    })
-
-    this.proc.stdout.on("error", () => {})
-
+    this.proc.stdin.on("error", () => this.transportLost("stdin_error"))
+    this.proc.stdin.on("close", () => this.transportLost("stdin_close"))
+    this.proc.stdout.on("error", () => this.transportLost("stdout_error"))
+    this.proc.stdout.on("end", () => this.transportLost("stdout_end"))
+    this.proc.stdout.on("close", () => this.transportLost("stdout_close"))
     this.proc.stderr.on("error", () => {})
 
     this.proc.stdout.on("data", (chunk: Buffer) => {
+      if (this.closeError) return
       this.buffer += this.decoder.write(chunk)
       if (this.buffer.length > MAX_STDOUT_BUFFER_BYTES) {
         this.buffer = ""
-        this.failAllPending(
+        void this.retire(
           new Error(
             `ACP stdout buffer overflow: exceeded ${MAX_STDOUT_BUFFER_BYTES} bytes; agy output too large, killing process`,
           ),
         )
-        this.killImmediate()
         return
       }
       let nl: number
-      while ((nl = this.buffer.indexOf("\n")) !== -1) {
+      while (!this.closeError && (nl = this.buffer.indexOf("\n")) !== -1) {
         const line = this.buffer.slice(0, nl).trim()
         this.buffer = this.buffer.slice(nl + 1)
         if (line.length > 0) this.handleLine(line)
@@ -576,59 +589,71 @@ export class AcpProcess {
     })
 
     this.proc.on("error", (err) => {
-      this.closed = true
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-        this.failAllPending(new AgyNotFoundError(binary))
-        return
+        this.close(new AgyNotFoundError(binary))
+      } else if (!this.injected && this.proc.pid === undefined) {
+        this.close(err)
+      } else {
+        this.transportLost("process_exit")
       }
-      this.failAllPending(err)
     })
 
-    this.proc.on("exit", (code, signal) => {
-      this.closed = true
-      const tail = this.stderrLines.join("\n")
-      this.failAllPending(
-        new Error(
-          `agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`,
-        ),
-      )
-      this.notifyExit(code, signal, tail)
-    })
-
-    this.proc.on("close", (code, signal) => {
-      this.closed = true
-      const tail = this.stderrLines.join("\n")
-      this.failAllPending(
-        new Error(
-          `agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`,
-        ),
-      )
-      this.notifyExit(code, signal, tail)
-    })
+    this.proc.on("exit", (code, signal) => this.drainExit(code, signal))
+    this.proc.on("close", (code, signal) => this.finishExit(code, signal))
   }
 
   get isClosed(): boolean {
-    return this.closed
+    return this.exited || !!this.closeError
   }
 
-  private notifyExit(
-    code: number | null,
-    signal: NodeJS.Signals | null,
-    tail: string,
-  ): void {
+  private drainExit(code: number | null, signal: NodeJS.Signals | null): void {
+    if (this.exited) return
+    // Node can deliver the last stdout reply after exit. Stop accepting writes
+    // now, but give queued reads a turn even if inherited pipes never close.
+    this.exited = true
+    setImmediate(() => this.finishExit(code, signal))
+  }
+
+  private finishExit(code: number | null, signal: NodeJS.Signals | null): void {
     if (this.exitNotified) return
+    this.exited = true
     this.exitNotified = true
-    this.options.onExit?.(code, signal, tail)
+    if (!this.closeError) {
+      this.close(new AcpTransportClosedError("process_exit"))
+      this.destroyStreams()
+    }
+    const tail = this.stderrLines.join("\n")
+    queueMicrotask(() => this.options.onExit?.(code, signal, tail))
+  }
+
+  private transportLost(reason: AcpTransportClosedError["reason"]): void {
+    if (this.isClosed) return
+    // A failed spawn may have unusable pipes before Node delivers ENOENT.
+    if (!this.injected && this.proc.pid === undefined) {
+      this.close(new AgyNotFoundError(this.binary))
+      return
+    }
+    if (this.hasExited) {
+      this.drainExit(this.proc.exitCode, this.proc.signalCode)
+      return
+    }
+    void this.retire(new AcpTransportClosedError(reason))
+  }
+
+  private get hasExited(): boolean {
+    return this.exited || this.proc.exitCode !== null || this.proc.signalCode !== null
   }
 
   private signalProcess(sig: NodeJS.Signals): void {
+    if (this.hasExited) return
     const pid = this.proc.pid
-    if (pid === undefined) {
+    if (this.injected) {
       try {
         this.proc.kill(sig)
       } catch {}
       return
     }
+    if (pid === undefined || pid <= 1) return
     if (process.platform === "win32") {
       if (sig === "SIGKILL") {
         try {
@@ -661,7 +686,14 @@ export class AcpProcess {
     }
   }
 
-  private failAllPending(err: Error): void {
+  private close(err: Error): void {
+    if (this.closeError) return
+    this.closeError = err
+    // A complete final JSON response may be missing only the newline.
+    if (err instanceof AcpTransportClosedError && this.pending.size && this.buffer.trim()) {
+      this.handleLine(this.buffer, true)
+    }
+    this.buffer = ""
     for (const [id, entry] of this.pending) {
       if (entry.timer) clearTimeout(entry.timer)
       if (entry.signal && entry.onAbort) {
@@ -674,16 +706,18 @@ export class AcpProcess {
     }
   }
 
-  private handleLine(line: string): void {
+  private handleLine(line: string, final = false): void {
     let msg: any
     try {
       msg = JSON.parse(line)
     } catch {
+      if (final) return
       this.options.onLog?.("warn", "Ignoring malformed ACP JSON line", {
         line: line.slice(0, 500),
       })
       return
     }
+    if (final && (msg?.id == null || msg.method !== undefined || (msg.result === undefined && !msg.error))) return
 
     // Response to an outbound request
     if (msg.id !== undefined && msg.method === undefined) {
@@ -785,29 +819,33 @@ export class AcpProcess {
   }
 
   private write(payload: unknown): boolean {
-    if (
-      this.closed ||
-      this.proc.exitCode !== null ||
-      this.proc.signalCode !== null ||
-      !this.proc.stdin.writable ||
-      (this.proc.stdin as unknown as { destroyed?: boolean }).destroyed
-    ) {
+    if (this.isClosed) return false
+    if (this.hasExited || !this.proc.stdin.writable || this.proc.stdin.destroyed) {
+      this.transportLost("stdin_write")
+      return false
+    }
+    let line: string
+    try {
+      line = `${JSON.stringify(payload)}\n`
+    } catch {
       return false
     }
     try {
-      let ok = true
-      this.proc.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
-        if (err) ok = false
+      // A false return is backpressure, not failure. The callback can fail
+      // asynchronously without a corresponding stream error.
+      this.proc.stdin.write(line, (err) => {
+        if (err) this.transportLost("stdin_write")
       })
-      return ok
+      return !this.isClosed
     } catch {
+      this.transportLost("stdin_write")
       return false
     }
   }
 
   request<T = any>(method: string, params: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<T> {
-    if (this.closed) {
-      return Promise.reject(new Error(`Cannot call ${method}: agy acp process is closed`))
+    if (this.isClosed) {
+      return Promise.reject(this.closeError ?? new AcpTransportClosedError("process_exit"))
     }
     if (signal?.aborted) {
       return Promise.reject(
@@ -857,14 +895,9 @@ export class AcpProcess {
         } catch {}
       }
       const ok = this.write({ jsonrpc: "2.0", id, method, params })
-      if (!ok) {
+      if (!ok && !this.isClosed && this.pending.delete(id)) {
         cleanup()
-        this.pending.delete(id)
-        if (this.proc.pid === undefined) {
-          reject(new AgyNotFoundError(this.binary))
-        } else {
-          reject(new Error(`Cannot write ${method}: agy acp pipe is closed`))
-        }
+        reject(new Error(`Cannot serialize ACP request ${method}`))
       }
     })
   }
@@ -978,60 +1011,48 @@ export class AcpProcess {
   }
 
   killImmediate(): void {
-    if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
-      this.closed = true
-      this.failAllPending(new Error("AcpProcess halted immediately"))
-      this.destroyStreams()
-      return
-    }
-    if (this.closed) return
-    this.closed = true
-    this.failAllPending(new Error("AcpProcess halted immediately"))
-    this.signalProcess("SIGTERM")
-    const timer = setTimeout(() => {
-      this.signalProcess("SIGKILL")
-    }, 500)
-    timer.unref?.()
-    this.proc.once("exit", () => {
-      clearTimeout(timer)
-      this.destroyStreams()
-    })
+    void this.retire(new Error("AcpProcess halted immediately"))
   }
 
   closeSession(sessionId: string): Promise<any> {
     return this.request("session/close", { sessionId }, 5_000).catch(() => undefined)
   }
 
-  async dispose(): Promise<void> {
-    if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
-      this.closed = true
-      this.failAllPending(new Error("AcpProcess disposed"))
+  dispose(): Promise<void> {
+    return this.retire(new Error("AcpProcess disposed"), true)
+  }
+
+  private async retire(err: Error, graceful = false): Promise<void> {
+    if (this.isClosed) return
+    this.close(err)
+    if (this.hasExited) {
       this.destroyStreams()
       return
     }
-    if (this.closed) return
-    this.closed = true
-    this.failAllPending(new Error("AcpProcess disposed"))
-    try {
-      this.proc.stdin.end()
-    } catch {}
-    this.signalProcess("SIGTERM")
     await new Promise<void>((resolve) => {
       let settled = false
       const done = () => {
         if (settled) return
         settled = true
         clearTimeout(timer)
+        this.proc.off("exit", done)
+        this.proc.off("close", done)
         this.destroyStreams()
         resolve()
       }
       const timer = setTimeout(() => {
         this.signalProcess("SIGKILL")
         done()
-      }, 1_500)
+      }, graceful ? 1_500 : 500)
       timer.unref?.()
       this.proc.once("exit", done)
-      this.proc.once("close", done as (...args: any[]) => void)
+      this.proc.once("close", done)
+      if (graceful) {
+        try {
+          this.proc.stdin.end()
+        } catch {}
+      }
+      this.signalProcess("SIGTERM")
     })
   }
 }

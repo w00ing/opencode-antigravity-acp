@@ -138,6 +138,55 @@ describe("buildAgySpawnOptions", () => {
 })
 
 describe("McpRelayServer", () => {
+  test("scopes discovery guidance to sessions offering exact execute", async () => {
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
+    const relay = bridge.mcpRelay
+    type Tool = import("../src/mcp-relay.js").McpToolDescriptor
+    type Discovery = { initialize: { instructions?: string }; "tools/list": { tools: Tool[] } }
+    async function post<M extends keyof Discovery>(session: string, method: M) {
+      const response = await fetch(relay.urlForSession(session), {
+        method: "POST", signal: AbortSignal.timeout(1500),
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${relay.token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: {} }),
+      })
+      expect(response.status).toBe(200)
+      return (await response.json() as { result: Discovery[M] }).result
+    }
+
+    try {
+      const input = { type: "object", properties: { code: { type: "string" } }, required: ["code"] }
+      const execute = { description: "Run sample code.\nsession_move", input }
+      const preview = { description: "Preview a sample.", input: { type: "object", properties: {} } }
+      const context = { systemText: "", agent: "build" }
+      bridge.updateContextSnapshot("code", { ...context, tools: { execute_preview: preview, execute } })
+      bridge.updateContextSnapshot("plain", { ...context, tools: { execute_preview: preview } })
+      await relay.start()
+      const { instructions = "" } = await post("code", "initialize")
+      const { tools } = await post("code", "tools/list")
+      expect((await post("plain", "initialize")).instructions ?? "").not.toMatch(/\b(?:execute|search)\b/i)
+      const expected = { name: "execute_preview", description: preview.description, inputSchema: preview.input }
+      expect((await post("plain", "tools/list")).tools).toEqual([expected])
+      expect(tools.find((t) => t.name === "execute_preview")).toEqual(expected)
+
+      const tool = tools.find((t) => t.name === "execute")
+      expect(tool?.inputSchema).toEqual(input)
+      expect(tool?.description).toContain("Run sample code.")
+      for (const text of [instructions, tool?.description ?? ""]) {
+        expect(text).not.toMatch(UNSAFE_INTERNAL_SIGNATURE)
+        expect(text).toMatch(/connected OpenCode MCP/i)
+        const examples = text.replace(/\s*([{},:])\s*/g, "$1")
+        const search = examples.indexOf('return search({namespace:"<server>",query:"<method>"})')
+        expect(search).toBeGreaterThanOrEqual(0)
+        expect(examples.indexOf('return await tools["<server>"]["<method>"](...)')).toBeGreaterThan(search)
+        expect(text).toMatch(/\bblocker\b/i)
+        expect(text).toMatch(/\b(?:never|not|don't|no)\b[^.]*\bbypass\b/i)
+        expect(text).toMatch(/\b(?:no|not|never|doesn't)\b[^.]*\b(?:permission|authorization)/i)
+      }
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("supports start -> stop -> start, concurrent stop, auth, and tool scrubbing", async () => {
     const relay = new McpRelayServer({
       getTools: () => [
@@ -244,20 +293,56 @@ describe("SessionBridgeManager native ACP tool results", () => {
     }
   })
 
-  test.each([
-    ["wrapper first", undefined],
-    ["HTTP first", undefined],
-    ["native tool open", { name: "read_file", rawInput: { Path: "/repo/a" } }],
-    ["other MCP open", {
+  const pendingWrapper = { sessionUpdate: "tool_call", toolCallId: "wrapper", name: "call_mcp_tool", status: "pending" }
+  const wrapperUpdate = { sessionUpdate: "tool_call_update", toolCallId: "wrapper" }
+  const ocExecute = { ServerName: "oc", ToolName: "execute" }
+  const identify = { ...wrapperUpdate, rawInput: ocExecute }
+  const nativeBlocker = { name: "read_file", rawInput: { Path: "/repo/a" } }
+  const relayCases: ["subagent" | "execute", string, {
+    blocker?: Partial<AcpSessionUpdate>
+    beforeRequest?: AcpSessionUpdate[]
+    queued?: AcpSessionUpdate
+    afterFlush?: AcpSessionUpdate
+  }][] = [
+    ["subagent", "wrapper first", {}],
+    ["subagent", "HTTP first", {}],
+    ["subagent", "native tool open", { blocker: nativeBlocker }],
+    ["subagent", "other MCP open", { blocker: {
       name: "call_mcp_tool", title: "oc.subagent",
       rawInput: { ServerName: "other", ToolName: "subagent", Arguments: { ServerName: "oc" } },
+    } }],
+    ["execute", "rawInput before HTTP", { beforeRequest: [identify] }],
+    ["execute", "args while HTTP queued", { queued: { ...wrapperUpdate, args: ocExecute } }],
+    ["execute", "rawInput after blocked flush", { afterFlush: identify }],
+    ["execute", "split rawInput after blocked flush", {
+      beforeRequest: [
+        { ...wrapperUpdate, title: "oc.execute", rawInput: { ServerName: "oc", Arguments: ocExecute } },
+        { ...wrapperUpdate, status: "in_progress" },
+        { ...wrapperUpdate, rawInput: null },
+      ],
+      afterFlush: { ...wrapperUpdate, rawInput: { ToolName: "execute" } },
     }],
-  ] as const)("dispatches subagent once before the oc wrapper completes (%s)", async (order, blocker) => {
+    ["execute", "split args after blocked flush", {
+      beforeRequest: [{ ...wrapperUpdate, args: { ToolName: "execute" } }, { ...wrapperUpdate, args: null }],
+      afterFlush: { ...wrapperUpdate, args: { ServerName: "oc", ToolName: null } },
+    }],
+    ["execute", "late identification with native tool open", { blocker: nativeBlocker, afterFlush: identify }],
+    ["execute", "known external MCP stays hosted despite conflicting input", {
+      blocker: { name: "call_mcp_tool", title: "oc.execute" },
+      beforeRequest: [identify, {
+        ...wrapperUpdate, toolCallId: "other", rawInput: { ServerName: "other", ToolName: "execute", Arguments: ocExecute },
+      }],
+      afterFlush: { ...identify, toolCallId: "other" },
+    }],
+  ]
+  test.each(relayCases)("dispatches %s once before the oc wrapper completes (%s)", async (toolName, order, steps) => {
+    const { blocker, beforeRequest, queued, afterFlush } = steps
     const sessionID = "ses-oc-relay"
     const headers = { "x-opencode-session-id": sessionID }
-    const args = { agent: "explore", prompt: "Find the entry point" }
-    const rawInput = { ServerName: "oc", ToolName: "subagent", Arguments: args }
-    const wrapper = { sessionUpdate: "tool_call", toolCallId: "wrapper", name: "call_mcp_tool", status: "in_progress", rawInput }
+    const args = toolName === "execute" ? { code: "fixture" } : { agent: "explore", prompt: "Find the entry point" }
+    const description = toolName === "execute" ? "Execute" : "Delegate"
+    const rawInput = { ServerName: "oc", ToolName: toolName, Arguments: args }
+    const wrapper = toolName === "execute" ? pendingWrapper : { ...pendingWrapper, status: "in_progress", rawInput }
     let send!: (update: AcpSessionUpdate) => void
     let reply: unknown
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
@@ -269,10 +354,11 @@ describe("SessionBridgeManager native ACP tool results", () => {
           send = (update) => onUpdate!(sid, update)
           if (order !== "HTTP first") send(wrapper)
           if (blocker) send({ sessionUpdate: "tool_call", toolCallId: "other", status: "in_progress", ...blocker })
+          for (const update of beforeRequest ?? []) send(update)
           const response = await fetch(bridge.mcpRelay.urlForSession(sessionID), {
             method: "POST",
             headers: { "Content-Type": "application/json", Authorization: `Bearer ${bridge.mcpRelay.token}` },
-            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "subagent", arguments: args } }),
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: toolName, arguments: args } }),
           })
           // Like agy, only report completion once the MCP request has returned.
           reply = await response.json()
@@ -284,15 +370,21 @@ describe("SessionBridgeManager native ACP tool results", () => {
     })
     try {
       bridge.updateContextSnapshot(sessionID, {
-        systemText: "", agent: "build", tools: { subagent: { description: "Delegate", input: {} } },
+        systemText: "", agent: "build", tools: { [toolName]: { description, input: {} } },
       })
       const lm = bridge.createLanguageModel("gemini-4-neon")
-      const user = { role: "user", content: [{ type: "text", text: "Delegate" }] }
+      const user = { role: "user", content: [{ type: "text", text: description }] }
       const { stream } = await lm.doStream({ prompt: [user], headers } as any)
       const turn = (bridge as any).sessions.get(sessionID).activeTurn
-      await waitFor(() => turn.pendingMcpCalls.size === 1)
+      await waitFor(() => turn.pendingMcpCalls.size === 1, 1500)
       if (order === "HTTP first") send(wrapper)
-      await waitFor(() => !turn.flushTimer)
+      if (queued) send(queued)
+      await waitFor(() => !turn.flushTimer, 1500)
+      if (afterFlush) {
+        // The original 60 ms batch has already tried and failed to dispatch.
+        expect(turn.dispatchedCallIds.size).toBe(0)
+        send(afterFlush)
+      }
       if (blocker) {
         expect(turn.dispatchedCallIds.size).toBe(0)
         send({ sessionUpdate: "tool_call_update", toolCallId: "other", status: "completed", rawOutput: "external" })
@@ -303,14 +395,15 @@ describe("SessionBridgeManager native ACP tool results", () => {
       const calls = first.filter((p) => p.type === "tool-call")
       if (blocker) {
         expect(calls.shift()).toMatchObject({ toolCallId: "other", providerExecuted: true })
-        expect(first.find((p) => p.type === "tool-result")).toMatchObject({ toolCallId: "other", result: "external" })
       }
+      expect(first.filter((p) => p.type === "tool-result").map((p) => [p.toolCallId, p.result, p.isError]))
+        .toEqual(blocker ? [["other", "external", false]] : [])
       expect(calls).toHaveLength(1)
-      expect(calls[0]).toMatchObject({ toolName: "subagent", providerExecuted: false, input: JSON.stringify(args) })
+      expect(calls[0]).toMatchObject({ toolName, providerExecuted: false, input: JSON.stringify(args) })
       expect(first.at(-1)?.finishReason?.unified).toBe("tool-calls")
       const next = await readAllParts((await lm.doStream({
         prompt: [user, { role: "tool", content: [{ type: "tool-result", toolCallId: calls[0].toolCallId,
-          toolName: "subagent", output: { type: "text", value: "src/index.ts" } }] }], headers,
+          toolName, output: { type: "text", value: "src/index.ts" } }] }], headers,
       } as any)).stream)
       expect(reply).toMatchObject({ result: { content: [{ type: "text", text: "src/index.ts" }], isError: false } })
       expect(next.some((p) => p.type.startsWith("tool-"))).toBe(false)
@@ -390,6 +483,22 @@ describe("SessionBridgeManager native ACP tool results", () => {
         rawInput: { ServerName: "oc", ToolName: "subagent" } },
     ], false)
     expect(parts.find((p) => p.type === "tool-call")).toMatchObject({ toolCallId: "external", providerExecuted: true })
+  })
+
+  const completedWrapper = { ...wrapperUpdate, status: "completed", rawOutput: "hosted result" }
+  test.each([
+    ["missing input through completion", true, [completedWrapper], { result: "hosted result", isError: false }],
+    ["missing input through end_turn", true, [], { result: { status: "unknown" }, isError: true }],
+    ["late oc input in Pure ACP", false, [identify, completedWrapper], { result: "hosted result", isError: false }],
+  ] as const)("keeps the pending MCP wrapper hosted (%s)", async (_, codeMode, updates, expected) => {
+    const parts = await streamToolUpdates([pendingWrapper, ...updates], codeMode)
+    const calls = parts.filter((p) => p.type === "tool-call")
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ toolCallId: "wrapper", toolName: "acp_call_mcp_tool", providerExecuted: true })
+    const results = parts.filter((p) => p.type === "tool-result")
+    expect(results).toHaveLength(1)
+    expect(results[0]).toMatchObject({ toolCallId: "wrapper", toolName: "acp_call_mcp_tool", ...expected })
+    expect(parts.at(-1)?.finishReason?.unified).toBe("stop")
   })
 
   test("restores legacy display names and raw inputs with native tools off", async () => {

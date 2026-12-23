@@ -2,6 +2,9 @@ import http from "node:http"
 import crypto from "node:crypto"
 import { stripUnsafeInternalLines } from "./history-sanitizer.js"
 
+export const EXECUTE_DISCOVERY_GUIDANCE =
+  'Use connected OpenCode MCP tools first, not bundled CLIs, skills, or extra logins. In Code Mode `execute`, run `return search({namespace:"<server>", query:"<method>"})`. In another `execute`, use only the exact returned path and signature (template: `return await tools["<server>"]["<method>"](...)`). Discovery grants no permissions. If a tool is unavailable, search finds no match, or access is denied, report the blocker; never bypass it.'
+
 export interface McpToolDescriptor {
   readonly name: string
   readonly description: string
@@ -235,6 +238,7 @@ export class McpRelayServer {
       if (method === "server/discover" || method === "ping") {
         result = {}
       } else if (method === "initialize") {
+        const tools = this.handlers.getTools(sessionID)
         result = {
           protocolVersion: params.protocolVersion ?? "2025-03-26",
           capabilities: { tools: { listChanged: true } },
@@ -243,8 +247,15 @@ export class McpRelayServer {
             title: "OpenCode Code Mode & Tool Relay",
             version: "0.2.2",
           },
-          instructions:
-            "OpenCode Code Mode & workspace tool relay. Use `execute` to run JavaScript in OpenCode Code Mode (`tools.<namespace>.<tool>(...)` and `search(...)` for hidden MCP/workspace namespaces), and `subagent` to launch OpenCode subagents (agents: `explore`, `general`, `build`, `plan`; optional `model` as `<provider>/<modelID>`).",
+          instructions: [
+            "OpenCode Code Mode & workspace tool relay.",
+            tools.some((tool) => tool.name === "execute")
+              ? EXECUTE_DISCOVERY_GUIDANCE
+              : "If a required tool is unavailable or access is denied, report the blocker; never bypass it.",
+            tools.some((tool) => tool.name === "subagent")
+              ? "Use `subagent` to launch OpenCode subagents (agents: `explore`, `general`, `build`, `plan`; optional `model` as `<provider>/<modelID>`)."
+              : "",
+          ].filter(Boolean).join(" "),
         }
       } else if (method === "tools/list") {
         const tools = this.handlers.getTools(sessionID).map((t) => ({
