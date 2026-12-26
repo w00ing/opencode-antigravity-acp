@@ -184,12 +184,30 @@ export class AcpSessionConfig {
     this.modes = syncLegacy(this.modes, setup.modes, "modes", "availableModes", "id", "currentModeId", true)
   }
 
-  /** Replace the complete `configOptions` array advertised by the agent; older stamped snapshots are ignored. */
-  update(options: unknown): void {
+  // Only the effective selection affects a parked prompt. Labels, ordering
+  // and other choices can change without changing what the agent is using.
+  // Never treat two unverifiable selections as evidence of a no-op.
+  private selectionKey(): string | undefined {
+    const model = this.find("model")
+    const effort = this.find("thought_level")
+    const mode = this.find("mode")
+    if (this.configMalformed || this.modeConflict() || this.modes.current === "" ||
+        (this.hasModelOption && !model) || (this.hasThoughtOption && !effort) ||
+        (this.hasModeOption && !mode) || this.options.some(o => !has(o, o.currentValue))) return
+    return JSON.stringify([
+      model?.currentValue, effort?.currentValue, mode?.currentValue ?? this.modes.current,
+      this.models.current === model?.currentValue ? undefined : this.models.current,
+    ])
+  }
+
+  /** Replace the complete options, reporting whether the effective selection may have changed. */
+  update(options: unknown): boolean {
     if (!Array.isArray(options) || options.some((entry) => !rec(entry))) throw new Error(E.update)
     const incoming = receiptOf(options)
-    if (this.receipt !== undefined && (incoming === undefined || incoming < this.receipt)) return
+    if (this.receipt !== undefined && (incoming === undefined || incoming < this.receipt)) return false
+    const before = this.selectionKey()
     this.install(options, incoming)
+    return before === undefined || before !== this.selectionKey()
   }
 
   async applyModel(
@@ -261,10 +279,12 @@ export class AcpSessionConfig {
   }
 
   /** Apply an ACP `current_mode_update`; invalidates cached mode and fails closed if unknown/malformed. */
-  updateMode(modeId: unknown): void {
+  updateMode(modeId: unknown): boolean {
+    const before = this.selectionKey()
     this.modeEpoch++
     this.notifiedMode = isMode(modeId) ? modeId : ""
     this.applyObservedMode(modeId)
+    return before === undefined || before !== this.selectionKey()
   }
 
   /** Verify the authoritative mode without guessing for metadata-free legacy sessions. */

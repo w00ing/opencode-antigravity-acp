@@ -40,8 +40,20 @@ import {
   hasUnseenNonAcpAssistantHistory,
   isLocalStatusMessage,
   isSyntheticRestartAfterError,
+  stripUnsafeInternalLines,
+  UNSAFE_INTERNAL_SIGNATURE,
 } from "./history-sanitizer.js"
-import { EXECUTE_DISCOVERY_GUIDANCE, McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
+import { verifyHarnessProfile, HARNESS_PROFILE_ID, harnessProfileId } from "./harness-profile.js"
+import {
+  EXECUTE_DISCOVERY_GUIDANCE,
+  McpRelayServer,
+  UnsupportedToolSchema,
+  mcpSchemaSafe,
+  normalizeMcpInputSchema,
+  subagentGuidance,
+  type McpCallToolResult,
+  type McpToolDescriptor,
+} from "./mcp-relay.js"
 import { mapNativeTool } from "./native-tool-map.js"
 import { readAcpPreamble } from "./preamble.js"
 import { Steering } from "./steering.js"
@@ -62,6 +74,12 @@ type Delivery = NonNullable<ReturnType<Steering["delivery"]>>
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
 class AcpPreflightError extends Error {}
+
+const TOOL_UNAVAILABLE = "This OpenCode tool is not available for the current step."
+const HARNESS_ANOMALY = "Antigravity harness: unexpected or unverified tool activity. Native tool permissions are blocked."
+const HARNESS_CONTEXT_FAILED = "Could not verify the OpenCode agent for this request. Your prompt was not sent."
+const PROJECT_CHANGED = "The OpenCode project changed. Use /agy-reset before sending to the new project."
+const OC_PREFIX = "mcp_oc_"
 
 const SELECTION_DIAGNOSTICS = [
   "ACP thought level is not available for this model.",
@@ -132,9 +150,10 @@ function isConfigUpdate(update: AcpSessionUpdate): boolean {
   return update.sessionUpdate === "config_option_update" || update.sessionUpdate === "current_mode_update"
 }
 
-function applyConfigUpdate(config: AcpSessionConfig, update: AcpSessionUpdate): void {
-  if (update.sessionUpdate === "current_mode_update") config.updateMode(update.currentModeId)
-  else config.update(update.configOptions)
+function applyConfigUpdate(config: AcpSessionConfig, update: AcpSessionUpdate): boolean {
+  return update.sessionUpdate === "current_mode_update"
+    ? config.updateMode(update.currentModeId)
+    : config.update(update.configOptions)
 }
 
 class PluginDisposedError extends Error {
@@ -165,22 +184,6 @@ class SetupSupersededError extends Error {
   }
 }
 
-const NATIVE_SHADOWED_TOOLS = new Set([
-  "read",
-  "write",
-  "edit",
-  "multiedit",
-  "apply_patch",
-  "bash",
-  "shell",
-  "grep",
-  "glob",
-  "ls",
-  "list",
-  // agy's own ask_question is bridged to this tool, so don't offer it twice.
-  OPENCODE_QUESTION_TOOL,
-])
-
 export interface SessionContextSnapshot {
   readonly systemText: string
   readonly agent: string
@@ -188,6 +191,7 @@ export interface SessionContextSnapshot {
   readonly tools: Record<string, { readonly description: string; readonly input: any }>
   readonly mcpSafeToOriginal: Map<string, string>
   readonly mcpDescriptors: McpToolDescriptor[]
+  readonly unavailableSchemas?: readonly string[]
 }
 
 export interface SessionPublicState {
@@ -217,6 +221,7 @@ interface PendingMcpCall {
   readonly resolve: (res: McpCallToolResult) => void
   abortCleanup?: () => void
   readonly userQuestion?: boolean
+  readonly elicitationId?: string
   /** agy's own pending ask_question call, closed when the question is shown. */
   readonly nativeToolCallId?: string
   /**
@@ -240,7 +245,28 @@ interface NativeToolStart extends ToolProgress {
   readonly rawInput: unknown
 }
 
+interface HarnessProvision {
+  readonly proc: AcpProcess
+  readonly requestIds: Set<string | number>
+  readonly context: string
+  readonly signature: string
+  readonly names: ReadonlyMap<string, string>
+  readonly descriptors: McpToolDescriptor[]
+  listed: boolean
+}
+
+interface HarnessTurn {
+  readonly provision: HarnessProvision
+  available: (name: string) => boolean
+  // Null tombstones prevent a conflicting or malformed ID from reviving.
+  readonly observations: Map<string, { name: string; used: boolean; terminal: boolean } | null>
+  readonly called: Map<string, number>
+  warned?: boolean
+}
+
 interface ActiveTurn {
+  readonly harness?: HarnessTurn
+  usageMetadata?: LanguageModelV3Usage["raw"]
   readonly proc: AcpProcess
   readonly acpSessionId: string
   readonly generation: number
@@ -263,11 +289,8 @@ interface ActiveTurn {
   openReasoningId?: string
   partSeq: number
   readonly activeNativeTools: Map<string, ToolProgress & { name: string }>
-  /** Block ordinary dispatch until identified, but never match these as native questions. */
-  wrapperCandidates?: Map<string, NativeToolStart & { rawInput: Record<string, unknown> }>
   /** Retain native IDs through the turn to ignore duplicate starts and locate ask_question by text. */
   nativeToolText?: Map<string, string>
-  readonly relayedUpdateIds: Set<string>
   questionProgressIds?: Set<string>
   /** Cancels in-flight interactive permission assertions when the turn ends. */
   pendingPermissionCancels?: Set<() => void>
@@ -290,6 +313,7 @@ interface ActiveTurn {
 /** One barrier covers the main prompt and all overlapping steering RPCs and writes. */
 interface PromptOwner {
   readonly turn: ActiveTurn
+  harnessStep?: object
   readonly proc: AcpProcess
   readonly acpSessionId: string
   readonly generation: number
@@ -308,12 +332,15 @@ interface BridgeSession {
   cwd: string
   mode: AcpMode
   codeModeEnabled: boolean
+  /** Identity of the installed process and any retained in-memory resume ID. */
+  profile?: string
   acpSessionId?: string
   /** Resume-only ID after retiring a wedged cancellation, never a live binding. */
   cancelledResumeId?: string
   proc?: AcpProcess
   /** Opaque identity for one MCP provisioning, not a credential. */
-  relayOwner?: object
+  relayOwner?: { readonly provision: HarnessProvision }
+  hostToolSeq?: number
   config?: AcpSessionConfig
   lastDispatchedModel?: string
   firstUpdateMs?: number
@@ -389,12 +416,6 @@ interface BridgeSession {
   acpToolsSignature?: string
 }
 
-interface WarmSpare {
-  proc: AcpProcess
-  cwd: string
-  holder: { owner?: BridgeSession }
-}
-
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
 const HANDOFF_STORAGE_KEY_PREFIX = "antigravity-acp:handoff:"
@@ -440,8 +461,8 @@ class AcpRefreshFailedError extends Error {
 
 /**
  * Upper bound on idle pre-warmed sessions. Clicking across many sessions must
- * not accumulate unbounded `agy acp` children; the LRU victim is torn down via
- * resetSession (never a session with an active turn or an in-flight start).
+ * not accumulate unbounded `agy acp` children. Evict only idle processes,
+ * retaining the stored conversation for resume.
  */
 const MAX_IDLE_WARMED_SESSIONS = 2
 
@@ -628,6 +649,7 @@ function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
 function buildUsage(
   raw?: AcpPromptResult["usage"],
   activeContextUsed?: number,
+  metadata?: LanguageModelV3Usage["raw"],
 ): LanguageModelV3Usage {
   const r = raw as (NonNullable<AcpPromptResult["usage"]> & Record<string, unknown>) | undefined
   const asNum = (v: unknown): number | undefined =>
@@ -665,6 +687,7 @@ function buildUsage(
   const text =
     outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined
   return {
+    ...(metadata ? { raw: metadata } : {}),
     inputTokens: {
       total: inputTotal,
       noCache,
@@ -691,10 +714,10 @@ function sanitizeMcpToolName(name: string, used: Set<string>): string {
   return candidate
 }
 
-function enrichMcpToolDescription(toolName: string, rawDescription: string): string {
+function enrichMcpToolDescription(toolName: string, rawDescription: string, schema: unknown): string {
   const base = rawDescription.trim() || `OpenCode tool: ${toolName}`
   if (toolName === "subagent") {
-    return `${base}\n\nOpenCode agents include "explore" (read-only search/review), "general", "build", and "plan". Optional \`model\` uses "<provider>/<modelID>" (run \`opencode models\` only if you need to look up an exact model ID).`
+    return `${base}\n\n${subagentGuidance(schema)}`
   }
   if (toolName === "execute") {
     return `${base}\n\n${EXECUTE_DISCOVERY_GUIDANCE}`
@@ -702,26 +725,70 @@ function enrichMcpToolDescription(toolName: string, rawDescription: string): str
   return base
 }
 
+function registeredName(name: string, input: unknown, used: Set<string>): string | undefined {
+  if (!nonBlank(name) || name === ACP_PROVIDER_ID || UNSAFE_INTERNAL_SIGNATURE.test(name) || !mcpSchemaSafe(input)) return
+  const safe = sanitizeMcpToolName(name, used)
+  return UNSAFE_INTERNAL_SIGNATURE.test(safe) ? undefined : safe
+}
+
 function buildDescriptors(
   tools: Record<string, { readonly description: string; readonly input: any }>,
-  includeNativeShadowed: boolean,
-): { mcpDescriptors: McpToolDescriptor[]; mcpSafeToOriginal: Map<string, string> } {
+) {
   const used = new Set<string>()
   const mcpSafeToOriginal = new Map<string, string>()
   const mcpDescriptors: McpToolDescriptor[] = []
+  const unavailableSchemas: string[] = []
 
   for (const [toolName, info] of Object.entries(tools)) {
-    if (toolName === ACP_PROVIDER_ID) continue
-    if (!includeNativeShadowed && NATIVE_SHADOWED_TOOLS.has(toolName)) continue
-    const safeName = sanitizeMcpToolName(toolName, used)
+    const safeName = registeredName(toolName, info.input, used)
+    if (!safeName) {
+      // A too-deep or unsafe schema must not silently remove a normal host
+      // tool. Never put a blocked internal name or schema in the notice.
+      if (/^[a-zA-Z0-9_-]+$/.test(toolName) && toolName !== ACP_PROVIDER_ID &&
+          !UNSAFE_INTERNAL_SIGNATURE.test(toolName)) unavailableSchemas.push(toolName)
+      continue
+    }
+    let inputSchema
+    try {
+      inputSchema = normalizeMcpInputSchema(info.input)
+    } catch (error) {
+      if (!(error instanceof UnsupportedToolSchema)) throw error
+      unavailableSchemas.push(safeName)
+      continue
+    }
     mcpSafeToOriginal.set(safeName, toolName)
     mcpDescriptors.push({
       name: safeName,
-      description: enrichMcpToolDescription(toolName, info.description || ""),
-      inputSchema: info.input,
+      description: enrichMcpToolDescription(toolName, info.description || "", info.input),
+      inputSchema,
     })
   }
-  return { mcpDescriptors, mcpSafeToOriginal }
+  return { mcpDescriptors, mcpSafeToOriginal, unavailableSchemas }
+}
+
+// The context hook runs before the host can disable tools on its final step.
+// Never broaden the initial grant, but honor removals through the flush.
+function stepTools(options: LanguageModelV3CallOptions): (name: string) => boolean {
+  const selectable = (name: string) => {
+    const choice = options.toolChoice
+    return !choice || choice.type === "auto" || choice.type === "required" ||
+      (choice.type === "tool" && choice.toolName === name)
+  }
+  const initial = new Set(options.tools?.filter(t => t.type === "function" && selectable(t.name)).map(t => t.name))
+  return name => initial.has(name) && selectable(name) &&
+    options.tools?.some(t => t.type === "function" && t.name === name) === true
+}
+
+// Name sanitization allocates collision suffixes in insertion order. Include
+// that mapping as well as schemas/descriptions in the registration identity.
+function harnessSignature(tools: SessionContextSnapshot["tools"]): string {
+  const used = new Set<string>()
+  const entries: string[] = []
+  for (const [name, info] of Object.entries(tools)) {
+    const safe = registeredName(name, info.input, used)
+    if (safe) entries.push(JSON.stringify([safe, name, info.description, info.input]))
+  }
+  return JSON.stringify(entries.sort())
 }
 
 /**
@@ -777,6 +844,16 @@ function configurationReady(s: BridgeSession, target: ReturnType<typeof resolveA
 }
 
 export class SessionBridgeManager {
+  private preflight(cwd: string, codeMode: boolean): boolean {
+    if (!codeMode) return false
+    try {
+      verifyHarnessProfile(cwd)
+    } catch (err) {
+      throw new AcpPreflightError(err instanceof Error ? err.message : "Antigravity harness profile verification failed.")
+    }
+    return true
+  }
+
   readonly mcpRelay: McpRelayServer
   readonly steering = new Steering()
   private sessions = new Map<string, BridgeSession>()
@@ -791,8 +868,6 @@ export class SessionBridgeManager {
   private disposed = false
   private activeProcs = new Set<AcpProcess>()
   private intentionallyDisposed = new WeakSet<AcpProcess>()
-  private warmSpare?: WarmSpare
-  private warmSpareLock?: Promise<void>
   /**
    * OpenCode session IDs whose proc was installed by a background warm and
    * which have not run a real turn yet (LRU order, oldest first). Bounded by
@@ -832,12 +907,26 @@ export class SessionBridgeManager {
       },
       turnOwner: (sessionID) => {
         const s = this.sessions.get(sessionID)
-        // A parked reader can reuse its ActiveTurn after the old RPC ended.
-        return s?.relayOwner && this.liveTurn(s) ? s.settlingOwner : undefined
+        if (!s?.relayOwner || !this.liveTurn(s)) return
+        return s.settlingOwner?.harnessStep
       },
-      getTools: (sessionID) => {
+      claimRequest: (sessionID, owner, id) => {
+        if (!this.isHarnessEnabled(sessionID)) return false
+        const current = this.sessions.get(sessionID)?.relayOwner
+        const ids = current?.provision.requestIds
+        // Never evict claims while the provision's credential is valid.
+        if (!ids || current !== owner || ids.size >= 16_384 || ids.has(id) ||
+            (typeof id === "string" ? id.length > 512 : !Number.isFinite(id))) return false
+        ids.add(id)
+        return true
+      },
+      getTools: (sessionID) => this.sessions.get(sessionID)?.relayOwner?.provision.descriptors ?? [],
+      toolsListed: (sessionID, owner, tools) => {
         const s = this.sessions.get(sessionID)
-        return s?.contextSnapshot?.mcpDescriptors ?? []
+        const p = s?.relayOwner?.provision
+        if (!s || !p || s.relayOwner !== owner ||
+            p.proc !== (s.startProc ?? s.proc) || !this.activeProcs.has(p.proc) || p.proc.isClosed) return
+        p.listed = tools.length === p.names.size && JSON.stringify(tools) === JSON.stringify(p.descriptors)
       },
       callTool: (sessionID, toolName, args, signal) =>
         this.handleIncomingMcpCall(sessionID, toolName, args, signal),
@@ -962,8 +1051,72 @@ export class SessionBridgeManager {
     return this.sessions.has(sessionID)
   }
 
+  isHarnessEnabled(sessionID: string): boolean {
+    return this.sessions.get(sessionID)?.codeModeEnabled ?? true
+  }
+
+  private desiredProfile(s: BridgeSession): string | undefined {
+    if (!this.isHarnessEnabled(s.sessionID)) return
+    if (s.contextSnapshot?.systemText && typeof process.getuid !== "function") {
+      throw new AcpPreflightError("Generated harness personas require POSIX user IDs. Switch to Pure ACP on this platform. Your prompt was not sent.")
+    }
+    try {
+      return harnessProfileId(s.contextSnapshot?.systemText)
+    } catch {
+      throw new AcpPreflightError("Cannot verify the OpenCode harness persona. Your prompt was not sent.")
+    }
+  }
+
+  // The host may move an existing session. Do not reuse an in-memory
+  // --add-dir lease, MCP provision, or resume ID across project boundaries.
+  private async sessionDirectory(s: BridgeSession): Promise<string> {
+    const harness = this.isHarnessEnabled(s.sessionID)
+    let dir: unknown
+    try {
+      const info = await Effect.runPromise(this.ctx.session.get({ sessionID: s.sessionID as any }))
+      dir = (info as any)?.location?.directory ?? (info as any)?.directory
+    } catch {}
+    if (harness && !nonBlank(dir)) throw new AcpPreflightError("Could not verify the OpenCode project. Your prompt was not sent.")
+    const cwd = nonBlank(dir) ? dir : s.cwd
+    if (harness && s.profile && cwd !== s.cwd) throw new AcpPreflightError(PROJECT_CHANGED)
+    return cwd
+  }
+
+  private commitHarnessContext(s: BridgeSession, delivery?: Delivery): void {
+    if (!this.isHarnessEnabled(s.sessionID) || !delivery) return
+    const staged = delivery.harnessContext
+    // An independently matched result can complete its old step, but an
+    // unverifiable human/media projection cannot change the active persona
+    // or authorize another dispatch. Null is a positive lookup failure.
+    if (delivery.unverified && delivery.toolErrorIds && staged !== null) return
+    if (!staged || delivery.unverified) throw new AcpPreflightError(HARNESS_CONTEXT_FAILED)
+    this.updateContextSnapshot(s.sessionID, staged)
+  }
+
   hasActiveTurn(sessionID: string): boolean {
     return this.sessions.get(sessionID)?.activeTurn !== undefined
+  }
+
+  handleHostToolEvent(
+    sessionID: string,
+    type: "session.tool.called" | "session.execution.succeeded",
+    seq: number,
+    callId?: string,
+  ): void {
+    const s = this.sessions.get(sessionID)
+    if (!s || !Number.isSafeInteger(seq) || seq < 0 || seq <= (s.hostToolSeq ?? -1)) return
+    s.hostToolSeq = seq
+    const turn = this.liveTurn(s, true)
+    if (!turn?.harness || turn.controller || !turn.dispatchedCallIds.size) return
+    const { called } = turn.harness
+    if (type === "session.tool.called") {
+      if (callId && turn.dispatchedCallIds.has(callId)) called.set(callId, seq)
+      return
+    }
+    // A success by itself says nothing about this reader. At least one
+    // dispatched ID in this detached batch must have entered host execution.
+    if (![...called].some(([id, at]) => at < seq && turn.dispatchedCallIds.has(id))) return
+    void this.yieldActiveTurn(sessionID, "OpenCode finished without returning a tool result.", "host_execution_finished")
   }
 
   async handleSteer(sessionID: string): Promise<void> {
@@ -994,7 +1147,7 @@ export class SessionBridgeManager {
     }
     if (this.liveTurn(s) !== turn) return this.rejectLostRelay(s, turn)
     if (!turn.primary || turn.pendingMcpCalls.size || turn.activeNativeTools.size ||
-        turn.wrapperCandidates?.size || turn.pendingPermissionCancels?.size) {
+        turn.pendingPermissionCancels?.size) {
       void this.handleSteer(sessionID)
       return
     }
@@ -1123,38 +1276,16 @@ export class SessionBridgeManager {
     const s = this.getOrCreateSession(sessionID)
     // Fingerprint keys AND descriptions AND schemas: a same-keyed tool whose
     // description or input schema changed must rebuild the descriptors.
-    const toolSignature = Object.entries(input.tools)
-      .map(([name, info]) => {
-        let schema: string
-        try {
-          const stringified = JSON.stringify(info.input ?? null)
-          schema = typeof stringified === "string" ? stringified : String(typeof info.input)
-        } catch {
-          schema = String(typeof info.input)
-        }
-        return `${name}\0${info.description ?? ""}\0${schema}`
-      })
-      .sort()
-      .join("\0")
-    const prev = s.contextSnapshot
-    if (
-      prev &&
-      prev.systemText === input.systemText &&
-      prev.agent === input.agent &&
-      prev.toolSignature === toolSignature
-    ) {
-      return
-    }
-    const { mcpDescriptors, mcpSafeToOriginal } = s.codeModeEnabled
-      ? buildDescriptors(input.tools, false)
+    const toolSignature = s.codeModeEnabled ? harnessSignature(input.tools) : "pure"
+    const catalog = s.codeModeEnabled
+      ? buildDescriptors(input.tools)
       : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
     s.contextSnapshot = {
       systemText: input.systemText,
       agent: input.agent,
       toolSignature,
       tools: input.tools,
-      mcpDescriptors,
-      mcpSafeToOriginal,
+      ...catalog,
     }
   }
 
@@ -1166,60 +1297,48 @@ export class SessionBridgeManager {
     return false
   }
 
-  /**
-   * Pre-warm `agy acp` in the background so the first real turn doesn't pay
-   * a cold spawn. With a real session ID the session's own `ensureAcpSession`
-   * runs (deduplicated via `s.startLock`); with an empty ID (unsaved new tab)
-   * a spare initialized + authenticated proc is parked for the first real
-   * `ses_...` session to claim. Never throws — the foreground turn surfaces
-   * and retries any failure itself.
-   *
-   * Note: a warm may create the ACP session before `contextSnapshot` exists,
-   * so `agy acp` caches an empty `tools/list`. The first real turn detects
-   * the signature mismatch in `ensureAcpSession` and refreshes the session
-   * on the same proc (no extra spawn) with the correct tools.
-   */
+  /** Warm only named sessions. Harness launches require their actual persona and catalog. */
   async warmSession(sessionID?: string): Promise<SessionPublicState> {
-    if (this.disposed) return this.getState(sessionID ?? "")
+    if (this.disposed || !sessionID) return this.getState(sessionID ?? "")
+    const owner = this.sessions.get(sessionID)
+    if (owner?.resetLock) return this.getState(sessionID)
+    const generation = owner?.startGeneration
+    const codeMode = owner?.codeModeEnabled
     try {
       await this.loadPersistedCooldown()
     } catch {}
-    if (this.disposed || this.isCircuitOpen()) return this.getState(sessionID ?? "")
-    if (sessionID && sessionID.length > 0) {
-      const s = this.getOrCreateSession(sessionID)
-      if (!s.proc && !s.startLock && !s.settlingPrompt) {
-        // Pre-warm in the background; a real turn joins via startLock or reuses the install.
-        // No retry on stale: if a reset invalidates this warm, it stays torn
-        // down (the foreground turn re-warms on demand) instead of eagerly
-        // reinstalling behind the reset. A failed resume must leave the old
-        // stored id intact until a real turn can deliver the handoff.
-        void this.ensureAcpSession(s, { retryOnStale: false, markFreshHandoff: true })
-          .then(() => this.trackWarmedIdle(sessionID))
-          .catch(() => {})
-      }
-      return this.getState(sessionID)
+    if (this.disposed || this.isCircuitOpen()) return this.getState(sessionID)
+    // A delayed warm must never follow a mode switch, reset or replacement.
+    if (this.sessions.get(sessionID) !== owner || owner?.resetLock ||
+        owner?.startGeneration !== generation || owner?.codeModeEnabled !== codeMode) return this.getState(sessionID)
+    const s = owner ?? this.getOrCreateSession(sessionID)
+    if (s.codeModeEnabled && !s.contextSnapshot) return this.getState(sessionID)
+    if (!s.proc && !s.startLock && !s.settlingPrompt) {
+      // A real turn joins via startLock or reuses the install. Never retry
+      // behind a reset. Preserve a failed resume's old stored id until a
+      // real turn can deliver the handoff.
+      void this.ensureAcpSession(s, { retryOnStale: false, markFreshHandoff: true })
+        .then(() => this.trackWarmedIdle(sessionID))
+        .catch(() => {})
     }
-    void this.ensureWarmSpare().catch(() => {})
-    return this.getState("")
+    return this.getState(sessionID)
   }
 
-  /** Both cold starts and claimed spares must reject events from a previous owner. */
-  private createBridgeProc(cwd: string, holder: WarmSpare["holder"]): AcpProcess {
+  private createBridgeProc(session: BridgeSession, harnessContext?: string): AcpProcess {
     const owner = (sid?: string): BridgeSession | undefined => {
-      const s = holder.owner
       // isClosed can precede the final stdout updates; onExit retires ownership.
-      if (!s || this.disposed || s.resetLock || this.sessions.get(s.sessionID) !== s ||
-          s.proc !== proc || !this.activeProcs.has(proc)) return
-      if (!nonBlank(sid) || sid !== s.acpSessionId) return
-      return s
+      if (this.disposed || session.resetLock || this.sessions.get(session.sessionID) !== session ||
+          session.proc !== proc || !this.activeProcs.has(proc)) return
+      if (!nonBlank(sid) || sid !== session.acpSessionId) return
+      return session
     }
     const proc = this.createProcFn({
-      cwd,
+      cwd: session.cwd,
+      ...(harnessContext !== undefined ? { harness: true, harnessContext } : {}),
       dangerouslySkipPermissions: false,
       onUpdate: (sid, update) => {
-        const session = holder.owner
-        const pending = session?.setupUpdates
-        if (session && pending && session.startProc === proc && isConfigUpdate(update)) {
+        const pending = session.setupUpdates
+        if (pending && session.startProc === proc && isConfigUpdate(update)) {
           if (this.disposed || !this.activeProcs.has(proc) || !nonBlank(sid) || session.resetLock ||
               pending.generation !== session.startGeneration || (pending.resumeId && pending.resumeId !== sid)) return
           // Keep only the newest of each kind, in receipt order. Never let
@@ -1250,12 +1369,10 @@ export class SessionBridgeManager {
       },
       onExit: (_code, _signal, _tail) => {
         this.activeProcs.delete(proc)
-        if (this.warmSpare?.proc === proc) this.warmSpare = undefined
-        const s = holder.owner
-        if (!s || s.proc !== proc) return
+        if (session.proc !== proc) return
         // A final reply may already have resolved the prompt in this same tick.
-        if (s.activeTurn || s.settlingOwner) queueMicrotask(() => this.retireProc(s, proc))
-        else this.retireProc(s, proc)
+        if (session.activeTurn || session.settlingOwner) queueMicrotask(() => this.retireProc(session, proc))
+        else this.retireProc(session, proc)
       },
     })
     this.activeProcs.add(proc)
@@ -1268,33 +1385,6 @@ export class SessionBridgeManager {
     this.intentionallyDisposed.add(proc)
     this.activeProcs.delete(proc)
     try { void Promise.resolve(proc.dispose()).catch(() => {}) } catch {}
-  }
-
-  private ensureWarmSpare(): Promise<void> {
-    if (this.disposed) return Promise.resolve()
-    const existing = this.warmSpare
-    if (existing && !existing.proc.isClosed) return Promise.resolve()
-    if (existing) this.warmSpare = undefined
-    if (this.warmSpareLock) return this.warmSpareLock
-    const p = (async () => {
-      const holder: { owner?: BridgeSession } = {}
-      const proc = this.createBridgeProc(this.defaultCwd, holder)
-      try {
-        await proc.initialize()
-        if (this.disposed) throw new PluginDisposedError()
-        await proc.authenticate()
-        if (this.disposed) throw new PluginDisposedError()
-        if (proc.isClosed) throw new Error("warmed agy acp closed before use")
-        this.warmSpare = { proc, cwd: this.defaultCwd, holder }
-      } catch {
-        if (this.activeProcs.has(proc)) this.disposeRetired(proc)
-        if (this.warmSpare?.proc === proc) this.warmSpare = undefined
-      }
-    })()
-    this.warmSpareLock = p.finally(() => {
-      this.warmSpareLock = undefined
-    })
-    return this.warmSpareLock
   }
 
   private async trackWarmedIdle(sessionID: string): Promise<void> {
@@ -1430,17 +1520,12 @@ export class SessionBridgeManager {
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     s.codeModeEnabled = codeModeEnabled
-    if (s.contextSnapshot) {
-      const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
-        ? buildDescriptors(s.contextSnapshot.tools, false)
-        : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
-      s.contextSnapshot = {
-        ...s.contextSnapshot,
-        mcpDescriptors,
-        mcpSafeToOriginal,
-      }
+    const snapshot = s.contextSnapshot
+    if (snapshot) {
+      s.contextSnapshot = undefined
+      this.updateContextSnapshot(sessionID, snapshot)
     }
-    // Reset ACP session so agy re-fetches MCP tools/list cleanly on next turn
+    // A mode change requires a new launch profile and session.
     await this.resetSession(sessionID)
     return this.getState(sessionID)
   }
@@ -1502,7 +1587,7 @@ export class SessionBridgeManager {
       try {
         // An explicit reset can be the first action after a worker restart.
         // Check storage under the same barrier that protects removal.
-        if (verify === "stored" && !(await this.runStorageGet(sessionID))) {
+        if (verify === "stored" && !(await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`)))) {
           throw new Error("Unknown ACP session")
         }
         if (prevReset) {
@@ -1552,6 +1637,7 @@ export class SessionBridgeManager {
         }
         s.acpSessionId = undefined
         s.cancelledResumeId = undefined
+        s.profile = undefined
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
         s.lastDispatchedModel = undefined
@@ -1680,6 +1766,8 @@ export class SessionBridgeManager {
         s.lastContextUsed = undefined
         s.firstUpdateMs = undefined
         this.untrackWarmedIdle(sessionID)
+        // A provider switch is not permission to erase a different profile's ID.
+        await this.runStorageGet(sessionID, s.codeModeEnabled)
         await this.runStorageRemove(sessionID)
       } finally {
         if (s.resetLock === resetGate) s.resetLock = undefined
@@ -1696,12 +1784,14 @@ export class SessionBridgeManager {
     // An empty stop (even with reasoning) triggers a synthetic retry before
     // OpenCode promotes its inbox. Never invent assistant history.
     const local = turn.primary && !turn.visible
-    if (local) this.emitStatus(turn, STEER_STATUS)
+    if (local) this.emitStatus(turn, raw === "host_execution_finished"
+      ? "OpenCode finished without returning a tool result."
+      : STEER_STATUS)
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified: "stop", raw },
       // A parked reader is only an intermediate step of the same live prompt.
-      usage: parked ? buildUsage() : buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+      usage: parked ? buildUsage() : buildUsage(turn.promptResult?.usage, s.lastContextUsed, turn.usageMetadata),
       providerMetadata: { [ACP_PROVIDER_ID]: local ? { localStatus: true } : { acp: true } },
     })
     const ctrl = this.detachController(turn)
@@ -1731,7 +1821,6 @@ export class SessionBridgeManager {
     } else {
       // Detached controller with no outstanding tool continuation: drop the
       // buffered partial blocks so the next turn starts clean.
-      turn.wrapperCandidates?.clear()
       turn.activeNativeTools.clear()
       this.detachController(turn)
     }
@@ -1817,7 +1906,7 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified: "stop", raw: rawFinish },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed, turn.usageMetadata),
       providerMetadata: { [ACP_PROVIDER_ID]: local ? { localStatus: true } : { acp: true } },
     })
     if (detachedCallIds) {
@@ -1835,8 +1924,8 @@ export class SessionBridgeManager {
   async disposeAll(): Promise<void> {
     this.disposed = true
     this.steering.clear()
-    // Close readers before the first await. Even an initializing spare is
-    // already tracked, so dispose it rather than waiting for its RPC to finish.
+    // Close readers before the first await. Initializing processes are
+    // already tracked, so dispose them without waiting for RPCs to finish.
     const snapshot = [...this.sessions.values()]
     for (const s of snapshot) {
       s.relayOwner = undefined
@@ -1852,7 +1941,6 @@ export class SessionBridgeManager {
         )
       }
     }
-    this.warmSpare = undefined
     const procs = new Set(this.activeProcs)
     this.activeProcs.clear()
     for (const s of snapshot) {
@@ -1888,19 +1976,27 @@ export class SessionBridgeManager {
     } catch {}
   }
 
-  private async runStorageGet(sessionID: string): Promise<string | undefined> {
+  private async runStorageGet(sessionID: string, codeMode: boolean): Promise<{ id: string; profile?: string } | undefined> {
+    let val: unknown
     try {
-      const val = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
-      return typeof val === "string" && val.length > 0 ? val : undefined
+      val = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
     } catch {
-      return undefined
+      throw new AcpPreflightError("Could not verify the stored Antigravity ACP session. Your prompt was not sent.")
     }
+    if (val == null || val === "") return
+    if (codeMode) {
+      if (typeof val === "object" && "profile" in val && nonBlank(val.profile) &&
+          (val.profile === HARNESS_PROFILE_ID || val.profile.startsWith(`${HARNESS_PROFILE_ID}:`) &&
+            /^[a-f0-9]{64}$/.test(val.profile.slice(HARNESS_PROFILE_ID.length + 1))) &&
+          "id" in val && nonBlank(val.id)) return { id: val.id, profile: val.profile }
+    } else if (typeof val === "string") return { id: val }
+    throw new AcpPreflightError("Stored Antigravity ACP session profile mismatch. Use /agy-reset before sending.")
   }
 
-  private async runStorageSet(sessionID: string, acpSessionId: string): Promise<void> {
+  private async runStorageSet(sessionID: string, acpSessionId: string, profile?: string): Promise<void> {
     try {
       await Effect.runPromise(
-        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, acpSessionId),
+        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, profile ? { profile, id: acpSessionId } : acpSessionId),
       )
     } catch {}
   }
@@ -2015,6 +2111,17 @@ export class SessionBridgeManager {
         }
         continue
       }
+      // Persona instructions are launch-scoped. A soft handoff may have
+      // removed the session ID but retained the old persona's process.
+      if (s.proc && s.profile !== this.desiredProfile(s)) {
+        const previous = s.proc
+        s.relayOwner = undefined
+        s.proc = undefined
+        s.cancelledResumeId = s.acpSessionId ?? s.cancelledResumeId
+        s.acpSessionId = undefined
+        s.pendingModelChange = undefined
+        this.disposeRetired(previous)
+      }
       // A closed child may still owe us onExit. Unlink it before publishing
       // a replacement start; retain the conversation id for session/resume.
       if (s.proc?.isClosed) {
@@ -2029,6 +2136,7 @@ export class SessionBridgeManager {
         s.proc && s.acpSessionId &&
         (s.acpToolsSignature === undefined || s.acpToolsSignature === acpToolsSignatureFor(s))
       ) {
+        this.preflight(s.cwd, s.codeModeEnabled)
         return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false }
       }
       break
@@ -2039,6 +2147,8 @@ export class SessionBridgeManager {
     // resetSession() invalidates this start before it installs s.proc.
     const startCodeMode = s.codeModeEnabled
     const startGeneration = s.startGeneration
+    const profile = this.desiredProfile(s)
+    const context = s.contextSnapshot?.systemText ?? ""
     // A changed tools/list requires session/new on the same process. Run it
     // under the same startLock and reset barrier as a cold install.
     let installed = s.proc
@@ -2054,6 +2164,9 @@ export class SessionBridgeManager {
       }
       if (installed && s.proc !== installed) throw new AcpTransportClosedError("process_exit")
       if (s.startProc) this.requireOpen(s.startProc, err)
+      if (profile && context !== (s.contextSnapshot?.systemText ?? "")) {
+        throw new AcpPreflightError("The OpenCode agent changed. Your prompt was not sent.")
+      }
     }
     let freshSession = false
     // Boxed so the adoption below survives analysis: assignments made inside
@@ -2061,42 +2174,29 @@ export class SessionBridgeManager {
     // would otherwise shrink a plain `let` to its `undefined` initializer.
     const adoption: { winner?: { proc: AcpProcess; acpSessionId: string } } = {}
     const startPromise = (async () => {
-      let dir: unknown
-      try {
-        const info = await Effect.runPromise(
-          this.ctx.session.get({ sessionID: s.sessionID as any }),
-        )
-        dir = (info as any)?.location?.directory ?? (info as any)?.directory
-      } catch {}
-
       const refreshing = Boolean(refreshId && startCodeMode)
       let proc = refreshing ? installed : undefined
-      let relayOwner: object | undefined
+      let relayOwner: BridgeSession["relayOwner"]
       try {
+        const dir = await this.sessionDirectory(s)
         checkStart()
-        if (typeof dir === "string" && dir.length > 0) s.cwd = dir
+        s.cwd = dir
         const codeModeEnabled = s.codeModeEnabled
-        // Reuse the session's live proc when it survived a soft handoff reset
-        // (no respawn/re-auth: MCP servers attach per session/new). Otherwise
-        // claim a pre-warmed spare when it matches this session's cwd (already
-        // initialize()d + authenticate()d, mode-agnostic). Otherwise spawn fresh.
-        let claimedSpare = false
-        let reusedLiveProc = false
-        const spare = this.warmSpare
+        const harness = this.preflight(s.cwd, codeModeEnabled)
+        // Only a matching launch profile survives a soft handoff.
         if (installed) {
           proc = installed
-          reusedLiveProc = true
-        } else if (spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
-          this.warmSpare = undefined
-          spare.holder.owner = s
-          proc = spare.proc
-          claimedSpare = true
         } else {
-          proc = this.createBridgeProc(s.cwd, { owner: s })
+          try {
+            proc = this.createBridgeProc(s, harness ? context : undefined)
+          } catch (err) {
+            if (!harness || err instanceof AgyNotFoundError || err instanceof AcpProtocolError) throw err
+            throw new AcpPreflightError("Could not verify or launch the OpenCode harness. Your prompt was not sent.")
+          }
         }
         s.startProc = proc
 
-        if (!claimedSpare && !reusedLiveProc) {
+        if (!installed) {
           await proc.initialize()
           checkStart()
           // Only a successful authentication reply authorizes session setup.
@@ -2119,8 +2219,12 @@ export class SessionBridgeManager {
           checkStart()
           await proc.closeSession(refreshId)
         }
-        const storedId = refreshId ? undefined :
-          s.acpSessionId ?? s.cancelledResumeId ?? (await this.runStorageGet(s.sessionID))
+        const retained = s.acpSessionId ?? s.cancelledResumeId
+        const previous = refreshId ? undefined : retained ? { id: retained, profile: s.profile } :
+          await this.runStorageGet(s.sessionID, codeModeEnabled)
+        // Only a recognized persona revision in the same harness family can
+        // cross this boundary, via session/new and the plain-text handoff.
+        const storedId = previous?.profile === profile ? previous?.id : undefined
         checkStart()
         if (storedId && !nonBlank(storedId)) {
           throw new AcpResumeFailedError(new Error("Invalid stored session ID"))
@@ -2134,10 +2238,25 @@ export class SessionBridgeManager {
         }
         // Code Mode by default: attaches only the single 'oc' Code Mode MCP server.
         // Pure ACP opt-out uses zero bridged MCPs, 100% native agy acp.
-        const provisionRelay = () => {
+        const provisionRelay = (proc: AcpProcess) => {
           if (!codeModeEnabled) return []
+          this.preflight(s.cwd, codeModeEnabled)
           // Even a fallback from resume to new is a separate authorization.
-          relayOwner = {}
+          const snap = s.contextSnapshot
+          if (toolsSignature !== acpToolsSignatureFor(s) || (snap && harnessSignature(snap.tools) !== snap.toolSignature)) {
+            throw new AcpPreflightError("OpenCode harness tools changed. Your prompt was not sent.")
+          }
+          // Snapshot the wire catalog, not a mutable reference to the next
+          // context hook. tools/list may arrive during new/resume itself.
+          const descriptors = structuredClone(snap?.mcpDescriptors ?? []).map(tool => ({
+            name: tool.name,
+            description: stripUnsafeInternalLines(tool.description) || `Tool: ${tool.name}`,
+            inputSchema: tool.inputSchema,
+          }))
+          relayOwner = { provision: {
+            proc, context, signature: toolsSignature, listed: false, requestIds: new Set(),
+            names: new Map(snap?.mcpSafeToOriginal), descriptors,
+          } }
           s.relayOwner = relayOwner
           return [{
             type: "http" as const,
@@ -2156,7 +2275,7 @@ export class SessionBridgeManager {
             res = await proc.resumeSession({
               sessionId: storedId,
               cwd: s.cwd,
-              mcpServers: provisionRelay(),
+              mcpServers: provisionRelay(proc),
             })
             // ACP allows session/resume to succeed with `{}` without echoing the sessionId.
             if (!res || typeof res !== "object" || Array.isArray(res) ||
@@ -2166,6 +2285,7 @@ export class SessionBridgeManager {
             resumedSessionId = res.sessionId || storedId
           } catch (err) {
             checkStart(err)
+            if (err instanceof AcpPreflightError) throw err
             if (proc.supportsResume === true && (err as { acpCode?: unknown })?.acpCode === -32601) {
               throw new AcpResumeFailedError(new Error("This agent does not support session/resume"))
             }
@@ -2180,7 +2300,7 @@ export class SessionBridgeManager {
           freshSession = true
           res = await proc.newSession({
             cwd: s.cwd,
-            mcpServers: provisionRelay(),
+            mcpServers: provisionRelay(proc),
           })
         }
 
@@ -2216,6 +2336,7 @@ export class SessionBridgeManager {
         }
         s.proc = proc
         installed = proc
+        s.profile = profile
         s.acpSessionId = sessionId
         s.cancelledResumeId = undefined
         s.config = config
@@ -2228,7 +2349,7 @@ export class SessionBridgeManager {
         const unprompted = freshSession ||
           (s.pendingFreshHandoff === true && s.pendingPreambleSessionId === s.acpSessionId)
         s.pendingFreshHandoff = unprompted || restoredHandoff || undefined
-        s.deferredSessionId = freshSession && opts?.markFreshHandoff && storedId ? s.acpSessionId : undefined
+        s.deferredSessionId = freshSession && opts?.markFreshHandoff && previous ? s.acpSessionId : undefined
         if (!unprompted && deliveredPreambleId === undefined) {
           // Pre-upgrade resume: sessions stored before the preamble marker
           // existed have an id but no marker, and already own history — treat
@@ -2247,7 +2368,7 @@ export class SessionBridgeManager {
             await this.markHandoff(s.sessionID, s.acpSessionId)
             checkStart()
           }
-          await this.runStorageSet(s.sessionID, s.acpSessionId)
+          await this.runStorageSet(s.sessionID, s.acpSessionId, profile)
           checkStart()
         }
 
@@ -2290,7 +2411,7 @@ export class SessionBridgeManager {
           // A reset must not turn an uncertain refresh into a retryable cold
           // start for either the owner or a waiter on this same startLock.
           if (this.disposed) err = new PluginDisposedError()
-          else if (!(err instanceof PluginDisposedError || err instanceof AcpTransportClosedError)) {
+          else if (!(err instanceof PluginDisposedError || err instanceof AcpTransportClosedError || err instanceof AcpPreflightError)) {
             err = proc.isClosed || s.proc !== proc
               ? new AcpTransportClosedError("process_exit")
               : new AcpRefreshFailedError()
@@ -2343,6 +2464,7 @@ export class SessionBridgeManager {
     const { proc, acpSessionId, modelID, generation } = turn
     const owner: PromptOwner = {
       turn, proc, acpSessionId, modelID, generation, pending: 0, dispatched: 0, winningDispatch: 0,
+      harnessStep: turn.harness ? {} : undefined,
       release() {
         if (owner.cancelTimer) clearTimeout(owner.cancelTimer)
         if (s.settlingPrompt === barrier) {
@@ -2429,7 +2551,7 @@ export class SessionBridgeManager {
         ) return
 
         const queued = [...turn.pendingMcpCalls.values()].filter((c) => !c.emittedToOpenCode && !c.resolved).length
-        const open = turn.activeNativeTools.size + (turn.wrapperCandidates?.size ?? 0)
+        const open = turn.activeNativeTools.size
         const notice = `Antigravity ACP timed out after ${ms} ms of inactivity. The prompt remains unanswered. ` +
           `Open native tools: ${open}. Queued OpenCode calls: ${queued}. ` +
           "Final confirmation was lost; any unfinished tool outcome is unknown. Verify any changes before sending a new message."
@@ -2602,6 +2724,53 @@ export class SessionBridgeManager {
     })
   }
 
+  private harnessTool(s: BridgeSession, turn: ActiveTurn, name: string): string | undefined {
+    const h = turn.harness
+    const p = h?.provision
+    const snap = s.contextSnapshot
+    if (!h || !p || !snap || turn.auxiliary || this.liveTurn(s) !== turn ||
+        p !== s.relayOwner?.provision || p.proc !== turn.proc ||
+        p.context !== snap.systemText ||
+        p.signature !== s.acpToolsSignature || p.signature !== acpToolsSignatureFor(s)) return
+    const original = p.names.get(name)
+    if (!original || original !== snap.mcpSafeToOriginal.get(name) || !h.available(original) ||
+        !Object.hasOwn(snap.tools, original)) return
+    try {
+      if (harnessSignature(snap.tools) !== snap.toolSignature || !this.preflight(s.cwd, s.codeModeEnabled)) return
+    } catch {
+      return
+    }
+    return original
+  }
+
+  private warnHarness(turn: ActiveTurn): void {
+    if (!turn.harness || turn.harness.warned) return
+    turn.harness.warned = true
+    this.emitStatus(turn, HARNESS_ANOMALY)
+  }
+
+  // ACP observations describe permission candidates, never execution. There
+  // is no shared request ID with HTTP tools/call; do not pair by order, title
+  // or arguments, and never hold up an authenticated call for a terminal.
+  private observeHarness(s: BridgeSession, turn: ActiveTurn, update: AcpSessionUpdate): void {
+    if (this.liveTurn(s) !== turn) return
+    const observations = turn.harness!.observations
+    const id = update.toolCallId
+    if (!nonBlank(id)) return this.warnHarness(turn)
+    const old = observations.get(id)
+    const start = update.sessionUpdate === "tool_call"
+    const name = start || update.name !== undefined ? update.name : old?.name
+    const terminal = ["completed", "failed", "error", "cancelled"].includes(update.status ?? "")
+    if (!nonBlank(name) || !name.startsWith(OC_PREFIX) || !turn.harness!.provision.names.has(name.slice(OC_PREFIX.length)) ||
+        (start ? observations.has(id) : !old || old.name !== name || old.terminal && !terminal) ||
+        (!terminal && update.status !== undefined && update.status !== "pending" && update.status !== "in_progress")) {
+      observations.set(id, null)
+      return this.warnHarness(turn)
+    }
+    if (!old || (terminal && !old.terminal)) turn.guard?.progress()
+    observations.set(id, { name, used: old?.used ?? false, terminal })
+  }
+
   private async handlePermissionRequest(
     s: BridgeSession,
     params: AcpPermissionRequestParams,
@@ -2612,12 +2781,23 @@ export class SessionBridgeManager {
       return { outcome: "cancelled" }
     }
     const { options: opts, toolCall } = params
+    const h = turn.harness
+    const id = toolCall?.toolCallId
+    const observed = h && nonBlank(id) ? h.observations.get(id) : undefined
+    const deny = (): AcpPermissionOutcome => {
+      if (h) {
+        // Don't let a later list or corrected request revive a denied ID.
+        if (nonBlank(id)) h.observations.set(id, null)
+        this.warnHarness(turn)
+      }
+      return { outcome: "cancelled" }
+    }
     if (!Array.isArray(opts) || !toolCall ||
         ![toolCall.name, toolCall.kind, toolCall.title, toolCall.toolCallId].some(nonBlank) ||
         [toolCall.name, toolCall.kind, toolCall.title, toolCall.toolCallId].some(v => v !== undefined && !nonBlank(v)) ||
         (toolCall.locations !== undefined &&
           (!Array.isArray(toolCall.locations) || toolCall.locations.some(loc => !nonBlank(loc?.path))))) {
-      return { outcome: "cancelled" }
+      return deny()
     }
     const ids = new Set<string>()
     let allowOpt: string | undefined
@@ -2625,18 +2805,27 @@ export class SessionBridgeManager {
     for (const opt of opts) {
       if (!nonBlank(opt?.optionId) || ids.has(opt.optionId) || (opt.name !== undefined && !nonBlank(opt.name)) ||
           !["allow_once", "reject_once", "allow_always", "reject_always"].includes(opt.kind)) {
-        return { outcome: "cancelled" }
+        return deny()
       }
       ids.add(opt.optionId)
       if (opt.kind === "allow_once") {
-        if (allowOpt) return { outcome: "cancelled" }
+        if (allowOpt) return deny()
         allowOpt = opt.optionId
       } else if (opt.kind === "reject_once") {
-        if (denyOpt) return { outcome: "cancelled" }
+        if (denyOpt) return deny()
         denyOpt = opt.optionId
       }
     }
-    if (!allowOpt) return { outcome: "cancelled" }
+    if (!allowOpt) return deny()
+    if (h) {
+      // This only releases agy's MCP wrapper. The host independently decides
+      // whether to run the HTTP request and its denial remains an MCP error.
+      if (!observed || observed.used || observed.terminal || observed.name !== toolCall.name || !h.provision.listed ||
+          ("status" in toolCall && toolCall.status !== undefined && toolCall.status !== "pending" && toolCall.status !== "in_progress") ||
+          !this.harnessTool(s, turn, observed.name.slice(OC_PREFIX.length))) return deny()
+      observed.used = true
+      return { outcome: "selected", optionId: allowOpt }
+    }
 
     const toolName = toolCall.name ?? toolCall.kind ?? toolCall.title ?? toolCall.toolCallId!
     const title = String(params.toolCall?.title ?? toolName)
@@ -2707,6 +2896,16 @@ export class SessionBridgeManager {
     }
   }
 
+  private canAskHarness(turn: ActiveTurn, id?: string): boolean {
+    const h = turn.harness
+    if (!h?.provision.listed) return false
+    if (id === undefined) return true
+    if (!nonBlank(id)) return false
+    const observation = h.observations.get(id)
+    return observation === undefined ||
+      (observation !== null && !observation.terminal && observation.name === `${OC_PREFIX}${OPENCODE_QUESTION_TOOL}`)
+  }
+
   private async handleElicitation(
     s: BridgeSession,
     params: AcpElicitationRequestParams,
@@ -2714,6 +2913,18 @@ export class SessionBridgeManager {
     const turn = this.liveTurn(s)
     const owner = s.settlingOwner
     if (!turn) return { action: "cancel" }
+    if (turn.harness) {
+      // The transport validates form fields and responses. Only translate
+      // agy's qN form, never arbitrary metadata or an associated native call.
+      const properties = (params.requestedSchema as { properties?: unknown } | undefined)?.properties
+      if (params.mode !== "form" || !nonBlank(params.message) || !properties ||
+          !Object.keys(properties).every(key => /^q\d+(_other)?$/.test(key)) ||
+          !this.canAskHarness(turn, params.toolCallId) ||
+          this.harnessTool(s, turn, OPENCODE_QUESTION_TOOL) !== OPENCODE_QUESTION_TOOL) {
+        this.warnHarness(turn)
+        return { action: "decline" }
+      }
+    }
     let bridged
     try {
       bridged = elicitationToQuestions(params)
@@ -2728,7 +2939,8 @@ export class SessionBridgeManager {
       return { action: "decline" }
     }
     const answers = await this.askOpenCodeQuestions(s, bridged.questions, params.toolCallId)
-    if (s.settlingOwner !== owner || this.liveTurn(s) !== turn) {
+    if (s.settlingOwner !== owner || this.liveTurn(s) !== turn ||
+        (turn.harness && !this.canAskHarness(turn, params.toolCallId))) {
       return { action: "cancel" }
     }
     if (!answers) {
@@ -2774,8 +2986,8 @@ export class SessionBridgeManager {
       this.diag(s, "question bridge: OpenCode question tool unavailable")
       return undefined
     }
-    const nativeToolCallId = this.findNativeQuestionCall(turn, questions, toolCallIdHint)
-    if (!nativeToolCallId) {
+    const nativeToolCallId = turn.harness ? undefined : this.findNativeQuestionCall(turn, questions, toolCallIdHint)
+    if (!turn.harness && !nativeToolCallId) {
       this.diag(s, "question bridge: could not identify agy's ask_question call", undefined, {
         openNativeTools: [...turn.activeNativeTools.keys()].length,
       })
@@ -2792,6 +3004,7 @@ export class SessionBridgeManager {
         resolved: false,
         resolve,
         userQuestion: true,
+        elicitationId: toolCallIdHint,
         nativeToolCallId,
         bypassNativeTools: nativeToolCallId === undefined,
       })
@@ -2844,7 +3057,8 @@ export class SessionBridgeManager {
       }
     }
 
-    const openCodeToolName = s.contextSnapshot?.mcpSafeToOriginal.get(mcpToolName) ?? mcpToolName
+    const openCodeToolName = this.harnessTool(s, turn, mcpToolName)
+    if (!openCodeToolName) return { content: [{ type: "text", text: TOOL_UNAVAILABLE }], isError: true }
     const toolCallId = `oc_relay_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
 
     return new Promise<McpCallToolResult>((resolve) => {
@@ -2902,6 +3116,17 @@ export class SessionBridgeManager {
     let unsent = turn.controller && !turn.writingSteers && !turn.promptSettled
       ? [...turn.pendingMcpCalls.values()].filter((c) => !c.emittedToOpenCode)
       : []
+    if (turn.harness) {
+      unsent = unsent.filter(call => {
+        if ((!call.userQuestion || this.canAskHarness(turn, call.elicitationId)) &&
+            this.harnessTool(s, turn, call.mcpName) === call.openCodeToolName) return true
+        turn.pendingMcpCalls.delete(call.toolCallId)
+        call.abortCleanup?.()
+        call.resolved = true
+        call.resolve({ content: [{ type: "text", text: TOOL_UNAVAILABLE }], isError: true })
+        return false
+      })
+    }
 
     // An identified ask_question must not block its own dispatch, but it
     // stays unconfirmed until every unrelated blocker has actually cleared.
@@ -2909,9 +3134,7 @@ export class SessionBridgeManager {
     for (const call of unsent) {
       if (call.nativeToolCallId) settleIds.add(call.nativeToolCallId)
     }
-    if (unsent.length && (
-      turn.wrapperCandidates?.size || [...turn.activeNativeTools.keys()].some((id) => !settleIds.has(id))
-    )) {
+    if (unsent.length && [...turn.activeNativeTools.keys()].some((id) => !settleIds.has(id))) {
       // Only the unidentified question may bypass, not its batch mates.
       unsent = unsent.filter((c) => c.userQuestion && c.bypassNativeTools)
       settleIds.clear()
@@ -2992,7 +3215,7 @@ export class SessionBridgeManager {
     s: BridgeSession,
     turn: ActiveTurn,
     abortSignal: AbortSignal | undefined,
-    onStart: (controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>) => void,
+    onStart: (controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>) => void | Promise<void>,
     readerRequest?: number,
   ): ReadableStream<LanguageModelV3StreamPart> {
     let stepController: ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined
@@ -3014,7 +3237,7 @@ export class SessionBridgeManager {
             turn.controllerCleanup = () => abortSignal.removeEventListener("abort", onAbort)
           }
         }
-        onStart(controller)
+        return onStart(controller)
       },
       cancel: () => {
         if (s.activeTurn === turn && turn.controller === stepController) {
@@ -3067,7 +3290,6 @@ export class SessionBridgeManager {
   }
 
   private finishControllerWithError(turn: ActiveTurn, error: Error): void {
-    turn.wrapperCandidates?.clear()
     const ctrl = this.detachController(turn)
     if (!ctrl) {
       turn.bufferedParts.push({ type: "error", error })
@@ -3083,8 +3305,6 @@ export class SessionBridgeManager {
     const kind = update.sessionUpdate
     if (isConfigUpdate(update)) {
       if (s.resetLock) return
-      s.lastModeApplied = undefined
-      s.lastModelId = undefined
       if (!s.config) return
       const previousMode = s.reportedMode ?? s.mode
       const previousError = s.lastError
@@ -3092,7 +3312,10 @@ export class SessionBridgeManager {
       const request = s.modeRequest
       if (request?.observing) request.observed = undefined
       try {
-        applyConfigUpdate(s.config, update)
+        if (applyConfigUpdate(s.config, update)) {
+          s.lastModeApplied = undefined
+          s.lastModelId = undefined
+        }
         const observed = kind === "current_mode_update" ? update.currentModeId :
           findConfigOption(update.configOptions, "mode")?.currentValue
         if (request?.observing) request.observed = observed
@@ -3106,6 +3329,8 @@ export class SessionBridgeManager {
           }
         }
       } catch {
+        s.lastModeApplied = undefined
+        s.lastModelId = undefined
         s.modeChangeFailed = requested
         s.lastError = MODE_FAILED
       }
@@ -3147,6 +3372,19 @@ export class SessionBridgeManager {
     if (kind === "usage_update") {
       if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
         s.lastContextUsed = update.used
+      }
+      const current = this.liveTurn(s)
+      if (current) {
+        const { size, cost } = update
+        const metadata: NonNullable<LanguageModelV3Usage["raw"]> = current.usageMetadata ?? {}
+        if (typeof size === "number" && Number.isSafeInteger(size) && size >= 0) metadata.acpContextSize = size
+        if (cost && typeof cost === "object" && "amount" in cost && "currency" in cost &&
+            typeof cost.amount === "number" && Number.isFinite(cost.amount) && cost.amount >= 0 &&
+            typeof cost.currency === "string" && /^(?:[A-Z]{3}|credits)$/.test(cost.currency)) {
+          // Cumulative session observation, not a charge for this host step.
+          metadata.acpSessionCost = { amount: cost.amount, currency: cost.currency }
+        }
+        if (Object.keys(metadata).length) current.usageMetadata = metadata
       }
       return
     }
@@ -3303,8 +3541,9 @@ export class SessionBridgeManager {
     }
 
     if (kind === "tool_call" || kind === "tool_call_update") {
+      if (turn.harness) return this.observeHarness(s, turn, update)
       const callId = String(update.toolCallId ?? "")
-      if (!callId || turn.relayedUpdateIds.has(callId)) return
+      if (!callId) return
 
       const status = typeof update.status === "string" ? update.status.trim() : ""
       const progress = turn.guard ? progressSample(update.progress) : undefined
@@ -3324,48 +3563,11 @@ export class SessionBridgeManager {
       if (native) {
         noteProgress(native)
       } else {
-        if (turn.nativeToolText?.has(callId)) return
-        const candidate = turn.wrapperCandidates?.get(callId)
-        if (!candidate && kind !== "tool_call") return
-        const name = candidate?.name ?? String(update.name ?? update.kind ?? "tool")
-        if (name.startsWith("mcp_oc_")) {
-          turn.relayedUpdateIds.add(callId)
-          turn.guard?.progress()
-          return
-        }
-        const start = candidate ?? {
+        if (kind !== "tool_call" || turn.nativeToolText?.has(callId)) return
+        const name = String(update.name ?? update.kind ?? "tool")
+        if (name.startsWith(OC_PREFIX)) return
+        const start = {
           name, kind: update.kind, title: update.title, rawInput: update.rawInput ?? update.args ?? {}, status, progress,
-        }
-        if (s.codeModeEnabled && name === "call_mcp_tool") {
-          // agy may announce the wrapper before its destination. Only top-level
-          // fields identify it; nulls in a later patch don't erase prior input.
-          const input: Record<string, unknown> = candidate?.rawInput ?? Object.create(null)
-          for (const patch of [update.args, update.rawInput]) {
-            if (!patch || typeof patch !== "object" || Array.isArray(patch)) continue
-            for (const [key, value] of Object.entries(patch)) if (value != null) input[key] = value
-          }
-          const { ServerName, ToolName } = input
-          if (ServerName === "oc" && typeof ToolName === "string" && ToolName.trim()) {
-            turn.relayedUpdateIds.add(callId)
-            turn.guard?.progress()
-            // The batch timer may already have fired against this blocker.
-            if (turn.wrapperCandidates?.delete(callId)) this.tryFlushToolCalls(s, turn)
-            return
-          }
-          const external = typeof ServerName === "string" && ServerName.trim() !== "" && ServerName !== "oc"
-          if (candidate) {
-            if (!external && !terminal) return noteProgress(candidate)
-            if (status) candidate.status = status
-            if (progress !== undefined) candidate.progress = progress
-            turn.wrapperCandidates?.delete(callId)
-          } else if (!external && !terminal && kind === "tool_call" && update.name === "call_mcp_tool") {
-            if (turn.guard) {
-              recordToolOutputs(start, update)
-              turn.guard.progress()
-            }
-            ;(turn.wrapperCandidates ??= new Map()).set(callId, { ...start, rawInput: input })
-            return
-          }
         }
         if (turn.guard) recordToolOutputs(start, update)
         native = this.startNativeTool(turn, callId, start)
@@ -3426,7 +3628,6 @@ export class SessionBridgeManager {
     const toolName = turn.activeNativeTools.get(toolCallId)?.name
     if (toolName === undefined) return
     turn.activeNativeTools.delete(toolCallId)
-    turn.relayedUpdateIds.add(toolCallId)
     this.emitPart(turn, {
       type: "tool-result",
       toolCallId,
@@ -3438,10 +3639,6 @@ export class SessionBridgeManager {
   }
 
   private finishUnconfirmedNativeTools(turn: ActiveTurn): void {
-    if (turn.wrapperCandidates) {
-      for (const [id, start] of turn.wrapperCandidates) this.startNativeTool(turn, id, start)
-      turn.wrapperCandidates.clear()
-    }
     for (const [toolCallId, { name: toolName }] of turn.activeNativeTools) {
       this.emitPart(turn, {
         type: "tool-result",
@@ -3486,7 +3683,9 @@ export class SessionBridgeManager {
     turn.promptSettled = true
     this.cancelPendingPermissions(turn)
     if (!s.modeChangeFailed) s.lastError = null
-    if (turn.controller && !turn.dispatchedCallIds.size) return this.finalizeTurnStop(s, turn)
+    // A parked reader can reattach just before the old RPC settles. The
+    // continuation still owns its project check and any follow-up dispatch.
+    if (turn.controller && !turn.writingSteers && !turn.dispatchedCallIds.size) return this.finalizeTurnStop(s, turn)
 
     // An already dispatched step can outlive the last reply. Keep its IDs
     // for routing, not an undispatched relay that now has no ACP caller.
@@ -3609,10 +3808,13 @@ export class SessionBridgeManager {
     results: ReturnType<typeof extractToolResultsFromPrompt>,
     delivery: Delivery | undefined,
     target: ReturnType<typeof resolveAcpModelTarget>,
-    signal?: AbortSignal,
+    options: LanguageModelV3CallOptions,
   ): ReadableStream<LanguageModelV3StreamPart> {
     const { proc, acpSessionId } = turn
-    return this.createBoundStream(s, turn, signal, (controller) => {
+    // Fence incomplete HTTP bodies even when the same prompt spans steps.
+    // Fully received calls stay queued for the normal flush-time recheck.
+    if (turn.harness && s.settlingOwner?.turn === turn) s.settlingOwner.harnessStep = {}
+    return this.createBoundStream(s, turn, options.abortSignal, async (controller) => {
       // C can commit after the host prepared [tool results, B] but before
       // doStream. Deliver that boundary intact, then yield the reader for C.
       turn.yieldAfterWrites = delivery?.steered
@@ -3626,6 +3828,35 @@ export class SessionBridgeManager {
         this.rejectLostRelay(s, turn)
         return false
       }
+      if (turn.harness) {
+        if (!current()) return
+        const available = stepTools(options)
+        turn.harness.called.clear()
+        turn.harness.available = () => false
+        turn.writingSteers = true
+        for (const observation of turn.harness.observations.values()) {
+          if (observation) observation.used = true
+        }
+        try {
+          if (turn.primary && !delivery) throw new AcpPreflightError(HARNESS_CONTEXT_FAILED)
+          this.commitHarnessContext(s, delivery)
+          if (turn.harness.provision.context !== (s.contextSnapshot?.systemText ?? "")) {
+            throw new AcpPreflightError("The OpenCode agent changed. The previous tool step was stopped.")
+          }
+          await this.sessionDirectory(s)
+          if (!current()) return
+          this.preflight(s.cwd, s.codeModeEnabled)
+          if (!delivery?.unverified) turn.harness.available = available
+        } catch (err) {
+          if (!current()) return
+          if (delivery) this.steering.refuseUnsent(s.sessionID, delivery.request)
+          const message = err instanceof AcpPreflightError ? err.message : HARNESS_CONTEXT_FAILED
+          this.finishTurnCleanStop(s, turn, message, "acp_preflight_failed", true)
+          this.cancelTurn(s, turn)
+          this.notifyChanged(s.sessionID)
+          return
+        }
+      }
       const release = () => {
         if (!current()) return
         turn.writingSteers = false
@@ -3638,7 +3869,11 @@ export class SessionBridgeManager {
           if (call.resolved) continue
           call.resolved = true
           const result = results.get(id) ?? { text: `Tool result missing for ${id}`, isError: true }
-          call.resolve({ content: [{ type: "text", text: result.text }], isError: result.isError })
+          // V3 may lower a typed host denial to ordinary text. Only an
+          // authenticated projection can disambiguate that primary step.
+          const isError = result.isError || delivery?.toolErrorIds?.has(id) === true ||
+            (!!turn.harness && !!turn.primary && !delivery?.toolErrorIds)
+          call.resolve({ content: [{ type: "text", text: result.text }], isError })
         }
         turn.dispatchedCallIds.clear()
         turn.guard?.syncWaits()
@@ -3655,6 +3890,7 @@ export class SessionBridgeManager {
       // A local refusal is not a failed transport write. Keep the real tool
       // results flowing to their owner, but never replay refused inputs.
       const configured = () => configurationReady(s, target) &&
+        (!turn.harness || turn.harness.provision.context === (s.contextSnapshot?.systemText ?? "")) &&
         s.lastDispatchedModel === turn.modelID && turn.modelID === target.baseModelId &&
         s.acpToolsSignature === acpToolsSignatureFor(s)
       const refusal = proc.supportsImages === false && hasImage(delivery.inputs)
@@ -3672,6 +3908,7 @@ export class SessionBridgeManager {
       const freshOwner = !s.settlingOwner
       if (freshOwner) {
         turn.promptResult = undefined
+        turn.usageMetadata = undefined
         s.lastContextUsed = undefined
         turn.dispatchedAt = performance.now()
         s.firstUpdateMs = undefined
@@ -3744,7 +3981,7 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified, raw: stopReason ?? "end_turn" },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed, turn.usageMetadata),
       providerMetadata: { [ACP_PROVIDER_ID]: local ? { localStatus: true } : { acp: true } },
     })
 
@@ -3877,13 +4114,22 @@ export class SessionBridgeManager {
         if (auxiliary && (s.stopSetup || s.activeTurn || s.settlingPrompt)) {
           return { stream: bridge.createImmediateTextStream("Antigravity ACP is busy with the current turn.", "acp_busy") }
         }
+        // Auxiliary requests have no verified primary context. Never borrow a
+        // prior persona or history, or turn a diagnostic into generated text.
+        if (auxiliary && bridge.isHarnessEnabled(sessionID)) {
+          return { stream: bridge.createImmediateStopStream("harness_auxiliary_unsupported") }
+        }
         const step = auxiliary ? [] : latestToolStep(options.prompt, !!delivery)
         const existingTurn = s.activeTurn
         const targetForRequest = () => resolveAcpModelTarget(bridge.catalog, modelID, variant)
-        if (step.length && existingTurn?.dispatchedCallIds.size && !existingTurn.controller && !existingTurn.auxiliary) {
+        const staged = delivery?.unverified ? undefined : delivery?.harnessContext
+        const changedPersona = existingTurn?.harness &&
+          existingTurn.harness.provision.context !== (staged?.systemText ?? s.contextSnapshot?.systemText ?? "")
+        if (step.length && existingTurn?.dispatchedCallIds.size && !existingTurn.controller && !existingTurn.auxiliary &&
+            !(changedPersona && verifiedInput && delivery.users.length)) {
           const results = extractToolResultsFromPrompt(step, existingTurn.dispatchedCallIds)
           if (results.size) {
-            return { stream: bridge.resumeTurn(s, existingTurn, results, delivery, targetForRequest(), options.abortSignal) }
+            return { stream: bridge.resumeTurn(s, existingTurn, results, delivery, targetForRequest(), options) }
           }
         }
         // The verified human follow-up owns the parked failure even if another
@@ -3940,6 +4186,9 @@ export class SessionBridgeManager {
           }
         }
         if (delivery?.unverified) {
+          if (bridge.isHarnessEnabled(sessionID) && delivery.harnessContext === null) {
+            return { stream: bridge.createImmediateTextStream(HARNESS_CONTEXT_FAILED, "acp_preflight_failed") }
+          }
           return { stream: bridge.createImmediateTextStream(DELIVERY_UNAVAILABLE, "delivery_unavailable") }
         }
         // No fresh verified input = no ownership transfer, even after the
@@ -3952,11 +4201,13 @@ export class SessionBridgeManager {
         }
         const history = delivery?.history ?? options.prompt
         const needsHandoff = hasUnseenNonAcpAssistantHistory(history)
-        if (delivery && existingTurn?.awaitingSteer && !needsHandoff && !s.resetLock &&
+        const sameTools = !staged || !existingTurn?.harness ||
+          harnessSignature(staged.tools) === s.contextSnapshot?.toolSignature
+        if (delivery && existingTurn?.awaitingSteer && !needsHandoff && !changedPersona && sameTools && !s.resetLock &&
             s.proc && !s.proc.isClosed && s.acpToolsSignature === acpToolsSignatureFor(s)) {
           const target = targetForRequest()
           if (s.lastDispatchedModel === modelID && s.lastModelId === target.acpModelId && s.lastThoughtLevel === target.thoughtLevel) {
-            return { stream: bridge.resumeTurn(s, existingTurn, new Map(), delivery, target, options.abortSignal) }
+            return { stream: bridge.resumeTurn(s, existingTurn, new Map(), delivery, target, options) }
           }
         }
 
@@ -3980,6 +4231,9 @@ export class SessionBridgeManager {
           options.abortSignal?.throwIfAborted()
           if (bridge.disposed) throw new PluginDisposedError()
           if (setupError) throw setupError
+          if (delivery && bridge.isHarnessEnabled(sessionID) && !delivery.harnessContext) {
+            throw new AcpPreflightError(HARNESS_CONTEXT_FAILED)
+          }
         }
         const onAbort = () => {
           if (delivery && !setupError && s.stopSetup === stopSetup) bridge.steering.invalidate(sessionID, delivery.request)
@@ -4044,12 +4298,27 @@ export class SessionBridgeManager {
           }
         }
 
+        // Preparing another context isn't an ownership transfer. Only publish
+        // after this request owns setup and any earlier shared start is done.
+        if (delivery && bridge.isHarnessEnabled(sessionID)) {
+          if (s.startLock) {
+            try { await wait(s.startLock) } catch (err) {
+              if (!(err instanceof StaleAcpStartError)) throw err
+            }
+            checkSetup()
+          }
+          bridge.commitHarnessContext(s, delivery)
+        }
+
         // T3-Code-style create_with_handoff (v0.2.0): never hit a thread lock.
         // Normal ACP-to-ACP flow (no unseen non-ACP turns) uses the raw thin
         // prompt; switching back after normal-model turns starts a fresh agy
         // session on the SAME live proc (no respawn/re-auth) and sends a
         // plain-text-only handoff (no tool/reasoning replay).
         if (needsHandoff) {
+          const cwd = bridge.isHarnessEnabled(sessionID) ? await wait(bridge.sessionDirectory(s)) : s.cwd
+          checkSetup()
+          bridge.preflight(cwd, s.codeModeEnabled)
           await wait(bridge.softResetForHandoff(sessionID))
         }
         checkSetup()
@@ -4166,8 +4435,9 @@ export class SessionBridgeManager {
               // callers join this single write even if the foreground aborts.
               s.deferredSessionId = undefined
               s.startProc = proc
+              const profile = s.profile
               await wait(bridge.trackStart(s, bridge.markHandoff(sessionID, acpSessionId)
-                .then(() => bridge.runStorageSet(sessionID, acpSessionId))))
+                .then(() => bridge.runStorageSet(sessionID, acpSessionId, profile))))
               checkOwner()
             }
             // A concurrent mode RPC can queue behind the model gate. Never
@@ -4183,6 +4453,10 @@ export class SessionBridgeManager {
         }
         const { proc, acpSessionId } = ensured
         const generation = s.startGeneration
+        if (bridge.isHarnessEnabled(sessionID)) {
+          await wait(bridge.sessionDirectory(s))
+          checkSetup()
+        }
 
         // T3-Code-style create_with_handoff: plain-text-only history when
         // switching back after normal-model turns, else raw thin prompt.
@@ -4208,7 +4482,7 @@ export class SessionBridgeManager {
           : delivery
             ? delivery.inputs.flatMap((input) => buildThinAcpPromptBlocks([input]))
             : buildThinAcpPromptBlocks(options.prompt)
-        if (s.pendingPreambleSessionId === acpSessionId) {
+        if (s.pendingPreambleSessionId === acpSessionId && !(s.profile && s.contextSnapshot?.systemText)) {
           const preamble = bridge.readPreamble(s.sessionID, s.cwd, undefined, s.contextSnapshot?.agent)
           if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
         }
@@ -4220,15 +4494,23 @@ export class SessionBridgeManager {
           throw new AcpPreflightError("Antigravity ACP configuration changed. Your prompt was not sent.")
         }
 
+        const harness = bridge.preflight(s.cwd, s.codeModeEnabled)
+        const provision = s.relayOwner?.provision
+        if (harness && (!provision || provision.proc !== proc || s.profile !== bridge.desiredProfile(s) ||
+            provision.signature !== acpToolsSignatureFor(s))) {
+          throw new AcpPreflightError("OpenCode harness tools changed. Your prompt was not sent.")
+        }
         const turn: ActiveTurn = {
           proc, acpSessionId, generation,
+          harness: harness && provision ? {
+            provision, available: stepTools(options), observations: new Map(), called: new Map(),
+          } : undefined,
           primary: !!delivery,
           auxiliary,
           modelID,
           bufferedParts: [],
           partSeq: 0,
           activeNativeTools: new Map(),
-          relayedUpdateIds: new Set(),
           pendingMcpCalls: new Map(),
           dispatchedCallIds: new Set(),
           promptSettled: false,
@@ -4260,6 +4542,10 @@ export class SessionBridgeManager {
             if (bridge.steering.takeOutputLoss(sessionID)) {
               bridge.emitStatus(turn, "The previous response may be incomplete. Verify any tool effects before repeating work.")
             }
+          }
+          const unavailable = s.contextSnapshot?.unavailableSchemas
+          if (unavailable?.length) {
+            bridge.emitStatus(turn, `Unsupported ACP input schema; tools unavailable: ${unavailable.join(", ")}.\n`)
           }
           turn.dispatchedAt = performance.now()
           if (process.env.ANTIGRAVITY_ACP_TIMING === "1") {

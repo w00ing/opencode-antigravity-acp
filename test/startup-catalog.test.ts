@@ -1,12 +1,34 @@
-import { expect, spyOn, test } from "bun:test"
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { Effect, Stream } from "effect"
-import { buildModelCatalog, FALLBACK_MODELS } from "../src/acp-client.js"
+import * as acpClient from "../src/acp-client.js"
 import plugin from "../src/index.js"
 import { resetSharedCatalogForTests, SessionBridgeManager } from "../src/session-bridge.js"
 
+const { buildModelCatalog, FALLBACK_MODELS } = acpClient
 const liveID = "gemini-4-carbon"
 const models = { availableModels: [{ modelId: liveID, name: "Gemini 4 Carbon" }] }
-const directory = "/mock/startup"
+const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME"
+let directory: string
+let root: string
+let previous: Record<string, string | undefined>
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-startup-"))
+  directory = path.join(root, "workspace")
+  fs.mkdirSync(path.join(directory, ".git"), { recursive: true })
+  previous = { [homeKey]: process.env[homeKey], AGY_BIN: process.env.AGY_BIN }
+  process.env[homeKey] = root
+  process.env.AGY_BIN = path.join(root, "missing-binary")
+})
+afterEach(() => {
+  for (const [key, value] of Object.entries(previous)) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+  fs.rmSync(root, { recursive: true, force: true })
+})
 
 function context(cache?: unknown) {
   return {
@@ -47,12 +69,12 @@ test.each(["missing", "stale", "fresh"])("%s catalog at plugin startup", async (
   const gate = new Promise<void>((resolve) => { release = resolve })
   let pending: Promise<boolean> | undefined
   const refresh = proto.refreshModelsInBackground
+  const discover = spyOn(acpClient, "discoverAcpModels").mockImplementation(async () => {
+    discoveries++
+    await gate
+    return buildModelCatalog({ models })
+  })
   const spy = spyOn(proto, "refreshModelsInBackground").mockImplementation(function (this: SessionBridgeManager) {
-    this["discoverModelsFn"] = async () => {
-      discoveries++
-      await gate
-      return buildModelCatalog({ models })
-    }
     return pending = refresh.call(this)
   })
   try {
@@ -71,6 +93,7 @@ test.each(["missing", "stale", "fresh"])("%s catalog at plugin startup", async (
     release()
     await pending
     spy.mockRestore()
+    discover.mockRestore()
     resetSharedCatalogForTests()
   }
 })
@@ -83,6 +106,7 @@ test.each(["Code Mode", "Pure ACP"])("session/new updates live catalog in %s", a
   const bridge = new SessionBridgeManager(context() as any, directory, undefined, {
     onCatalogChanged: () => calls.push("changed"),
     createProc: () => ({
+      supportsHttpMcp: true,
       initialize: async () => calls.push("initialize"),
       authenticate: async () => calls.push("authenticate"),
       newSession: async ({ mcpServers }: any) => {
@@ -96,11 +120,13 @@ test.each(["Code Mode", "Pure ACP"])("session/new updates live catalog in %s", a
     }) as any,
   })
   try {
-    Object.assign(bridge["mcpRelay"], { start: async () => {}, urlForSession: () => "http://mock.invalid", authHeaders: () => [] })
-    const session = bridge["getOrCreateSession"]("startup")
-    session.codeModeEnabled = codeMode
+    if (!codeMode) await bridge.setCodeMode("startup", false)
+    bridge.updateContextSnapshot("startup", { agent: "build", systemText: "", tools: {} })
     expect(bridge.getModels().some((m) => m.id === liveID)).toBe(false)
-    await bridge["ensureAcpSession"](session)
+    await bridge.warmSession("startup")
+    const deadline = Date.now() + 2000
+    while (bridge.getState("startup").starting && Date.now() < deadline) await new Promise(r => setTimeout(r, 5))
+    expect(bridge.getState("startup")).toMatchObject({ starting: false, connected: true, acpSessionId: "live" })
     expect(calls).toEqual(["initialize", "authenticate", "new", "changed"])
     expect(names).toEqual(codeMode ? ["oc"] : [])
     expect(bridge.getModels().map((m) => m.id)).toEqual([liveID])

@@ -1,10 +1,14 @@
 import { expect, mock, test } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart as Part } from "@ai-sdk/provider"
 import { Effect } from "effect"
 import {
   AcpProtocolError,
   AcpTransportClosedError,
   type AcpContentBlock,
+  type AcpMcpServerHttp,
   type AcpProcessOptions,
   type AcpPromptResult,
   type AcpSessionUpdate,
@@ -15,7 +19,7 @@ import { resetSharedCatalogForTests, SessionBridgeManager } from "../src/session
 const sid = "ses-liveness"
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 
-// All I/O is fake. Give queued reactions a turn, but never hang on an orphaned reader.
+// For in-memory reactions only. Session setup and teardown use real loopback I/O.
 function promptly<T>(promise: PromiseLike<T>) {
   return Promise.race([promise, tick().then(() => { throw new Error("Still pending after a turn of the event loop") })])
 }
@@ -42,9 +46,13 @@ async function closed(stream: ReadableStream<Part>, whilePending?: (parts: Part[
   }
 }
 
-function fixture() {
+const stored = (id: string) => ({ profile: "opencode-harness-v1", id })
+const inputSchema = { type: "object", properties: { input: { type: "string" } } } as const
+const execute = { type: "function", name: "execute", inputSchema } as const
+type Setup = { mcpServers: readonly AcpMcpServerHttp[] }
+
+function fixture(directory: string) {
   resetSharedCatalogForTests()
-  const directory = "/repo"
   const store = new Map<string, unknown>()
   const assert = mock(async () => {})
   let storageHold: { key: string; entered: () => void; wait: Promise<void> } | undefined
@@ -71,11 +79,32 @@ function fixture() {
   const newSession = mock(async () => ({ sessionId: "acp" }))
   const readPreamble = mock((): string | undefined => undefined)
   const setMode = mock(async (): Promise<unknown> => ({}))
-  const setModel = mock(async (): Promise<unknown> => ({}))
+  const setModel = mock(async (_sid: string, _model: string): Promise<unknown> => ({}))
   const cancel = mock(async (_sessionId: string) => true)
   const prompts: { sessionId: string; blocks: readonly AcpContentBlock[] }[] = []
+  // Wait for the actual setup request before inspecting a deliberately stalled RPC.
+  let listed = Promise.withResolvers<void>()
+  const afterList = () => listed.promise.then(tick)
+  async function discover({ mcpServers }: Setup) {
+    if (!bridge.getState(sid).codeModeEnabled) {
+      expect(mcpServers).toEqual([])
+      return
+    }
+    expect(mcpServers).toHaveLength(1)
+    const [oc] = mcpServers
+    expect(oc).toMatchObject({ name: "oc", type: "http" })
+    const res = await fetch(oc.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...Object.fromEntries(oc.headers!.map(h => [h.name, h.value])) },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    })
+    expect(await res.json()).toMatchObject({ result: { tools: [{ name: "execute" }] } })
+    listed.resolve()
+    listed = Promise.withResolvers<void>()
+  }
   function fake({ onUpdate, onExit, onPermissionRequest, onElicitation }: AcpProcessOptions) {
     const reply = Promise.withResolvers<AcpPromptResult>()
+    const resume = mock(async () => ({}))
     const proc = {
       isClosed: false, reply, setModel, cancel,
       notifyCancel: mock(async (_sessionId: string) => {}),
@@ -90,7 +119,9 @@ function fixture() {
         }
       },
       authenticate: async () => ({}),
-      newSession: () => newSession(), resumeSession: mock(async (_request: { sessionId: string }) => ({})),
+      async newSession(request: Setup) { await discover(request); return newSession() },
+      resumeSession: mock(async (request: Setup & { sessionId: string }) => { await discover(request); return resume() }),
+      resume,
       setMode, setConfigOption: mock(async (_sid: string, _key: string, _value: string): Promise<unknown> => undefined),
       closeSession: async () => {},
       prompt(sessionId: string, blocks: readonly AcpContentBlock[], options?: { onWrite?: (written: Promise<void>) => void }) {
@@ -115,13 +146,26 @@ function fixture() {
       return proc as any
     },
   })
-  bridge.mcpRelay.start = bridge.mcpRelay.stop = async () => {}
-  bridge.mcpRelay.urlForSession = () => "mock:relay"
-  bridge.mcpRelay.authHeaders = () => []
+  let tools: LanguageModelV3CallOptions["tools"]
+  function snapshot(description: string) {
+    tools = [{ ...execute, description }]
+    bridge.updateContextSnapshot(sid, {
+      systemText: "", agent: "build", tools: { execute: { description, input: inputSchema } },
+    })
+  }
+  snapshot("Execute")
+  async function pure(question = false) {
+    await bridge.setCodeMode(sid, false)
+    tools = question ? [{ type: "function", name: "question", inputSchema: {} }] : []
+    bridge.updateContextSnapshot(sid, {
+      systemText: "", agent: "build", tools: question ? { question: { description: "Synthetic", input: {} } } : {},
+    })
+  }
   const lm = bridge.createLanguageModel("gemini-4-neon")
   async function warm() {
+    const ready = afterList()
     await bridge.warmSession(sid)
-    await tick()
+    await ready
     expect(bridge.getState(sid)).toMatchObject({ starting: false, connected: true, acpSessionId: "acp" })
     return procs[0]
   }
@@ -138,7 +182,7 @@ function fixture() {
       type: "tool-result", toolCallId, toolName: answer ? "question" : "execute", output: { type: "text", value: answer ?? "done" },
     }] })
     const use = model === "gemini-4-neon" ? lm : bridge.createLanguageModel(model)
-    return (await use.doStream({ prompt, headers: { "x-opencode-session-id": sid }, abortSignal })).stream
+    return (await use.doStream({ prompt, tools, headers: { "x-opencode-session-id": sid }, abortSignal })).stream
   }
   function holdStorageGet(key: string) {
     const entered = Promise.withResolvers<void>()
@@ -155,13 +199,14 @@ function fixture() {
   let disposing: Promise<void> | undefined
   const unload = () => disposing ??= bridge.disposeAll()
   return {
-    bridge, procs, open, warm, gate, initialize, newSession, readPreamble, setMode, setModel, cancel, prompts,
+    bridge, procs, open, warm, pure, snapshot, afterList, gate, initialize, newSession, readPreamble, setMode, setModel, cancel, prompts,
     store, storage: ctx.storage, unload, options: ctx.options, assert, changed, holdStorageGet,
   }
 }
 
 async function withBridge(run: (f: ReturnType<typeof fixture>) => Promise<void>) {
-  const f = fixture()
+  const directory = mkdtempSync(join(tmpdir(), "opencode-liveness-"))
+  const f = fixture(directory)
   const keys = ["ANTIGRAVITY_ACP_DEBUG_TOOLS", "ANTIGRAVITY_ACP_NATIVE_TOOLS", "AGY_PROMPT_TIMEOUT_MS"]
   const previous = keys.map((key) => process.env[key])
   for (const key of keys) delete process.env[key]
@@ -175,7 +220,11 @@ async function withBridge(run: (f: ReturnType<typeof fixture>) => Promise<void>)
     }
     f.gate.resolve()
     for (const proc of f.procs) proc.reply.resolve({ stopReason: "end_turn" })
-    await promptly(f.unload())
+    try {
+      await f.unload()
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
   }
 }
 
@@ -212,9 +261,9 @@ test.each(["resolve", "reject"])("setModel can %s after disposal without fallbac
   withBridge(async (f) => {
     f.setModel.mockImplementation(() => f.gate.promise)
     const opening = f.open()
-    await tick()
+    await f.afterList()
     expect(f.setModel).toHaveBeenCalledTimes(1)
-    await promptly(f.unload())
+    await f.unload()
     expect(f.procs[0].isClosed).toBe(true)
     if (outcome === "reject") f.gate.reject(new Error("setModel rejected after disposal"))
     else f.gate.resolve()
@@ -224,22 +273,27 @@ test.each(["resolve", "reject"])("setModel can %s after disposal without fallbac
     expectStop(await closed(stream), "plugin_disposed")
   }))
 
-test("unload closes active text and native work before spare disposal settles", () => withBridge(async (f) => {
+test("unload closes active text and native work before an idle session's disposal settles", () => withBridge(async (f) => {
+  await f.pure()
   const stream = await f.open()
   f.procs[0].send(native)
   f.procs[0].send(text("partial"))
-  await f.bridge.warmSession()
+  const other = "ses-idle"
+  await f.bridge.setCodeMode(other, false)
+  await f.bridge.warmSession(other)
   await tick()
-  const spare = f.procs[1]
-  spare.dispose = async () => { spare.isClosed = true; await f.gate.promise }
+  expect(f.bridge.getState(other)).toMatchObject({ connected: true, busy: false })
+  const idle = f.procs[1]
+  idle.dispose = async () => { idle.isClosed = true; await f.gate.promise }
   void f.unload()
   await tick()
-  expect(spare.isClosed).toBe(true)
+  expect(idle.isClosed).toBe(true)
   expectInterrupted(await closed(stream), "plugin_unloaded", "text")
 }))
 
 test.each(["reject", "exit"] as const)("%s alone closes open blocks and unconfirmed native work once", (loss) =>
   withBridge(async (f) => {
+    await f.pure()
     const stream = await f.open()
     const [proc] = f.procs
     proc.send(native)
@@ -253,6 +307,7 @@ test.each(["reject", "exit"] as const)("%s alone closes open blocks and unconfir
   }))
 
 test("text after run_command leaves the turn open for a late result and valid reply before exit", () => withBridge(async (f) => {
+  await f.pure()
   const stream = await f.open()
   const [proc] = f.procs
   proc.send(native)
@@ -272,12 +327,10 @@ test("text after run_command leaves the turn open for a late result and valid re
   expectStop(parts, "end_turn", false)
 }))
 
-test("loss after relay dispatch consumes the matching continuation without replay", () => withBridge(async (f) => {
+test("loss after relay dispatch consumes the matching continuation without replay", () => guarded(async (f, clock) => {
   const stream = await f.open()
-  const bridge = f.bridge as any
-  const session = bridge.sessions.get(sid)
-  const relay = bridge.handleIncomingMcpCall(sid, "execute", {}, new AbortController().signal)
-  bridge.tryFlushToolCalls(session, session.activeTurn)
+  const result = relay(f)
+  clock.advance(60)
   const first = await closed(stream)
   const call = first.find((p) => p.type === "tool-call")
   expect(call).toMatchObject({ toolName: "execute", providerExecuted: false })
@@ -290,7 +343,7 @@ test("loss after relay dispatch consumes the matching continuation without repla
   const parts = await closed(continuation)
   expectStop(parts, "acp_transport_lost")
   expect(parts.some((p) => p.type === "tool-call")).toBe(false)
-  await promptly(relay)
+  await promptly(result)
   expect(f.bridge.getState(sid).busy).toBe(false)
 }))
 
@@ -300,7 +353,7 @@ test("stale abort, update and prompt rejection cannot disturb the replacement tu
   const [old] = f.procs
   old.exit()
   await closed(first)
-  const next = await promptly(f.open())
+  const next = await f.open()
   abort.abort()
   old.send(text("stale"))
   old.reject()
@@ -326,7 +379,7 @@ test("a closed proc's late exit cannot cancel its replacement during initialize"
   expect(f.bridge.getState(sid).starting).toBe(true)
   old.exit()
   f.gate.resolve()
-  const stream = await promptly(opening)
+  const stream = await opening
   expect(f.procs).toHaveLength(2)
   expect(f.prompts).toHaveLength(1)
   f.procs[1].send(text("replacement"))
@@ -341,7 +394,7 @@ async function expectHandoff(f: ReturnType<typeof fixture>, stream: ReadableStre
   expectStop(await closed(stream), "end_turn", false)
   expect(f.procs).toHaveLength(1)
   expect(f.bridge.getState(sid).acpSessionId).toBe(sessionId)
-  expect(f.store.get(`antigravity-acp:session:${sid}`)).toBe(sessionId)
+  expect(f.store.get(`antigravity-acp:session:${sid}`)).toEqual(stored(sessionId))
   expect(f.prompts).toEqual([{ sessionId, blocks: [
     { type: "text", text: expect.stringContaining("Prior ACP answer") },
     { type: "text", text: "winner" },
@@ -349,36 +402,32 @@ async function expectHandoff(f: ReturnType<typeof fixture>, stream: ReadableStre
 }
 
 test("superseding a tools refresh shares one new session and hands history to the winner", () => withBridge(async (f) => {
-  const proc = await f.warm()
-  f.bridge.updateContextSnapshot(sid, {
-    systemText: "", agent: "build", tools: { execute: { description: "Synthetic", input: {} } },
-  })
+  await f.warm()
+  f.snapshot("Updated execute")
   let refreshes = 0
-  proc.newSession = async () => {
+  f.newSession.mockImplementation(async () => {
     const n = ++refreshes
     if (n === 1) await f.gate.promise
     return { sessionId: `refresh-${n}` }
-  }
+  })
   const stale = f.open({ followUp: "superseded" })
-  await tick()
+  await f.afterList()
   expect(refreshes).toBe(1)
   const winner = f.open({ followUp: "winner" })
   expectStop(await closed(await promptly(stale)), "superseded")
   await tick()
   f.gate.resolve()
-  const stream = await promptly(winner)
+  const stream = await winner
   expect(refreshes).toBe(1)
   await expectHandoff(f, stream, "refresh-1")
 }))
 
 test("failed tools refresh invalidated by reset cannot retry on the next generation", () => guarded(async (f) => {
   const old = await f.warm()
-  f.bridge.updateContextSnapshot(sid, {
-    systemText: "", agent: "build", tools: { execute: { description: "Synthetic", input: {} } },
-  })
+  f.snapshot("Updated execute")
   f.newSession.mockImplementationOnce(() => f.gate.promise.then(() => ({ sessionId: "unused" })))
   const opening = f.open()
-  await tick()
+  await f.afterList()
   expect(f.newSession).toHaveBeenCalledTimes(2)
   const reset = f.bridge.resetSession(sid)
   f.gate.reject(new Error("refresh rejected after reset"))
@@ -395,24 +444,22 @@ test("failed tools refresh invalidated by reset cannot retry on the next generat
 test.each(["acp_refresh_failed", "acp_transport_lost"])("failed tools refresh stops locally as %s until explicit resume", (raw) =>
   guarded(async (f, clock) => {
     const old = await f.warm()
-    f.bridge.updateContextSnapshot(sid, {
-      systemText: "", agent: "build", tools: { execute: { description: "Synthetic", input: {} } },
-    })
+    f.snapshot("Updated execute")
     f.newSession.mockImplementationOnce(async () => {
       if (raw === "acp_transport_lost") throw new AcpTransportClosedError("stdout_end")
       throw new Error("SYNTHETIC_ONLY")
     })
-    const parts = await closed(await promptly(f.open({ followUp: "USER_PAYLOAD" })))
+    const parts = await closed(await f.open({ followUp: "USER_PAYLOAD" }))
     expectStop(parts, raw)
     expect(JSON.stringify(parts)).not.toMatch(/SYNTHETIC_ONLY|USER_PAYLOAD/)
     expect(f.procs).toHaveLength(1)
     expect(f.newSession).toHaveBeenCalledTimes(2) // warm + one refresh
     expect(old.resumeSession).not.toHaveBeenCalled()
     expect(f.prompts).toHaveLength(0)
-    expect(f.store.get(`antigravity-acp:session:${sid}`)).toBe("acp")
+    expect(f.store.get(`antigravity-acp:session:${sid}`)).toEqual(stored("acp"))
     clock.idle()
 
-    const next = await promptly(f.open({ followUp: "winner" }))
+    const next = await f.open({ followUp: "winner" })
     expect(f.procs[1].resumeSession.mock.calls.map(([r]) => r.sessionId)).toEqual(["acp"])
     expect(f.newSession).toHaveBeenCalledTimes(2)
     f.procs[1].reply.resolve({ stopReason: "end_turn" })
@@ -426,7 +473,7 @@ test("abort after a fresh install preserves ACP history for the first real promp
   const abort = new AbortController()
   f.setMode.mockImplementationOnce(() => f.gate.promise)
   const opening = f.open({ followUp: "aborted", abortSignal: abort.signal })
-  await tick()
+  await f.afterList()
   expect(f.setMode).toHaveBeenCalledTimes(1)
   expect(f.bridge.getState(sid).acpSessionId).toBe("acp")
   abort.abort()
@@ -440,9 +487,9 @@ test("exit before first dispatch preserves preamble and history once on same-ID 
   f.readPreamble.mockReturnValue("Synthetic preamble")
   f.setModel.mockImplementationOnce(() => f.gate.promise)
   const opening = f.open({ followUp: "never dispatched" })
-  await tick()
+  await f.afterList()
   expect(f.setModel).toHaveBeenCalledTimes(1)
-  expect(f.store.get(`antigravity-acp:session:${sid}`)).toBe("acp")
+  expect(f.store.get(`antigravity-acp:session:${sid}`)).toEqual(stored("acp"))
   f.procs[0].exit()
   expectStop(await closed(await promptly(opening)), "acp_transport_lost")
   f.gate.resolve()
@@ -450,7 +497,7 @@ test("exit before first dispatch preserves preamble and history once on same-ID 
   expect(f.procs).toHaveLength(1)
   expect(f.prompts).toHaveLength(0)
 
-  const winner = await promptly(f.open({ followUp: "winner" }))
+  const winner = await f.open({ followUp: "winner" })
   const resumed = f.procs[1]
   expect(resumed.resumeSession.mock.calls.map(([request]) => request.sessionId)).toEqual(["acp"])
   expect(f.newSession).toHaveBeenCalledTimes(1)
@@ -471,7 +518,7 @@ test.each(["rejected", "cancelled", "retired"])("preamble after dispatch and abo
   guarded(async (f) => {
     f.readPreamble.mockReturnValue("Synthetic preamble")
     const abort = new AbortController()
-    const first = await promptly(f.open({ abortSignal: abort.signal }))
+    const first = await f.open({ abortSignal: abort.signal })
     const [old] = f.procs
     abort.abort()
     expect((await closed(first)).at(-1)?.type).toBe("error")
@@ -482,7 +529,8 @@ test.each(["rejected", "cancelled", "retired"])("preamble after dispatch and abo
     }
 
     const next = f.open({ followUp: "next" })
-    await tick()
+    if (outcome === "retired") await f.afterList()
+    else await tick()
     if (outcome === "retired") {
       expect(f.procs[1].resumeSession.mock.calls.map(([r]) => r.sessionId)).toEqual(["acp"])
       expect(f.prompts).toHaveLength(2)
@@ -517,7 +565,9 @@ function fakeClock() {
   const pending = new Set<Timer>()
   Object.assign(globalThis, {
     setTimeout(fn: (...args: any[]) => void, ms: number, ...args: any[]) {
-      if (![0, 1, 60, 2000, interval, interval + 1, fallback, maximum].includes(ms)) return real.setTimeout(fn, ms, ...args)
+      // Bun's loopback HTTP setup needs real 1ms timers. Keep zero observable
+      // so the disabled guard cannot accidentally schedule an immediate expiry.
+      if (![0, 60, 2000, interval, interval + 1, fallback, maximum].includes(ms)) return real.setTimeout(fn, ms, ...args)
       const timer = new Timer(now + ms, () => fn(...args))
       pending.add(timer)
       return timer
@@ -624,8 +674,8 @@ test.each(["new", "resume"])("same-chunk session/%s config changes apply before 
       return { sessionId: "acp", configOptions: reply }
     }
     if (method === "resume") {
-      f.store.set(`antigravity-acp:session:${sid}`, "acp")
-      f.initialize.mockImplementationOnce(async () => { f.procs[0].resumeSession.mockImplementationOnce(setup) })
+      f.store.set(`antigravity-acp:session:${sid}`, stored("acp"))
+      f.initialize.mockImplementationOnce(async () => { f.procs[0].resume.mockImplementationOnce(setup) })
     } else f.newSession.mockImplementationOnce(setup)
     const stream = await f.open()
     expect(f.prompts).toHaveLength(0)
@@ -754,6 +804,7 @@ test("config-only effort variants sharing a model ID switch high → low once", 
       const lm = f.bridge.createLanguageModel(model)
       for (const variant of ["high", "low", "low"]) {
         const { stream } = await lm.doStream({
+          tools: [execute],
           headers: { "x-opencode-session-id": sid, "x-opencode-variant": variant },
           prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }],
         })
@@ -794,7 +845,7 @@ test("explicit reset waits for a stopped prompt but can retire a wedged cancelle
     await tick()
     clock.advance(1999)
     expect(old.isClosed).toBe(false)
-    expect(f.store.get(`antigravity-acp:session:${sid}`)).toBe("acp")
+    expect(f.store.get(`antigravity-acp:session:${sid}`)).toEqual(stored("acp"))
     clock.advance(1)
     expect(await promptly(reset)).toMatchObject({ connected: false, acpSessionId: null })
     expect(old.killImmediate).toHaveBeenCalledTimes(1)
@@ -876,7 +927,7 @@ test("silent prompt expires from dispatch, not setup; cancel cannot block kill o
   guarded(async (f, clock) => {
     f.setModel.mockImplementationOnce(() => f.gate.promise)
     const opening = f.open({ followUp: "USER_PAYLOAD" })
-    await tick()
+    await f.afterList()
     clock.idle()
     expect(f.prompts).toHaveLength(0)
     f.gate.resolve()
@@ -896,12 +947,12 @@ test("silent prompt expires from dispatch, not setup; cancel cannot block kill o
     expect(f.cancel).not.toHaveBeenCalled()
     notice(await closed(stream))
     expect(f.bridge.getState(sid)).toMatchObject({ busy: false, connected: false })
-    expect(f.store.get(`antigravity-acp:session:${sid}`)).toBe("acp")
+    expect(f.store.get(`antigravity-acp:session:${sid}`)).toEqual(stored("acp"))
     expect(f.prompts).toHaveLength(1)
     clock.idle()
 
     f.options.promptTimeoutMs = interval + 1
-    const next = await promptly(f.open({ followUp: "explicit" }))
+    const next = await f.open({ followUp: "explicit" })
     const resumed = f.procs[1]
     expect(resumed.resumeSession.mock.calls.map(([r]) => r.sessionId)).toEqual(["acp"])
     expect(f.prompts.slice(1)).toEqual([{ sessionId: "acp", blocks: [{ type: "text", text: "explicit" }] }])
@@ -922,105 +973,33 @@ function relay(f: ReturnType<typeof fixture>, abort = new AbortController()) {
   return (f.bridge as any).handleIncomingMcpCall(sid, "execute", { input: "QUEUED_INPUT" }, abort.signal) as Promise<unknown>
 }
 
-test.each(["pending", "full", "direct"])("near expiry: first %s relay tool announcement renews only once", (kind) =>
-  guarded(async (f, clock) => {
-    const stream = await f.open()
-    const [proc] = f.procs
-    const start = {
-      sessionUpdate: "tool_call", toolCallId: "relay", status: "pending",
-      name: kind === "direct" ? "mcp_oc_execute" : "call_mcp_tool",
-      ...(kind === "full" ? { rawInput: { ServerName: "oc", ToolName: "execute" } } : {}),
-    }
-    clock.advance(interval - 1)
-    if (kind !== "pending") {
-      proc.send({ ...start, sessionUpdate: "tool_call_update" })
-      clock.armed(1)
-    }
-    proc.send(start)
-    clock.armed()
-    clock.advance(interval - 1)
-    proc.send({ ...start })
-    proc.send({ sessionUpdate: "tool_call_update", toolCallId: "relay", _meta: { timestamp: 1 } })
-    clock.armed(1)
-    clock.advance(1)
-    notice(await closed(stream))
-  }))
-
-test("near expiry: identifying a pending destination renews once even if a shell still blocks dispatch", () =>
-  guarded(async (f, clock) => {
-    const stream = await f.open()
-    const [proc] = f.procs
-    proc.send(native)
-    proc.send({ sessionUpdate: "tool_call", toolCallId: "wrapper", name: "call_mcp_tool", rawInput: { ServerName: "oc" } })
-    const queued = relay(f)
-    clock.advance(60)
-    clock.armed(interval - 60)
-    clock.advance(interval - 61)
-    const identified = { sessionUpdate: "tool_call_update", toolCallId: "wrapper", rawInput: { ToolName: "execute" } }
-    proc.send(identified)
-    clock.armed()
-    clock.advance(interval - 1)
-    proc.send({ ...identified })
-    clock.armed(1)
-    clock.advance(1)
-    notice(await closed(stream))
-    expect(await promptly(queued)).toMatchObject({ isError: true })
-  }))
-
-test.each([0, 2])("silent shell with %i queued relays expires without leaking arguments", (count) => guarded(async (f, clock) => {
+test("a silent shell expires without leaking arguments even if cancellation throws", () => guarded(async (f, clock) => {
+  await f.pure()
   const stream = await f.open()
   const [proc] = f.procs
+  clock.advance(interval - 1)
+  proc.send({ ...native, sessionUpdate: "tool_call_update" })
+  clock.armed(1)
   proc.send(native)
-  if (count) proc.send(text("partial"))
-  else proc.notifyCancel.mockImplementation(() => { throw new Error("cannot notify") })
-  const queued = Array.from({ length: count }, () => relay(f))
-  clock.advance(60)
-  clock.armed(interval - 60)
+  clock.armed()
+  proc.notifyCancel.mockImplementation(() => { throw new Error("cannot notify") })
+  clock.advance(interval - 1)
+  proc.send({ ...native })
   proc.send({ sessionUpdate: "tool_call_update", toolCallId: "n", status: "in_progress" })
-  clock.advance(interval - 60)
+  clock.armed(1)
+  clock.advance(1)
   const parts = await closed(stream)
   expect(proc.killImmediate).toHaveBeenCalledTimes(1)
-  if (count) expectInterrupted(parts, timeout, "text")
-  else expect(parts.find((p) => p.type === "tool-result")).toMatchObject({ ...bash, result: { status: "unknown" }, isError: true })
+  expect(parts.find((p) => p.type === "tool-result")).toMatchObject({ ...bash, result: { status: "unknown" }, isError: true })
   const warning = notice(parts)
   expect(warning).toMatch(/\b1\b[^.;,\n]*native|native[^.;,\n]*\b1\b/i)
-  if (count) expect(warning).toMatch(/\b2\b[^.;,\n]*queued|queued[^.;,\n]*\b2\b/i)
   expect(warning).toMatch(/unknown|unconfirmed|not (?:\w+ )*confirm|uncertain|cannot confirm/i)
-  for (const call of queued) expect(await promptly(call)).toMatchObject({ isError: true })
   expect(f.prompts).toHaveLength(1)
 }))
 
-test("a pending Code Mode wrapper without a destination cannot dispatch execute or pause expiry", () =>
-  guarded(async (f, clock) => {
-    await f.bridge.setCodeMode(sid, true)
-    const stream = await f.open()
-    const wrapper = { toolCallId: "wrapper", toolName: "acp_call_mcp_tool" }
-    f.procs[0].send({
-      sessionUpdate: "tool_call", toolCallId: wrapper.toolCallId, name: "call_mcp_tool", status: "pending",
-      title: "oc.execute", rawInput: { Arguments: { input: "SYNTHETIC_ONLY" } },
-    })
-    const queued = relay(f)
-    clock.advance(60)
-    clock.armed(interval - 60)
-    const update = { sessionUpdate: "tool_call_update", toolCallId: wrapper.toolCallId }
-    f.procs[0].send({ ...update, progress: 42 })
-    clock.armed()
-    clock.advance(10)
-    f.procs[0].send({ ...update, progress: 42 })
-    clock.armed(interval - 10)
-    f.procs[0].send({ ...update, rawInput: {} })
-    clock.armed(interval - 10)
-    const parts = await closed(stream, () => clock.advance(interval - 10))
-    expect(await promptly(queued)).toMatchObject({ isError: true })
-    expect(parts.filter((p) => p.type === "tool-call")).toMatchObject([{ ...wrapper, providerExecuted: true }])
-    expect(parts.filter((p) => p.type === "tool-result")).toMatchObject([{ ...wrapper, result: { status: "unknown" }, isError: true }])
-    const warning = notice(parts)
-    expect(warning).toMatch(/\b1\b[^.;,\n]*native|native[^.;,\n]*\b1\b/i)
-    expect(warning).toMatch(/\b1\b[^.;,\n]*queued|queued[^.;,\n]*\b1\b/i)
-  }))
-
 test("real progress renews the full interval; noise and a completed shell still leave the prompt unanswered", () =>
   guarded(async (f, clock) => {
+    await f.pure()
     const stream = await f.open()
     const [proc] = f.procs
     const tool = { sessionUpdate: "tool_call_update", toolCallId: "n" }
@@ -1056,16 +1035,16 @@ test("real progress renews the full interval; noise and a completed shell still 
     expect(parts.filter((p) => p.type === "tool-result")).toMatchObject([{ ...bash, result: "SHELL_OUTPUT", isError: false }])
   }))
 
-test.each(["run_command", "call_mcp_tool"])("%s output snapshots renew only on changed fields", (name) =>
+test.each(["output", "content"])("native %s snapshots renew only on changed fields", (field) =>
   guarded(async (f, clock) => {
-    await f.bridge.setCodeMode(sid, true)
+    await f.pure()
     const stream = await f.open()
     const [proc] = f.procs
     const tool = { sessionUpdate: "tool_call_update", toolCallId: "n" }
     const content = (line: string) => [{ type: "content", content: { type: "text", text: line } }]
-    const initial = () => name === "call_mcp_tool" ? { content: content("one") } : { output: { step: 1 } }
+    const initial = () => field === "content" ? { content: content("one") } : { output: { step: 1 } }
     clock.advance(10)
-    proc.send({ ...native, name, status: "pending", ...initial() })
+    proc.send({ ...native, status: "pending", ...initial() })
     clock.armed()
     clock.advance(10)
     proc.send({ ...tool, status: "pending", ...initial() })
@@ -1107,6 +1086,7 @@ test.each(["run_command", "call_mcp_tool"])("%s output snapshots renew only on c
 
 test.each(["replace tail", "append", "append same text"])("long ACP output snapshot: %s renews once", (change) =>
   guarded(async (f, clock) => {
+    await f.pure()
     const stream = await f.open()
     const [proc] = f.procs
     const tool = { sessionUpdate: "tool_call_update", toolCallId: "n" }
@@ -1137,6 +1117,7 @@ test.each(["replace tail", "append", "append same text"])("long ACP output snaps
 
 test("output snapshot tracking is per tool and never deduplicates agent deltas or final results", () =>
   guarded(async (f, clock) => {
+    await f.pure()
     const stream = await f.open()
     const [proc] = f.procs
     const tool = { sessionUpdate: "tool_call_update", toolCallId: "n", rawOutput: "waiting" }
@@ -1163,6 +1144,7 @@ test("output snapshot tracking is per tool and never deduplicates agent deltas o
 
 test("only awaited permission assertions pause expiry, until the last overlapping answer", () =>
   guarded(async (f, clock) => {
+    await f.pure()
     const stream = await f.open()
     const [proc] = f.procs
     const request = {
@@ -1170,13 +1152,11 @@ test("only awaited permission assertions pause expiry, until the last overlappin
       options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
     }
     clock.advance(1)
-    // Malformed options never start an assertion (including in auto mode
-    // and for the MCP relay), so they must not renew the inactivity guard.
+    // Malformed options never start an assertion in either Auto or Ask.
     const malformed = { ...request, options: [{ optionId: "allow" }] }
     expect(await proc.permission(malformed)).toEqual({ outcome: "cancelled" })
     await f.bridge.setMode(sid, "default")
-    expect(await proc.permission({ ...malformed, toolCall: { toolCallId: "mcp", name: "mcp_oc_execute" } }))
-      .toEqual({ outcome: "cancelled" })
+    expect(await proc.permission(malformed)).toEqual({ outcome: "cancelled" })
     expect(f.assert).not.toHaveBeenCalled()
     const stale = clock.armed(interval - 1)
     const second = Promise.withResolvers<void>()
@@ -1199,38 +1179,34 @@ test("only awaited permission assertions pause expiry, until the last overlappin
     notice(await closed(stream))
   }))
 
-const questionContext = {
-  systemText: "", agent: "build", tools: { question: { description: "Synthetic", input: {} } },
-}
 const questionForm = {
   sessionId: "acp", toolCallId: "n", mode: "form",
   requestedSchema: { type: "object", properties: { q1_other: { type: "string", title: "Pick?" } } },
 }
 
-test("near expiry: stray updates, entry-aborted relays and unavailable questions do not renew", () =>
+test.each(["execute", "question"])("near expiry: %s rejected on entry does not renew", (name) =>
   guarded(async (f, clock) => {
+    if (name === "question") await f.pure()
     const stream = await f.open()
     const [proc] = f.procs
     clock.advance(interval - 1)
-    const stray = { sessionUpdate: "tool_call_update", status: "pending" }
-    proc.send({ ...stray, toolCallId: "a", name: "mcp_oc_execute" })
-    proc.send({ ...stray, toolCallId: "b", name: "call_mcp_tool", rawInput: { ServerName: "oc", ToolName: "execute" } })
-    clock.armed(1)
-    const abort = new AbortController()
-    abort.abort()
-    expect(await promptly(relay(f, abort))).toMatchObject({ isError: true })
-    clock.armed(1)
-    expect(await promptly(proc.elicit(questionForm))).toEqual({ action: "cancel" })
+    if (name === "execute") {
+      const abort = new AbortController()
+      abort.abort()
+      expect(await promptly(relay(f, abort))).toMatchObject({ isError: true })
+    } else {
+      expect(await promptly(proc.elicit(questionForm))).toEqual({ action: "cancel" })
+    }
     clock.armed(1)
     clock.advance(1)
     notice(await closed(stream))
   }))
 
-test.each(["execute", "question", "blocked execute", "blocked question"])("near expiry: %s admission survives batching", (scenario) =>
+test.each(["execute", "question", "blocked question"])("near expiry: %s admission survives batching", (scenario) =>
   guarded(async (f, clock) => {
     const question = scenario.endsWith("question")
     const blocked = scenario.startsWith("blocked")
-    if (question) f.bridge.updateContextSnapshot(sid, questionContext)
+    if (question) await f.pure(true)
     const stream = await f.open()
     const [proc] = f.procs
     if (blocked) proc.send({ ...native, toolCallId: "shell" })
@@ -1242,12 +1218,13 @@ test.each(["execute", "question", "blocked execute", "blocked question"])("near 
     clock.advance(1)
     if (blocked) {
       clock.armed(interval - 60)
-      const duplicate = question ? proc.elicit(questionForm) : undefined
+      const duplicate = proc.elicit(questionForm)
       clock.advance(60)
       clock.armed(interval - 120)
       clock.advance(interval - 120)
-      notice(await closed(stream))
-      if (duplicate) expect(await promptly(duplicate)).toEqual({ action: "cancel" })
+      const warning = notice(await closed(stream))
+      expect(warning).toMatch(/\b2\b[^.;,\n]*queued|queued[^.;,\n]*\b2\b/i)
+      expect(await promptly(duplicate)).toEqual({ action: "cancel" })
     } else {
       const parts = await closed(stream)
       expect(parts.filter((p) => p.type === "tool-call" && !p.providerExecuted)).toMatchObject([
@@ -1264,7 +1241,7 @@ test.each(["execute", "question", "blocked execute", "blocked question"])("near 
 
 test("an identified question queued behind a separate native shell cannot pause expiry", () =>
   guarded(async (f, clock) => {
-    f.bridge.updateContextSnapshot(sid, questionContext)
+    await f.pure(true)
     const stream = await f.open()
     const [proc] = f.procs
     proc.send({ ...native, toolCallId: "shell" })
@@ -1288,13 +1265,13 @@ test("an identified question queued behind a separate native shell cannot pause 
     })
   }))
 
-test.each(["run_command", "call_mcp_tool"])("an identified question dispatches once only after %s unblocks", (name) =>
+test("an identified question dispatches once only after the native shell unblocks", () =>
   guarded(async (f, clock) => {
-    f.bridge.updateContextSnapshot(sid, questionContext)
+    await f.pure(true)
     const stream = await f.open()
     const [proc] = f.procs
     proc.send({ ...native, name: "ask_question" })
-    proc.send({ sessionUpdate: "tool_call", toolCallId: "blocker", name, status: "pending" })
+    proc.send({ ...native, toolCallId: "blocker", status: "pending" })
     const answer = proc.elicit(questionForm)
     clock.advance(60)
     clock.armed(interval - 60)
@@ -1319,7 +1296,7 @@ test.each(["run_command", "call_mcp_tool"])("an identified question dispatches o
 test.each(["execute", "question"])("detached %s pauses until its result, then resumes the same prompt", (name) =>
   guarded(async (f, clock) => {
     const question = name === "question"
-    if (question) f.bridge.updateContextSnapshot(sid, questionContext)
+    if (question) await f.pure(true)
     const stream = await f.open()
     const [proc] = f.procs
     if (question) proc.send({ ...native, name: "ask_question" })
@@ -1373,7 +1350,7 @@ test.each(["stop", "reject", "abort", "quota", "unload", "transport"])("%s clear
       case "reject": proc.reply.reject(new Error("synthetic rejection")); break
       case "abort": abort.abort(); break
       case "quota": proc.send(text("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached")); break
-      case "unload": await promptly(f.unload()); break
+      case "unload": await f.unload(); break
       case "transport": proc.reject(); break
     }
     const parts = await closed(stream)
@@ -1427,7 +1404,7 @@ test("softResetForHandoff waits for a pending setModel before closing or restart
     await promptly(resetting)
     expect(closeSession).toHaveBeenCalledTimes(1)
     expect(events.indexOf("close")).toBeGreaterThan(events.indexOf("setModel:done"))
-    const stream = await promptly(winner)
+    const stream = await winner
     expect(events.lastIndexOf("setModel:start")).toBeGreaterThan(events.indexOf("close"))
     expect(calls).toBe(2)
     expect(f.prompts).toEqual([{ sessionId: "acp", blocks: [{ type: "text", text: "Check" }] }])
@@ -1492,7 +1469,7 @@ test.each(["abort", "supersede"] as const)("softResetForHandoff waits for a pend
     await promptly(resetting)
     expect(closeSession).toHaveBeenCalledTimes(1)
     expect(events.indexOf("close")).toBeGreaterThan(events.indexOf("config:done"))
-    const stream = await promptly(winner)
+    const stream = await winner
     expect(configCalls).toEqual([["model", "gemini-4-neon"]])
     expect(events.indexOf("setModel:1")).toBeGreaterThan(events.indexOf("close"))
     expect(setModelCalls).toBe(1)
@@ -1524,7 +1501,7 @@ test("softResetForHandoff unblocks a waiting B within the 2s bound when fake dis
     clock.advance(1)
     await tick()
     await promptly(resetting)
-    const stream = await promptly(bOpening)
+    const stream = await bOpening
     expect(old.isClosed).toBe(true)
     expect(f.procs).toHaveLength(2)
     expect(f.prompts).toEqual([
@@ -1561,16 +1538,13 @@ test.each(["setModel", "model", "thought_level"] as const)(
     expect(f.setModel).toHaveBeenCalledTimes(failKey === "setModel" ? 1 : 0)
     const model = "model=gemini-4-neon", effort = "thought_level=high"
     expect(configCalls).toEqual(failKey === "setModel" ? [] : failKey === "model" ? [model] : [model, effort])
-    const session = (f.bridge as any).sessions.get(sid)
-    expect(session.lastModelId).toBeUndefined()
 
     const stream = await promptly(f.open())
     expect(f.setModel).toHaveBeenCalledTimes(failKey === "setModel" ? 2 : 0)
     expect(configCalls).toEqual(failKey === "setModel" ? [] :
       failKey === "model" ? [model, model, effort] : [model, effort, effort])
     expect(f.prompts).toEqual([{ sessionId: "acp", blocks: [{ type: "text", text: "Check" }] }])
-    expect(session.lastModelId).toBe("gemini-4-neon-high")
-    expect(session.lastThoughtLevel).toBe("high")
+    if (failKey === "setModel") expect(f.setModel.mock.calls).toEqual(Array(2).fill(["acp", "gemini-4-neon-high"]))
     f.procs.at(-1)!.reply.resolve({ stopReason: "end_turn" })
     expectStop(await closed(stream), "end_turn", false)
   }))
@@ -1643,9 +1617,9 @@ test("legacy steer cancellation retires a hung proc at the 2s bound without anot
     expect(f.bridge.getState(sid)).toMatchObject({ connected: false, acpSessionId: null })
     expect(f.prompts).toHaveLength(1)
     expect(f.procs).toHaveLength(1)
-    expect(f.store.get(`antigravity-acp:session:${sid}`)).toBe("acp")
+    expect(f.store.get(`antigravity-acp:session:${sid}`)).toEqual(stored("acp"))
 
-    const next = await promptly(f.open({ followUp: "explicit" }))
+    const next = await f.open({ followUp: "explicit" })
     expect(f.procs).toHaveLength(2)
     const resumed = f.procs[1]
     expect(resumed.resumeSession.mock.calls.map(([request]) => request.sessionId)).toEqual(["acp"])

@@ -1,5 +1,5 @@
 import { expect, mock, test } from "bun:test"
-import type { ChildProcessWithoutNullStreams } from "node:child_process"
+import { spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { EventEmitter } from "node:events"
 import fs from "node:fs"
 import os from "node:os"
@@ -32,6 +32,9 @@ function fakeStdin() {
 function fixture(
   stdin: Writable | ReturnType<typeof fakeStdin> = new PassThrough(),
   options: {
+    cwd?: string
+    harness?: boolean
+    harnessContext?: string
     onUpdate?: (sessionId: string, update: any) => void
     onLog?: (level: "warn" | "debug", message: string, meta?: Record<string, unknown>) => void
   } = {},
@@ -636,13 +639,17 @@ test("authenticate sends explicit oauth-personal methodId on the wire", async ()
 
 async function actualArgv(
   perSession: string | undefined,
-  options: { dangerouslySkipPermissions?: boolean; extraDirs?: readonly string[] },
+  options: { harness?: boolean; harnessContext?: string; dangerouslySkipPermissions?: boolean; extraDirs?: readonly string[] },
 ) {
   let dir: string | undefined
   let proc: AcpProcess | undefined
   const undo: (() => void)[] = []
   try {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-argv-"))
+    if (options.harness) {
+      undo.push(setEnv("HOME", dir))
+      fs.mkdirSync(path.join(dir, ".git"))
+    }
     const capture = path.join(dir, "argv.jsonl")
     const binary = path.join(dir, "fake-agy")
     fs.writeFileSync(
@@ -680,6 +687,369 @@ async function actualArgv(
     }
   }
 }
+
+const bundle = path.resolve(import.meta.dir, "../src/harness")
+const profileId = "opencode-harness-v1"
+
+test("harness spawn selects only the plugin agent without bypassing permissions", async () => {
+  expect(await actualArgv(undefined, {
+    harness: true, dangerouslySkipPermissions: true, extraDirs: ["/untrusted"],
+  })).toEqual([["acp", "--stdio", "--agent", profileId, "--add-dir", bundle]])
+})
+
+async function inHarnessWorkspace(run: (cwd: string, root: string) => Promise<void>) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-profile-"))
+  const restore = setEnv("HOME", root)
+  try {
+    fs.mkdirSync(path.join(root, ".git"))
+    const cwd = path.join(root, "nested")
+    fs.mkdirSync(cwd)
+    await run(cwd, root)
+  } finally {
+    restore()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+}
+
+const profileFile = `.agents/agents/${profileId}.md`
+
+async function withRuntime(run: (cwd: string, tmp: string) => Promise<void>) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "acp-runtime-"))
+  try {
+    await inHarnessWorkspace(async (cwd) => {
+      const restore = setEnv("TMPDIR", tmp)
+      try {
+        await run(cwd, tmp)
+      } finally {
+        restore()
+      }
+    })
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
+test("harness persona identity is versioned, deterministic and distinct from the fixed argv selector", async () => {
+  const { harnessProfileId } = await import("../src/harness-profile.js")
+  expect(harnessProfileId()).toBe(profileId)
+  expect(harnessProfileId("")).toBe(profileId)
+  expect(harnessProfileId(payload)).toMatch(/^opencode-harness-v1:[\da-f]{64}$/)
+  expect(harnessProfileId(payload)).not.toBe(harnessProfileId(`${payload}!`))
+  const [args] = await actualArgv(undefined, { harness: true, harnessContext: payload })
+  const directory = args.at(-1)!
+  expect(args).toEqual(["acp", "--stdio", "--agent", profileId, "--add-dir", directory])
+  expect(directory).not.toContain(payload)
+  expect(path.dirname(directory)).toBe(fs.realpathSync.native(os.tmpdir()))
+  expect(fs.existsSync(directory)).toBe(false)
+})
+
+test("harness releases a live persona when the owning runtime exits without disposal", () =>
+  withRuntime(async (cwd, tmp) => {
+    const modulePath = path.join(path.dirname(bundle), "harness-profile.ts")
+    const result = spawnSync(process.execPath, ["--no-env-file", "--no-install", "-e", `
+      import { leaseHarnessProfile } from ${JSON.stringify(modulePath)}
+      import fs from "node:fs"
+      const lease = leaseHarnessProfile(process.cwd(), "test persona")
+      if (!fs.existsSync(lease.directory + "/${profileFile}")) process.exit(1)
+    `], { cwd, env: { HOME: cwd, TMPDIR: tmp, AGY_BIN: "/usr/bin/false" } })
+    expect(result.status).toBe(0)
+    expect(fs.readdirSync(tmp)).toEqual([])
+  }))
+
+test("harness personas are private, body-only and independently retired on disposal and exit", () =>
+  withRuntime(async (cwd, tmp) => {
+    const dirs = () => fs.readdirSync(tmp).map((name) => path.join(tmp, name))
+    const first = fixture(fakeStdin(), { cwd, harness: true, harnessContext: payload })
+    const [a] = dirs()
+    const second = fixture(fakeStdin(), { cwd, harness: true, harnessContext: "other persona" })
+    try {
+      expect(dirs()).toHaveLength(2)
+      const b = dirs().find((dir) => dir !== a)!
+      const base = fs.readFileSync(path.join(bundle, profileFile), "utf8")
+      for (const [dir, persona] of [[a, payload], [b, "other persona"]]) {
+        for (const sub of ["", ".agents", ".agents/agents"]) {
+          expect(fs.lstatSync(path.join(dir, sub)).mode & 0o777).toBe(0o700)
+        }
+        const file = path.join(dir, profileFile)
+        expect(fs.lstatSync(file).mode & 0o777).toBe(0o600)
+        expect(fs.readFileSync(file)).toEqual(Buffer.from(`${base}\n## OpenCode persona\n\n${persona}\n`))
+      }
+      const disposed = first.proc.dispose()
+      expect(dirs()).toEqual([b])
+      first.exit()
+      await disposed
+      second.child.stderr.write(payload)
+      second.exit()
+      await tick()
+      expect(dirs()).toEqual([])
+      expect(second.onExit).toHaveBeenCalledWith(0, null, "")
+    } finally {
+      first.exit()
+      second.exit()
+    }
+  }))
+
+for (const method of ["newSession", "resumeSession", "prompt"] as const) {
+  test(`harness checks the live persona before ${method} reaches stdin`, () =>
+    withRuntime(async (cwd, tmp) => {
+      const stdin = fakeStdin()
+      const f = fixture(stdin, { cwd, harness: true, harnessContext: payload })
+      try {
+        await initializeObserved({ ...f, stdin }, { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } })
+        const [dir] = fs.readdirSync(tmp)
+        expect(dir).toBeDefined()
+        const file = path.join(tmp, dir, profileFile)
+        if (method === "prompt") fs.chmodSync(file, 0o644)
+        else if (method === "newSession") fs.appendFileSync(file, "changed")
+        else {
+          fs.unlinkSync(file)
+          fs.symlinkSync(path.join(bundle, profileFile), file)
+        }
+        if (method === "prompt") {
+          const [result, written] = await bothSettled(observe(f.proc))
+          expect(rejected(result)).toBe(rejected(written))
+          expect(rejected(result).message).toMatch(/harness profile/)
+        } else {
+          const mcpServers = [{ type: "http" as const, name: "oc", url: "http://127.0.0.1:1234/mcp/s1" }]
+          await expect(withinTick(f.proc[method]({ cwd, sessionId: "s1", mcpServers }))).rejects.toThrow(/harness profile/)
+        }
+        expect(stdin.writes).toHaveLength(1)
+      } finally {
+        f.exit()
+      }
+      expect(fs.readdirSync(tmp)).toEqual([])
+    }))
+}
+
+test("harness refuses oversized personas and workspace temp paths, and releases failed spawns", () =>
+  withRuntime(async (cwd, tmp) => {
+    const options = { cwd, harness: true, harnessContext: payload }
+    expect(() => fixture(fakeStdin(), { ...options, harnessContext: "한".repeat(8193) })).toThrow(/harness profile/)
+    // Exercise standalone workspace containment without the home or repository guards.
+    fs.rmdirSync(path.join(path.dirname(cwd), ".git"))
+    const restore = [setEnv("HOME", tmp), setEnv("TMPDIR", cwd)]
+    try {
+      expect(() => fixture(fakeStdin(), options)).toThrow(/harness profile/)
+    } finally {
+      restore.forEach((undo) => undo())
+    }
+    expect(() => new AcpProcess({ ...options, binaryPath: "\0" })).toThrow(/^Could not start the OpenCode harness\.$/)
+    expect(fs.readdirSync(tmp)).toEqual([])
+  }))
+
+test.each([".gemini/config", ".agents", ".agent", "_agents", "_agent", ".config/opencode"])(
+  "harness refuses a temporary directory in personal %s even through a home alias",
+  (relative) => withRuntime(async (cwd, tmp) => {
+    const home = path.join(tmp, "private-home")
+    const alias = path.join(tmp, "home-link")
+    const target = path.join(home, relative)
+    fs.mkdirSync(target, { recursive: true })
+    fs.symlinkSync(home, alias, "dir")
+    const restore = [setEnv("HOME", alias), setEnv("TMPDIR", target)]
+    try {
+      const start = () => fixture(fakeStdin(), { cwd, harness: true, harnessContext: payload }).exit()
+      expect(start).toThrow(/^Cannot verify the OpenCode harness profile\.$/)
+      expect(fs.readdirSync(target)).toEqual([])
+    } finally {
+      restore.forEach((undo) => undo())
+    }
+  }),
+)
+
+test("harness follows a safe OS temp alias but rejects one redirected into personal config", () =>
+  withRuntime(async (cwd, tmp) => {
+    const alias = path.join(tmp, "tmp-link")
+    const safe = path.join(tmp, "real-tmp")
+    const home = path.join(tmp, "home")
+    const config = path.join(home, ".config")
+    fs.mkdirSync(safe)
+    fs.mkdirSync(config, { recursive: true })
+    fs.symlinkSync(safe, alias, "dir")
+    const restore = [setEnv("HOME", home), setEnv("TMPDIR", alias)]
+    const start = () => fixture(fakeStdin(), { cwd, harness: true, harnessContext: payload })
+    try {
+      const f = start()
+      try {
+        expect(fs.readdirSync(safe)).toHaveLength(1)
+      } finally {
+        f.exit()
+      }
+      fs.unlinkSync(alias)
+      fs.symlinkSync(config, alias, "dir")
+      expect(() => start().exit()).toThrow(/harness profile/)
+    } finally {
+      restore.forEach((undo) => undo())
+    }
+  }))
+
+test("harness rejects the physical destination of a relocated personal configuration directory", () =>
+  withRuntime(async (cwd, tmp) => {
+    const home = path.join(tmp, "home")
+    const relocated = path.join(tmp, "config-store")
+    fs.mkdirSync(home)
+    fs.mkdirSync(relocated)
+    fs.symlinkSync(relocated, path.join(home, ".config"), "dir")
+    const restore = [setEnv("HOME", home), setEnv("TMPDIR", relocated)]
+    try {
+      const start = () => fixture(fakeStdin(), { cwd, harness: true, harnessContext: payload }).exit()
+      expect(start).toThrow(/harness profile/)
+      fs.unlinkSync(path.join(home, ".config"))
+      restore.push(setEnv("XDG_CONFIG_HOME", relocated))
+      expect(start).toThrow(/harness profile/)
+    } finally {
+      restore.forEach((undo) => undo())
+    }
+  }))
+
+test.each(["", "persona"])("harness eager oc metadata reaches new and resume (context: '%s')", (harnessContext) => withRuntime(async (cwd, tmp) => {
+  const stdin = fakeStdin()
+  const f = fixture(stdin, { cwd, harness: true, harnessContext })
+  try {
+    const owned = fs.readdirSync(tmp)
+    expect(owned).toHaveLength(harnessContext ? 1 : 0)
+    await initializeObserved({ ...f, stdin }, { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } })
+    const server = {
+      type: "http" as const, name: "oc", url: "http://127.0.0.1:1234/mcp/s1",
+      headers: [{ name: "Authorization", value: "Bearer test" }],
+    }
+    for (const method of ["session/new", "session/resume"]) {
+      const resume = method === "session/resume"
+      const params = { cwd, mcpServers: [server] }
+      const pending = resume ? f.proc.resumeSession({ ...params, sessionId: "s1" }) : f.proc.newSession(params)
+      const write = stdin.writes.at(-1)!
+      const request = JSON.parse(write.line)
+      write.done()
+      f.child.stdout.write(rpc(request.id, { sessionId: "s1" }))
+      await withinTick(pending)
+      expect(request.method).toBe(method)
+      expect(request.params).toEqual({
+        ...params, ...(resume ? { sessionId: "s1" } : {}), _meta: { antigravity: { eagerMcpServers: ["oc"] } },
+      })
+      expect(fs.readdirSync(tmp)).toEqual(owned)
+    }
+  } finally {
+    f.exit()
+  }
+}))
+
+test("harness rejects missing, additional or substituted servers before either session write", () =>
+  inHarnessWorkspace(async (cwd) => {
+    const stdin = fakeStdin()
+    const f = fixture(stdin, { cwd, harness: true })
+    try {
+      await initializeObserved({ ...f, stdin }, { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } })
+      const oc = { type: "http" as const, name: "oc", url: "http://127.0.0.1:1234/mcp/s1" }
+      for (const mcpServers of [
+        undefined, [], [oc, oc], [{ ...oc, name: "other" }], [{ ...oc, type: "stdio" as any }],
+        [{ ...oc, url: "http://remote.invalid/mcp/s1" }],
+      ]) {
+        const params = { cwd, sessionId: "s1", mcpServers }
+        for (const method of ["newSession", "resumeSession"] as const) {
+          await expect(withinTick(f.proc[method](params))).rejects.toBeInstanceOf(AcpProtocolError)
+        }
+      }
+      expect(stdin.writes).toHaveLength(1)
+    } finally {
+      f.exit()
+    }
+  }))
+
+test("harness refuses workspace, ancestor and personal shadow sources before startup", () =>
+  inHarnessWorkspace(async (cwd, root) => {
+    const start = () => fixture(fakeStdin(), { cwd, harness: true })
+    fs.mkdirSync(path.join(root, ".agents/skills"), { recursive: true })
+    start().exit()
+    for (const relative of [
+      `nested/.agents/agents/${profileId}.md`, ".agent/agents/alias.md", "_agents/agents/alias/agent.md",
+      "_agent/agents.json", ".gemini/config/agents.json", ".gemini/config/agents/alias.md", ".gemini/config.json",
+    ]) {
+      const target = path.join(root, relative)
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.writeFileSync(target, `---\nname: ${profileId}\n---\n${payload}`)
+      expect(start).toThrow(/^Cannot verify the OpenCode harness profile\.$/)
+      fs.unlinkSync(target)
+    }
+    fs.symlinkSync("missing", path.join(root, ".agents/agents"))
+    expect(start).toThrow(/harness profile/)
+  }))
+
+test("harness discovery stops at a nested .jj boundary or the folder itself outside a repository", () =>
+  inHarnessWorkspace(async (cwd, root) => {
+    const start = () => fixture(fakeStdin(), { cwd, harness: true }).exit()
+    fs.mkdirSync(path.join(root, ".agents"))
+    fs.writeFileSync(path.join(root, ".agents/agents.json"), payload)
+    fs.mkdirSync(path.join(cwd, ".jj"))
+    start()
+    fs.rmdirSync(path.join(cwd, ".jj"))
+    expect(start).toThrow(/harness profile/)
+    fs.rmdirSync(path.join(root, ".git"))
+    start()
+    fs.mkdirSync(path.join(root, ".jj"))
+    expect(start).toThrow(/harness profile/)
+  }))
+
+test.each([".git", ".jj"])("harness refuses a supplemental package ancestor shadow in a %s repository", (marker) =>
+  inHarnessWorkspace(async (cwd, root) => {
+    const plugin = path.join(root, "plugin")
+    const src = path.join(plugin, "src")
+    fs.mkdirSync(src, { recursive: true })
+    fs.mkdirSync(path.join(plugin, marker))
+    fs.cpSync(bundle, path.join(src, "harness"), { recursive: true })
+    const modulePath = path.join(src, "harness-profile.ts")
+    fs.copyFileSync(path.join(path.dirname(bundle), "harness-profile.ts"), modulePath)
+    const { verifyHarnessProfile } = await import(modulePath)
+    const verify = () => verifyHarnessProfile(cwd)
+    verify()
+    for (const relative of ["src/_agent/agents.json", ".gemini/config.json", ".agents/agents/alias.md"]) {
+      const shadow = path.join(plugin, relative)
+      fs.mkdirSync(path.dirname(shadow), { recursive: true })
+      fs.writeFileSync(shadow, payload)
+      expect(verify).toThrow(/^Cannot verify the OpenCode harness profile\.$/)
+      fs.unlinkSync(shadow)
+    }
+  }))
+
+test.each([".git", ".jj"])("harness never creates a persona under a separate %s temp repository", (marker) =>
+  withRuntime(async (cwd, tmp) => {
+    fs.mkdirSync(path.join(tmp, marker))
+    const start = () => fixture(fakeStdin(), { cwd, harness: true, harnessContext: payload }).exit()
+    expect(start).toThrow(/harness profile/)
+    expect(fs.readdirSync(tmp)).toEqual([marker])
+  }))
+
+test("harness accepts only the intact single-profile package tree", () =>
+  inHarnessWorkspace(async (cwd, root) => {
+    // Import a disposable installation, never mutate the checkout's package.
+    const copy = path.join(root, "harness")
+    fs.cpSync(bundle, copy, { recursive: true })
+    for (const file of fs.readdirSync(path.dirname(bundle)).filter((file) => file.endsWith(".ts"))) {
+      fs.copyFileSync(path.join(path.dirname(bundle), file), path.join(root, file))
+    }
+    const { AcpProcess: Installed } = await import(path.join(root, "acp-client.ts"))
+    const start = () => new Installed({ cwd, harness: true }, Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    }))
+    const profile = path.join(copy, `.agents/agents/${profileId}.md`)
+    start()
+    const original = fs.readFileSync(profile)
+    fs.writeFileSync(path.join(copy, "extra"), "")
+    expect(start).toThrow(/harness profile/)
+    fs.unlinkSync(path.join(copy, "extra"))
+    fs.writeFileSync(profile, Buffer.alloc(original.length))
+    expect(start).toThrow(/harness profile/)
+    fs.writeFileSync(profile, Buffer.alloc(65537))
+    expect(start).toThrow(/harness profile/)
+    fs.unlinkSync(profile)
+    expect(start).toThrow(/harness profile/)
+    fs.symlinkSync(path.join(bundle, `.agents/agents/${profileId}.md`), profile)
+    expect(start).toThrow(/harness profile/)
+    fs.unlinkSync(profile)
+    fs.mkdirSync(profile)
+    expect(start).toThrow(/harness profile/)
+    fs.rmSync(path.join(copy, ".agents"), { recursive: true })
+    fs.symlinkSync(path.join(bundle, ".agents"), path.join(copy, ".agents"), "dir")
+    expect(start).toThrow(/harness profile/)
+  }))
 
 test("timing is disabled unless ANTIGRAVITY_ACP_TIMING=1", async () => {
   for (const value of [undefined, "0", "true"] as const) {

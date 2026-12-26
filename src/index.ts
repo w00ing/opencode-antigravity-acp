@@ -6,7 +6,9 @@ import {
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
+import { harnessPersona } from "./harness-persona.js"
 import { AcpRpc } from "./rpc.js"
+import type { HarnessContext } from "./steering.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
@@ -133,11 +135,51 @@ export default Plugin.define({
           input.options.acpRequest = request
           input.options.acpDeliveredUserIds = []
           sanitizeForAcpModel(messages)
-          bridge.updateContextSnapshot(sessionID, {
-            systemText: "",
-            agent: input.agent,
-            tools: input.tools,
-          })
+          if (bridge.isHarnessEnabled(sessionID)) {
+            // Stage on this request; only its owned doStream may commit it.
+            const system = input.system
+            const get = ctx.agent?.get
+            let snapshot: HarnessContext | null = null
+            if (typeof get === "function") {
+              const lookup = Effect.suspend(() => {
+                try {
+                  return get.call(ctx.agent, { agentID: input.agent })
+                } catch (err) {
+                  return Effect.fail(err)
+                }
+              })
+              const reply = yield* lookup.pipe(
+                Effect.map((value) => ({ ok: true as const, value })),
+                Effect.catchCause(() => Effect.succeed({ ok: false as const })),
+              )
+              const data = reply.ok && reply.value && typeof reply.value === "object"
+                ? (reply.value as { data?: unknown }).data : undefined
+              const info = data && typeof data === "object"
+                ? data as { id?: unknown; system?: unknown } : undefined
+              if (info?.id === input.agent &&
+                  (info.system === undefined || typeof info.system === "string")) {
+                snapshot = {
+                  systemText: harnessPersona(input.agent, info.system, Array.isArray(system) ? system : []),
+                  agent: input.agent,
+                  tools: input.tools,
+                }
+              }
+            } else {
+              // Older SDK hosts may omit agent.get; keep persona fallback.
+              snapshot = {
+                systemText: harnessPersona(input.agent, undefined, Array.isArray(system) ? system : []),
+                agent: input.agent,
+                tools: input.tools,
+              }
+            }
+            bridge.steering.stageHarnessContext(sessionID, request, snapshot)
+          } else {
+            bridge.updateContextSnapshot(sessionID, {
+              systemText: "",
+              agent: input.agent,
+              tools: input.tools,
+            })
+          }
           input.system = []
           // Pure ACP still keeps `question` so agy's ask_question can be answered.
           if (!bridge.getState(sessionID).codeModeEnabled) {
@@ -238,7 +280,12 @@ export default Plugin.define({
         },
         warmSession: (input) => {
           const { sessionID } = input as { sessionID?: string }
-          return Effect.promise(() => bridge.warmSession(sessionID))
+          return Effect.promise(() => {
+            if (bridge.isHarnessEnabled(sessionID ?? "")) {
+              return Promise.resolve(bridge.getState(sessionID ?? ""))
+            }
+            return bridge.warmSession(sessionID)
+          })
         },
         reloadModels: () =>
           Effect.gen(function* () {
@@ -280,6 +327,7 @@ export default Plugin.define({
             types: [
               "session.inbox.enqueued", "session.inbox.delivery.changed",
               "session.inbox.delivered", "session.inbox.cancelled",
+              "session.tool.called", "session.execution.succeeded",
               "session.execution.interrupted", "session.execution.failed", "session.deleted",
             ],
           })
@@ -290,6 +338,13 @@ export default Plugin.define({
               if (evt.type !== "session.deleted" && evt.type !== "session.execution.failed" &&
                   evt.type !== "session.execution.interrupted") {
                 if (evt.durable?.aggregateID !== sid || !Number.isSafeInteger(evt.durable.seq)) return
+                if (evt.type === "session.tool.called" || evt.type === "session.execution.succeeded") {
+                  bridge.handleHostToolEvent(
+                    sid, evt.type, evt.durable.seq,
+                    evt.type === "session.tool.called" ? evt.data.id : undefined,
+                  )
+                  return
+                }
                 bridge.steering.observe(evt.type, evt.data, evt.durable.seq, bridge.hasActiveTurn(sid), yieldToUser)
                 return
               }

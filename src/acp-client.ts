@@ -5,6 +5,7 @@ import path from "node:path"
 import { performance as monotonicPerformance } from "node:perf_hooks"
 import { StringDecoder } from "node:string_decoder"
 import { findConfigOption, markConfigReceipt, selectValues } from "./acp-config.js"
+import { HARNESS_PROFILE_ID, leaseHarnessProfile } from "./harness-profile.js"
 
 const protocolMessages = {
   invalid: "Invalid ACP v1 request or response.",
@@ -469,6 +470,8 @@ export function resolveAcpModelTarget(
 
 export interface AcpProcessOptions {
   readonly cwd: string
+  readonly harness?: boolean
+  readonly harnessContext?: string
   readonly binaryPath?: string
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
@@ -774,6 +777,7 @@ export class AcpProcess {
   private exitNotified = false
   private binary: string
   private readonly injected: boolean
+  private readonly harness?: ReturnType<typeof leaseHarnessProfile>
   private readonly timingEnabled = process.env.ANTIGRAVITY_ACP_TIMING === "1"
   private readonly timingTurns = new Map<string, TimingTurn>()
   private readonly promptTimingIntents = new WeakMap<object, PromptTimingIntent>()
@@ -782,19 +786,29 @@ export class AcpProcess {
     if (!validCwd(options.cwd)) throw new AcpProtocolError()
     const args = ["acp", "--stdio"]
     if (process.env.ANTIGRAVITY_ACP_PROCESS_PER_SESSION === "1") args.push("--process-per-session")
-    if (options.dangerouslySkipPermissions) {
-      args.push("--dangerously-skip-permissions")
-    }
-    for (const dir of options.extraDirs ?? []) {
-      if (dir) args.push("--add-dir", dir)
-    }
-
     const binary = options.binaryPath ?? (child ? "agy" : resolveAgyBinary())
     this.binary = binary
     this.injected = child !== undefined
-    // Non-OAuth launches can inherit key material before the first RPC.
-    this.sentPrivateParams = !this.injected && ["gemini-api-key", "agent-platform"].includes(resolveAcpAuthMethod())
-    this.proc = child ?? (spawn(binary, args, buildAgySpawnOptions(options)) as ChildProcessWithoutNullStreams)
+    // A generated profile is visible to the child even before the first RPC.
+    this.sentPrivateParams = !!(options.harness && options.harnessContext) ||
+      (!this.injected && ["gemini-api-key", "agent-platform"].includes(resolveAcpAuthMethod()))
+    if (options.harness === true) {
+      this.harness = leaseHarnessProfile(options.cwd, options.harnessContext)
+      args.push("--agent", HARNESS_PROFILE_ID, "--add-dir", this.harness.directory)
+    } else {
+      if (options.dangerouslySkipPermissions) args.push("--dangerously-skip-permissions")
+      for (const dir of options.extraDirs ?? []) {
+        if (dir) args.push("--add-dir", dir)
+      }
+    }
+
+    try {
+      this.proc = child ?? (spawn(binary, args, buildAgySpawnOptions(options)) as ChildProcessWithoutNullStreams)
+    } catch (err) {
+      this.harness?.release()
+      if (this.harness) throw new Error("Could not start the OpenCode harness.")
+      throw err
+    }
 
     this.proc.stdin.on("error", () => this.transportLost("stdin_error"))
     this.proc.stdin.on("close", () => this.transportLost("stdin_close"))
@@ -824,6 +838,7 @@ export class AcpProcess {
     })
 
     this.proc.stderr.on("data", (chunk: Buffer) => {
+      if (this.harness && options.harnessContext) return
       const text = this.stderrDecoder.write(chunk)
       for (const line of text.split(/\r?\n/)) {
         if (!line.trim()) continue
@@ -836,7 +851,7 @@ export class AcpProcess {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
         this.close(new AgyNotFoundError(binary))
       } else if (!this.injected && this.proc.pid === undefined) {
-        this.close(err)
+        this.close(this.harness ? new Error("Could not start the OpenCode harness.") : err)
       } else {
         this.transportLost("process_exit")
       }
@@ -852,6 +867,7 @@ export class AcpProcess {
 
   private drainExit(code: number | null, signal: NodeJS.Signals | null): void {
     if (this.exited) return
+    this.harness?.release()
     // Node can deliver the last stdout reply after exit. Stop accepting writes
     // now, but give queued reads a turn even if inherited pipes never close.
     this.exited = true
@@ -933,6 +949,7 @@ export class AcpProcess {
   private close(err: Error): void {
     if (this.closeError) return
     this.closeError = err
+    this.harness?.release()
     // A complete final JSON reply or session/update may be missing only the newline.
     if (err instanceof AcpTransportClosedError && this.buffer.trim()) {
       try {
@@ -1191,6 +1208,14 @@ export class AcpProcess {
     try {
       if (permission) {
         const ids = oneShotPermissionIds(params)
+        if (!ids && this.harness) {
+          // Tombstone the observed call even when transport must deny it.
+          const toolCallId = params.toolCall?.toolCallId
+          await this.options.onPermissionRequest?.({
+            sessionId, toolCall: nonblank(toolCallId) ? { toolCallId } : {}, options: [],
+          })
+          return
+        }
         const choice = ids && await this.options.onPermissionRequest?.(params)
         if (choice?.outcome === "selected" && ids?.has(choice.optionId)) {
           finish({ outcome: { outcome: "selected", optionId: choice.optionId } })
@@ -1222,6 +1247,15 @@ export class AcpProcess {
       line = `${JSON.stringify(payload)}\n`
     } catch {
       return false
+    }
+    if (this.harness && record(payload) &&
+        ["session/new", "session/resume", "session/prompt"].includes(payload.method)) {
+      try {
+        this.harness.verify()
+      } catch (err) {
+        void this.retire(err as Error)
+        return false
+      }
     }
     try {
       if (this.timingEnabled) this.activateTimingTurn(payload)
@@ -1347,16 +1381,29 @@ export class AcpProcess {
     return this.observe(pending, () => this.reportTiming("initialize", startedAt))
   }
 
+  private sessionPayload(cwd: string, servers?: readonly AcpMcpServerHttp[]) {
+    if (!this.harness) return { cwd, mcpServers: servers ? [...servers] : [] }
+    if (cwd !== this.options.cwd || !Array.isArray(servers) || servers.length !== 1) return
+    const server = servers[0]
+    if (server?.name !== "oc" || server.type !== "http") return
+    // The bridge supplies the full relay URL; transport checks only its loopback shape.
+    const url = server.url
+    if (!nonblank(url) || !/^http:\/\/127\.0\.0\.1:\d+\/mcp\/[^/?#\s\\]+$/.test(url) || !URL.canParse(url)) return
+    return {
+      cwd,
+      mcpServers: [{ name: "oc", type: "http", url, headers: server.headers }],
+      _meta: { antigravity: { eagerMcpServers: ["oc"] } },
+    }
+  }
+
   newSession(params: {
     readonly cwd: string
     readonly mcpServers?: readonly AcpMcpServerHttp[]
   }): Promise<any> {
     if (!this.capabilities || !validCwd(params?.cwd)) return Promise.reject(new AcpProtocolError())
     if (params.mcpServers?.length && !this.supportsHttpMcp) return Promise.reject(new AcpProtocolError("http"))
-    const payload: any = {
-      cwd: params.cwd,
-      mcpServers: params.mcpServers ? [...params.mcpServers] : [],
-    }
+    const payload = this.sessionPayload(params.cwd, params.mcpServers)
+    if (!payload) return Promise.reject(new AcpProtocolError())
     const startedAt = this.timingEnabled ? monotonicNow() : 0
     const pending = this.request("session/new", payload, 30_000)
     return this.observe(pending, () => this.reportTiming("session/new", startedAt))
@@ -1370,11 +1417,9 @@ export class AcpProcess {
     if (!this.supportsResume) return Promise.reject(new AcpProtocolError("resume"))
     if (!validCwd(params?.cwd) || !nonblank(params.sessionId)) return Promise.reject(new AcpProtocolError())
     if (params.mcpServers?.length && !this.supportsHttpMcp) return Promise.reject(new AcpProtocolError("http"))
-    const payload: any = {
-      sessionId: params.sessionId,
-      cwd: params.cwd,
-      mcpServers: params.mcpServers ? [...params.mcpServers] : [],
-    }
+    const session = this.sessionPayload(params.cwd, params.mcpServers)
+    if (!session) return Promise.reject(new AcpProtocolError())
+    const payload = { sessionId: params.sessionId, ...session }
     const startedAt = this.timingEnabled ? monotonicNow() : 0
     const pending = this.request("session/resume", payload, 20_000)
     return this.observe(pending, () => this.reportTiming("session/resume", startedAt))

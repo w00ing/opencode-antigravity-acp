@@ -20,8 +20,19 @@ type Message = LanguageModelV3Prompt[number]
 type ToolMedia = { result: number; size: number; positions: number[] }
 type Slot =
   | { role: "user"; id: string; live: boolean; parts: number; resemblesMedia: boolean; resultDigest?: string }
-  | { role: "assistant" }
-  | { role: "tool"; media: ToolMedia[] }
+  | { role: "assistant"; results: readonly string[] }
+  | { role: "tool"; media: ToolMedia[]; results: readonly string[] }
+
+export type HarnessContext = {
+  systemText: string
+  agent: string
+  tools: Record<string, { description: string; input: any }>
+}
+
+type ToolStep = {
+  readonly rows: readonly { readonly role: "tool" | "assistant"; readonly results: readonly string[] }[]
+  readonly errorIds: readonly string[]
+}
 
 const SESSION_LIMIT = 256
 const INBOX_LIMIT = 512
@@ -38,6 +49,8 @@ interface Request {
   setup?: symbol
   ids?: string[]
   userIds: string[]
+  toolStep?: ToolStep
+  harnessContext?: HarnessContext | null
   slots: Slot[]
 }
 
@@ -61,7 +74,7 @@ interface Admission {
   readonly delivery?: string
 }
 
-interface Delivery {
+type Delivery = {
   request: number
   stale: boolean
   steered: boolean
@@ -70,6 +83,8 @@ interface Delivery {
   users: LanguageModelV3Prompt
   inputs: LanguageModelV3Prompt
   history: LanguageModelV3Prompt
+  toolErrorIds?: ReadonlySet<string>
+  harnessContext?: HarnessContext | null
 }
 
 function validID(id: unknown): id is string {
@@ -133,6 +148,68 @@ function terminalInstruction(row?: SessionRequestMessage) {
     (part.text === LAST_STEP || STRUCTURED_LAST_STEP.test(part.text)) &&
     Object.entries(row).every(([k, v]) => v === undefined || k === "role" || k === "content") &&
     Object.entries(part).every(([k, v]) => v === undefined || k === "type" || k === "text")
+}
+
+function resultIds(content: unknown): string[] {
+  if (!Array.isArray(content)) return []
+  const ids: string[] = []
+  for (const part of content) {
+    if (part?.type === "tool-result" && typeof part.id === "string") ids.push(part.id)
+  }
+  return ids
+}
+
+// The latest tool step as the bridge sees it: trailing users do not belong,
+// and an assistant row with provider tool-results can close the step.
+function currentToolStep(messages: readonly SessionRequestMessage[]) {
+  let end = messages.length
+  while (end > 0 && messages[end - 1]?.role === "user") end--
+  let start = end
+  while (start > 0 && messages[start - 1]?.role === "tool") start--
+  const prior = start > 0 ? messages[start - 1] : undefined
+  if (prior?.role === "assistant" && Array.isArray(prior.content) &&
+      prior.content.some((part) => part?.type === "tool-result")) start--
+  return { start, end }
+}
+
+function loweredToolStep(prompt: LanguageModelV3Prompt) {
+  let end = prompt.length
+  while (end > 0 && prompt[end - 1]?.role === "user") end--
+  let start = end
+  while (start > 0 && prompt[start - 1]?.role === "tool") start--
+  const prior = start > 0 ? prompt[start - 1] : undefined
+  if (prior?.role === "assistant" && prior.content.some((part) => part?.type === "tool-result")) start--
+  const rows: { role: "tool" | "assistant"; results: string[] }[] = []
+  for (let i = start; i < end; i++) {
+    const row = prompt[i]
+    if (!row || !Array.isArray(row.content)) return
+    if (row.role === "tool") {
+      const results: string[] = []
+      for (const part of row.content) {
+        if (part?.type !== "tool-result") return
+        results.push(part.toolCallId)
+      }
+      rows.push({ role: "tool", results })
+    } else if (row.role === "assistant") {
+      const results: string[] = []
+      for (const part of row.content) if (part?.type === "tool-result") results.push(part.toolCallId)
+      if (!results.length) return
+      rows.push({ role: "assistant", results })
+    } else return
+  }
+  return rows.length ? rows : undefined
+}
+
+function verifiedToolStep(step: ToolStep | undefined, prompt: LanguageModelV3Prompt): ReadonlySet<string> | undefined {
+  if (!step?.rows.length) return
+  const actual = loweredToolStep(prompt)
+  if (!actual || actual.length !== step.rows.length) return
+  for (const [i, row] of actual.entries()) {
+    const expected = step.rows[i]
+    if (!expected || row.role !== expected.role || row.results.length !== expected.results.length) return
+    for (const [j, id] of row.results.entries()) if (id !== expected.results[j]) return
+  }
+  return new Set(step.errorIds)
 }
 
 const RESULT_HEADER = /^<background-result kind="(subagent|shell|codemode)" (sessionID|id)="([A-Za-z0-9][\w.:-]*)" state="(completed|error|cancelled|running)"(?: (description|command)="([\s\S]*)")?>$/
@@ -273,8 +350,18 @@ function match(slots: Slot[], prompt: LanguageModelV3Prompt, sent: Set<string>) 
         if (!slot.resultDigest) users.push(user)
       }
     } else if (row.role === "assistant") {
+      if (slot.role !== "assistant") return
+      const results = row.content.filter((part) => part?.type === "tool-result")
+      if (results.length !== slot.results.length) return
+      for (const [i, part] of results.entries()) {
+        if (part.type !== "tool-result" || part.toolCallId !== slot.results[i]) return
+      }
       history.push(assistantHistory(row))
     } else if (slot.role === "tool" && row.role === "tool") {
+      if (row.content.length !== slot.results.length) return
+      for (const [i, part] of row.content.entries()) {
+        if (part?.type !== "tool-result" || part.toolCallId !== slot.results[i]) return
+      }
       const count = extractedFiles(slot.media, row)
       if (count === undefined) return
       extracted += count
@@ -400,13 +487,29 @@ export class Steering {
             v.type === "file" && (/^(image|audio|video)\//.test(v.mime) || v.mime === "application/pdf") ? [i] : [])
           if (positions.length) media.push({ result, size: p.result.value.length, positions })
         }
-        owner.slots.push({ role: "tool", media })
+        owner.slots.push({ role: "tool", media, results: resultIds(m.content) })
       } else {
-        owner.slots.push({ role: "assistant" })
+        owner.slots.push({ role: "assistant", results: resultIds(m.content) })
       }
       messages[kept++] = m
     }
     messages.length = kept
+    const step = currentToolStep(messages)
+    const rows: ToolStep["rows"][number][] = []
+    const toolErrors = new Set<string>()
+    for (let i = step.start; i < step.end; i++) {
+      const m = messages[i]
+      if (m?.role !== "tool" && m?.role !== "assistant") continue
+      const results = resultIds(m.content)
+      if (m.role === "assistant" && !results.length) continue
+      rows.push({ role: m.role, results })
+      for (const part of m.content) {
+        if (part?.type === "tool-result" && part.result?.type === "error" && validID(part.id)) {
+          toolErrors.add(part.id)
+        }
+      }
+    }
+    owner.toolStep = rows.length ? { rows, errorIds: [...toolErrors] } : undefined
     if (Array.isArray(raw)) owner.ids = ids
     else refuseUnsent(session, owner.candidates)
     session.carry.clear()
@@ -433,15 +536,29 @@ export class Steering {
       owner.userIds.length === ids.length && owner.userIds.every((id, i) => id === ids[i])
     const verified = valid && match(owner.slots, options.prompt, session.sent)
     if (!verified) {
+      // Independently classify the current tool step even if an unrelated
+      // SDK user/media envelope failed full delivery verification.
+      const toolErrorIds = verifiedToolStep(owner.toolStep, options.prompt)
       // An invalid duplicate must not invalidate a legitimate running setup.
       if (!owner.started) this.invalidate(sessionID)
-      return rejected
+      if (!toolErrorIds) return rejected
+      return {
+        ...rejected,
+        toolErrorIds,
+        ...(owner.harnessContext === null ||
+          (owner.ids?.length === 0 && owner.harnessContext !== undefined)
+          ? { harnessContext: owner.harnessContext } : {}),
+      }
     }
     // Commit this decision even for a tool-only continuation: the bridge
     // releases its matching results before yielding to the next admission.
     if (!owner.started && owner.pending.size) owner.steered = true
     owner.started = true
-    return { request, stale: false, steered: owner.steered, unverified: false, ...verified }
+    return {
+      request, stale: false, steered: owner.steered, unverified: false, ...verified,
+      toolErrorIds: new Set(owner.toolStep?.errorIds ?? []),
+      ...(owner.harnessContext !== undefined ? { harnessContext: owner.harnessContext } : {}),
+    }
   }
 
   /** Only the bridge knows whether a verified delivery actually entered setup. */
@@ -466,6 +583,13 @@ export class Steering {
     if (!session || owner?.number !== request || !owner.ids?.some((id) => !session.sent.has(id))) return
     refuseUnsent(session, owner.ids)
     owner.refused = true
+  }
+
+  /** Stage a persona snapshot on this exact request; stale requests are ignored. */
+  stageHarnessContext(sessionID: string, request: number, snapshot: HarnessContext | null): void {
+    const owner = this.sessions.get(sessionID)?.current
+    if (!owner || owner.number !== request) return
+    owner.harnessContext = snapshot
   }
 
   sent(sessionID: string, ids: readonly string[]): void {

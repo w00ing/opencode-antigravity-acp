@@ -9,6 +9,7 @@ import { Effect, Queue, Stream } from "effect"
 import {
   AcpProcess,
   AcpTransportClosedError,
+  type AcpMcpServerHttp,
   type AcpPermissionOutcome,
   type AcpPermissionRequestParams,
   type AcpProcessOptions,
@@ -21,9 +22,11 @@ import {
   isLocalStatusMessage,
 } from "../src/history-sanitizer.js"
 import plugin from "../src/index.js"
+import type { McpCallToolResult } from "../src/mcp-relay.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
 const bridgeEnv = [
+  "HOME",
   "ANTIGRAVITY_ACP_AUTH_METHOD",
   "ANTIGRAVITY_ACP_NATIVE_TOOLS",
   "ANTIGRAVITY_ACP_DEBUG_TOOLS",
@@ -33,9 +36,15 @@ const bridgeEnv = [
   "AGY_PROMPT_TIMEOUT_MS",
 ] as const
 let previousBridgeEnv: (string | undefined)[]
+let root: string
+let cwd: string
 beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-steering-"))
+  cwd = path.join(root, "workspace")
+  fs.mkdirSync(path.join(cwd, ".git"), { recursive: true })
   previousBridgeEnv = bridgeEnv.map((key) => process.env[key])
   for (const key of bridgeEnv) delete process.env[key]
+  process.env.HOME = root
   process.env.ANTIGRAVITY_ACP_AUTH_METHOD = "oauth-personal"
   process.env.ANTIGRAVITY_ACP_PREAMBLE = "off"
 })
@@ -46,6 +55,7 @@ afterEach(() => {
     else process.env[key] = value
   }
   resetSharedCatalogForTests()
+  fs.rmSync(root, { recursive: true, force: true })
 })
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
@@ -125,14 +135,14 @@ function fakeAbortSignal() {
 
 function makeMockCtx(store = new Map<string, unknown>()) {
   return {
-    location: { directory: "/tmp/acp-test-dir" },
+    location: { directory: cwd },
     storage: {
       get: (k: string) => Effect.succeed(store.get(k)),
       set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
       remove: (k: string) => Effect.sync(() => void store.delete(k)),
     },
     session: {
-      get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }),
+      get: () => Effect.succeed({ location: { directory: cwd } }),
       update: () => Effect.void,
     },
     permission: { assert: () => Effect.void },
@@ -213,6 +223,7 @@ interface Harness {
   readonly promptCalls: FakePromptCall[]
   readonly writes: Promise<void>[]
   readonly protocolErrors: string[]
+  execute(code?: string): Promise<McpCallToolResult>
   sendUpdate(update: AcpSessionUpdate, sessionId?: string): void
   permission(params: AcpPermissionRequestParams): Promise<AcpPermissionOutcome>
   on(method: string, handler: RequestHandler): void
@@ -231,6 +242,20 @@ function createHarness(
   let serverSeq = 50_000
   let phase: "initialize" | "authenticate" | "responding" | "ready" = "initialize"
   let currentSessionId = ""
+  let relay: AcpMcpServerHttp | undefined
+  async function rpc(method: "tools/list" | "tools/call", params = {}) {
+    if (!relay || !/^http:\/\/127\.0\.0\.1:\d+\/mcp\//.test(relay.url)) throw new Error("Missing loopback relay")
+    const headers = new Headers({ "Content-Type": "application/json" })
+    for (const { name, value } of relay.headers ?? []) headers.set(name, value)
+    const id = ++serverSeq
+    const response = await fetch(relay.url, {
+      method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(2500),
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    })
+    const message = await response.json() as { id: number; result?: any }
+    if (!response.ok || message.id !== id || !message.result) throw new Error(`Relay ${method} failed`)
+    return message.result
+  }
   const values = {
     model: config.initialModel ?? "gemini-4-neon",
     thought_level: "high",
@@ -332,7 +357,16 @@ function createHarness(
       if (method === "session/new") currentSessionId = `acp-session-${++sessionState.newSessionCalls}`
       else if (typeof params.sessionId === "string" && params.sessionId.trim()) currentSessionId = params.sessionId
       else return invalid("Missing resume session ID")
-      reply(sessionPayload(currentSessionId))
+      relay = params.mcpServers[0]
+      if (!relay) return reply(sessionPayload(currentSessionId))
+      if (params.mcpServers.length !== 1 || relay.name !== "oc") return invalid("Unexpected MCP server")
+      void rpc("tools/list").then(
+        ({ tools }) => {
+          if (!tools?.some((tool: { name: string }) => tool.name === "execute")) return invalid("Missing execute")
+          reply(sessionPayload(currentSessionId))
+        },
+        () => invalid("Relay tools/list failed"),
+      )
       return
     }
     if (!currentSessionId || params.sessionId !== currentSessionId) return invalid("Unexpected ACP session ID")
@@ -380,6 +414,16 @@ function createHarness(
     promptCalls,
     writes,
     protocolErrors,
+    async execute(code = "1") {
+      const toolCall = { toolCallId: `wrapper-${++serverSeq}`, name: "mcp_oc_execute" }
+      this.sendUpdate({ sessionUpdate: "tool_call", ...toolCall, status: "pending" })
+      const outcome = await this.permission({
+        sessionId: currentSessionId, toolCall,
+        options: [{ optionId: "once", name: "Allow once", kind: "allow_once" }],
+      })
+      if (outcome.outcome !== "selected") throw new Error("Relay wrapper denied")
+      return rpc("tools/call", { name: "execute", arguments: { code } })
+    },
     sendUpdate(update, sessionId) {
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sessionId ?? currentSessionId, update } })
     },
@@ -410,7 +454,8 @@ function createHarness(
 }
 
 class TestAcpProcess extends AcpProcess {
-  readonly harness: Harness
+  readonly wire: Harness
+  readonly processOptions: AcpProcessOptions
   readonly promptCalls: FakePromptCall[]
   readonly bridgePermission: NonNullable<AcpProcessOptions["onPermissionRequest"]>
   readonly cancelCalls: string[] = []
@@ -421,7 +466,8 @@ class TestAcpProcess extends AcpProcess {
 
   constructor(options: AcpProcessOptions, harness: Harness) {
     super(options, harness.child)
-    this.harness = harness
+    this.wire = harness
+    this.processOptions = options
     this.promptCalls = harness.promptCalls
     this.writes = harness.writes
     this.bridgePermission = options.onPermissionRequest!
@@ -447,15 +493,15 @@ class TestAcpProcess extends AcpProcess {
   }
 
   send(update: AcpSessionUpdate, sessionId?: string): void {
-    this.harness.sendUpdate(update, sessionId)
+    this.wire.sendUpdate(update, sessionId)
   }
 
   permission(params: AcpPermissionRequestParams): Promise<AcpPermissionOutcome> {
-    return this.harness.permission(params)
+    return this.wire.permission(params)
   }
 
   exit(): void {
-    this.harness.exit()
+    this.wire.exit()
   }
 }
 
@@ -506,6 +552,21 @@ function eventBus() {
 }
 
 const providerID = "antigravity-acp"
+const hostTools = {
+  execute: {
+    description: "Run code",
+    input: { type: "object", properties: { code: { type: "string" } }, required: ["code"] },
+  },
+} as const
+
+const hostSnapshot = { systemText: "", agent: "build", tools: hostTools }
+
+function sdkTools(tools: Record<string, { description: string; input: object }>): LanguageModelV3CallOptions["tools"] {
+  return Object.entries(tools).map(([name, { description, input }]) => ({
+    type: "function", name, description, inputSchema: input,
+  }))
+}
+
 // Strict ACP v1 sanitizes a rejected prompt's upstream message after private
 // parameters have crossed the wire; -32603 is echoed as the ACP code.
 const PROMPT_FAILED = "ACP request failed (ACP code -32603)"
@@ -529,7 +590,9 @@ function lower(messages: Projected[]): LanguageModelV3CallOptions["prompt"] {
       if (p.type === "text" && role === "assistant") return { type: p.type, text: p.text, providerOptions: native }
       if (p.type !== "tool-result") return p
       let output = p.result
-      if (output.type === "content") {
+      if (output.type === "error") {
+        output = { type: "text", value: typeof output.value === "string" ? output.value : JSON.stringify(output.value) }
+      } else if (output.type === "content") {
         const value = output.value.filter((item: any) => {
           if (item.type !== "file") return true
           media.push({ type: "file", mediaType: item.mime, data: item.uri.split(",")[1] })
@@ -559,7 +622,11 @@ interface Fixture {
   emit: ReturnType<typeof eventBus>["emit"]
   enqueue(id: string, delivery?: string, type?: string, sessionID?: string, seq?: number): Promise<void>
   inbox(action: string, inboxID: string, delivery?: string, seq?: number): Promise<void>
-  context(messages: Projected[], raw?: Stored[], provider?: string): Promise<LanguageModelV3CallOptions>
+  context(messages: Projected[], raw?: Stored[], provider?: string, context?: {
+    agent?: string
+    system?: readonly unknown[]
+    tools?: Record<string, { description: string; input: any }>
+  }): Promise<LanguageModelV3CallOptions>
   primary(messages: Projected[], abortSignal?: AbortSignal): Promise<{ stream: ReadableStream<Part> }>
   open(opts?: {
     text?: string
@@ -574,7 +641,11 @@ interface Fixture {
 
 async function withPluginFixture(
   run: (fixture: Fixture) => Promise<void>,
-  procConfig: { image?: boolean; initialModel?: string } = {},
+  procConfig: {
+    image?: boolean
+    initialModel?: string
+    agentGet?: (input: { agentID: string }) => Effect.Effect<unknown, unknown>
+  } = {},
 ): Promise<void> {
   const regs: Reg[] = []
   const procs: FakeProc[] = []
@@ -594,10 +665,11 @@ async function withPluginFixture(
   }
   const ctx: any = {
     ...makeMockCtx(store),
+    ...(procConfig.agentGet ? { agent: { get: procConfig.agentGet } } : {}),
     permission: { assert: (input: any) => permissionAssertImpl(input) },
     session: {
       context: ({ sessionID }: { sessionID: string }) => Effect.succeed(sessionID === sid ? rawMessages : []),
-      get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }),
+      get: () => Effect.succeed({ location: { directory: cwd } }),
       update: () => Effect.void,
       hook: (name: string, fn: any, opts?: any) => (regs.push({ name, fn, opts }), Effect.void),
     },
@@ -614,9 +686,6 @@ async function withPluginFixture(
           if (!bridge) throw new Error("plugin did not construct a SessionBridgeManager")
           const b = bridge
           ;(b as any).createProcFn = (options: AcpProcessOptions) => createFakeProc(options, procs, sessionState, procConfig)
-          b.mcpRelay.start = b.mcpRelay.stop = async () => {}
-          b.mcpRelay.urlForSession = () => "mock:relay"
-          b.mcpRelay.authHeaders = () => []
           const lm = b.createLanguageModel("gemini-4-neon")
           const fixture: Fixture = {
             bridge: b,
@@ -638,15 +707,18 @@ async function withPluginFixture(
               }, seq),
             inbox: (action, inboxID, delivery, seq) =>
               bus.emit(`session.inbox.${action}`, { sessionID: sid, inboxID, delivery }, seq),
-            async context(messages, raw, provider = providerID) {
+            async context(messages, raw, provider = providerID, contextOptions = {}) {
               rawMessages = raw ?? messages.flatMap((m) => m.id ? [{ id: m.id, type: m.role }] : [])
               const input = {
-                messages: structuredClone(messages), sessionID: sid, options: {}, system: [],
-                agent: "build", model: { providerID: provider }, tools: {},
+                messages: structuredClone(messages), sessionID: sid, options: {},
+                system: [...(contextOptions.system ?? [])],
+                agent: contextOptions.agent ?? "build", model: { providerID: provider },
+                tools: contextOptions.tools ?? structuredClone(hostTools),
               }
               await Effect.runPromise(regs.find((r) => r.name === "context")!.fn(input))
               return {
                 prompt: lower(input.messages),
+                tools: sdkTools(input.tools),
                 providerOptions: { [providerID]: input.options },
                 headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid },
               }
@@ -670,9 +742,13 @@ async function withPluginFixture(
                 })
               }
               const model = openOpts.model ? b.createLanguageModel(openOpts.model) : lm
+              // Legacy SDK requests have no primary projection or delivery IDs.
+              const sessionID = openOpts.sessionID ?? sid
+              b.updateContextSnapshot(sessionID, hostSnapshot)
               return (await model.doStream({
                 prompt,
-                headers: { "x-opencode-session-id": openOpts.sessionID ?? sid },
+                tools: sdkTools(b.getState(sessionID).codeModeEnabled ? hostTools : {}),
+                headers: { "x-opencode-session-id": sessionID },
                 abortSignal: openOpts.abortSignal,
               } as LanguageModelV3CallOptions)) as { stream: ReadableStream<Part> }
             },
@@ -684,7 +760,7 @@ async function withPluginFixture(
               await b.disposeAll()
             }
             // An optional or cancelled RPC can have its rejection swallowed by the bridge.
-            expect(procs.flatMap((proc) => proc.harness.protocolErrors)).toEqual([])
+            expect(procs.flatMap((proc) => proc.wire.protocolErrors)).toEqual([])
           })
         }),
       ),
@@ -806,6 +882,88 @@ describe("local notices in assistant history", () => {
     expect(blocks[0]).toMatchObject({ type: "text", text: expect.stringContaining("[Historical user]: STATUS_ONLY") })
     expect(blocks.at(-1)).toEqual(text(status.text))
   })
+})
+
+function harnessInstruction(text: string) {
+  return {
+    type: "text",
+    metadata: { experimental: { instructions: [{ key: "core/instructions", text }] } },
+  }
+}
+
+describe("harness persona context", () => {
+  test("selected persona stages per request; raw/foreign data and stale lookups cannot replace it", async () => {
+    const started = Promise.withResolvers<void>()
+    const stale = Promise.withResolvers<{ data: { id: string; system: string } }>()
+    const agentGet = (input: { agentID: string }): Effect.Effect<{ data: { id: string; system: string } }> => {
+      if (input.agentID === "other") return Effect.succeed({ data: { id: "build", system: "FOREIGN_AGENT_SYSTEM" } })
+      if (input.agentID === "stale") return Effect.promise(() => {
+        started.resolve()
+        return stale.promise
+      })
+      return Effect.succeed({ data: { id: input.agentID, system: "SELECTED_AGENT_SYSTEM" } })
+    }
+    await withPluginFixture(async (f) => {
+      const tools = { execute: { description: "Execute", input: { type: "object" } } }
+      const system = [
+        { type: "text", text: "RAW_SYSTEM_SECRET" },
+        { type: "text", metadata: { experimental: { instructions: [
+          { key: "core/codemode", text: "CODEMODE_INSTRUCTION_ALLOWED" },
+          { key: "core/instructions", text: "CORE_INSTRUCTION_ALLOWED" },
+          { key: "core/not-allowed", text: "UNLISTED_SYSTEM_SECRET" },
+        ] } } },
+      ]
+      const otherOptions = await f.context([human("msg_other", "PRIVATE_OTHER_USER")], undefined, providerID, {
+        agent: "other", system, tools,
+      })
+      const other = f.bridge.steering.delivery(f.sid, otherOptions)
+      expect(other?.harnessContext).toBeNull()
+      expect(JSON.stringify(other)).not.toContain("FOREIGN_AGENT_SYSTEM")
+
+      const pending = f.context([human("msg_stale", "PRIVATE_STALE_USER")], undefined, providerID, {
+        agent: "stale", system, tools,
+      })
+      await within(started.promise, 500, "stale lookup")
+      const selectedOptions = await f.context([human("msg_selected", "PRIVATE_SELECTED_USER")], undefined, providerID, {
+        agent: "build", system, tools,
+      })
+      stale.resolve({ data: { id: "stale", system: "STALE_AGENT_SYSTEM" } })
+      await pending
+      const selected = f.bridge.steering.delivery(f.sid, selectedOptions)
+      expect(selected?.harnessContext).toMatchObject({ agent: "build", tools })
+      const persona = selected?.harnessContext?.systemText ?? ""
+      expect(persona).toContain("SELECTED_AGENT_SYSTEM")
+      expect(persona).toContain("CORE_INSTRUCTION_ALLOWED")
+      expect(persona).toContain("CODEMODE_INSTRUCTION_ALLOWED")
+      expect(persona.indexOf("CORE_INSTRUCTION_ALLOWED"))
+        .toBeLessThan(persona.indexOf("CODEMODE_INSTRUCTION_ALLOWED"))
+      for (const secret of [
+        "RAW_SYSTEM_SECRET", "UNLISTED_SYSTEM_SECRET", "PRIVATE_", "FOREIGN_AGENT_SYSTEM", "STALE_AGENT_SYSTEM",
+      ]) expect(persona).not.toContain(secret)
+    }, { agentGet })
+  })
+
+  test.each([
+    ["rejected lookup", () => Effect.fail(new Error("offline"))],
+    ["thrown lookup", () => { throw new Error("offline") }],
+    ["mismatched id", () => Effect.succeed({ data: { id: "other", system: "WRONG_AGENT_SYSTEM" } })],
+    ["malformed system", () => Effect.succeed({ data: { id: "build", system: 42 } })],
+  ] as const)("agent lookup %s surfaces null instead of dropping the persona", (_, agentGet) =>
+    withPluginFixture(async (f) => {
+      const options = await f.context([human("msg_lookup", "lookup")])
+      expect(f.bridge.steering.delivery(f.sid, options)?.harnessContext).toBeNull()
+    }, { agentGet }))
+
+  test("an older SDK without agent.get keeps the persona fallback", () =>
+    withPluginFixture(async (f) => {
+      const options = await f.context([human("msg_legacy", "legacy")], undefined, providerID, {
+        agent: "build", system: [harnessInstruction("LEGACY_CORE_INSTRUCTION")],
+      })
+      const context = f.bridge.steering.delivery(f.sid, options)?.harnessContext
+      expect(context).not.toBeNull()
+      expect(context?.systemText).toContain("LEGACY_CORE_INSTRUCTION")
+      expect(context?.agent).toBe("build")
+    }))
 })
 
 describe("durable inbox → projected context → primary request", () => {
@@ -1040,7 +1198,7 @@ describe("durable inbox → projected context → primary request", () => {
       expect(options.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([attached.id])
       const gate = Promise.withResolvers<void>()
       const entered = Promise.withResolvers<void>()
-      if (phase === "setup") f.procs[0].harness.on("session/set_config_option", async (params) => {
+      if (phase === "setup") f.procs[0].wire.on("session/set_config_option", async (params) => {
         if (params.configId !== "model" || params.value !== "claude-opus-5-5") return
         entered.resolve()
         await gate.promise
@@ -1074,21 +1232,30 @@ describe("durable inbox → projected context → primary request", () => {
     }))
 })
 
-async function detached(f: Fixture, user = initial) {
-  const { stream } = await f.primary([user])
+async function detached(
+  f: Fixture,
+  user = initial,
+  result: { type: string; value: unknown } = {
+    type: "content",
+    value: [text("real result"), { type: "file", mime: "image/png", uri: "data:image/png;base64,Ag==" }],
+  },
+  context?: Parameters<Fixture["context"]>[3],
+) {
+  const { stream } = await f.lm.doStream(await f.context([user], undefined, providerID, context))
   const bridge = f.bridge as any
   const session = bridge.sessions.get(f.sid)
   const turn = session.activeTurn
   let released = false
-  const relay = bridge.handleIncomingMcpCall(f.sid, "execute", { code: "1" }, fakeAbortSignal().signal)
+  const relay = f.procs[0].wire.execute()
     .then((value: unknown) => { released = true; return value })
-  bridge.tryFlushToolCalls(session, turn)
-  const call = (await readAll(stream)).find((p) => p.type === "tool-call")!
+  const parts = await within(readAll(stream), 500, "harness dispatch")
+  expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+  const call = parts.find((p) => p.type === "tool-call")!
+  expect(call.toolName).toBe("execute")
   const tool = { id: call.toolCallId, name: call.toolName }
-  const result = { type: "content", value: [text("real result"), { type: "file", mime: "image/png", uri: "data:image/png;base64,Ag==" }] }
   const messages = [
     user,
-    { role: "assistant", content: [{ type: "tool-call", ...tool, input: { code: "1" }, providerMetadata: { [providerID]: { acp: true } } }] },
+    { role: "assistant", content: [{ type: "tool-call", ...tool, input: JSON.parse(String(call.input)), providerMetadata: { [providerID]: { acp: true } } }] },
     { role: "tool", content: [{ type: "tool-result", ...tool, result }] },
   ]
   return { messages, proc: f.procs[0], session, turn, relay, released: () => released }
@@ -1140,6 +1307,7 @@ describe("parked primary output loss", () => {
     "%s: only lost visible output warns the next legitimate primary, once", (scenario) =>
     withPluginFixture(async (f) => {
       const running = scenario === "withdrawn running tool"
+      if (running) await f.bridge.setCodeMode(f.sid, false)
       const { proc, session, turn, expire } = await capturePark(f, running)
       if (running) {
         proc.send({ sessionUpdate: "tool_call", toolCallId: "PRIVATE_CALL", name: "run_command", status: "in_progress" })
@@ -1193,21 +1361,21 @@ describe("parked primary output loss", () => {
     }))
 })
 
-describe("primary replay fences", () => {
-  function gateSetup(f: Fixture) {
-    const entered = Promise.withResolvers<void>()
-    const release = Promise.withResolvers<void>()
-    const bridge = f.bridge as any
-    const load = bridge.loadPersistedCooldown
-    bridge.loadPersistedCooldown = async () => {
-      bridge.loadPersistedCooldown = load
-      entered.resolve()
-      await release.promise
-      return load.call(bridge)
-    }
-    return { entered: entered.promise, release: release.resolve }
+function gateSetup(f: Fixture) {
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const bridge = f.bridge as any
+  const load = bridge.loadPersistedCooldown
+  bridge.loadPersistedCooldown = async () => {
+    bridge.loadPersistedCooldown = load
+    entered.resolve()
+    await release.promise
+    return load.call(bridge)
   }
+  return { entered: entered.promise, release: release.resolve }
+}
 
+describe("primary replay fences", () => {
   test.each(["reset", "setCodeMode"])("%s during setup preserves dispatch and steering ownership", (mode) =>
     withPluginFixture(async (f) => {
       const gate = gateSetup(f)
@@ -1228,6 +1396,8 @@ describe("primary replay fences", () => {
       expect(opts.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([another.id])
       proc.promptCalls[0].resolve({ stopReason: proc.cancelCalls.length ? "cancelled" : "end_turn" })
       const second = await f.lm.doStream(opts)
+      // The resumed harness reader rechecks the project before writing the steer.
+      await waitFor(() => proc.promptCalls.length === 2, 500)
       expect(proc.promptCalls.map((p) => p.blocks)).toEqual([[text("inspect")], [text("same")]])
       ack(proc)
       expectStop(await readAll(second.stream))
@@ -1260,10 +1430,12 @@ describe("primary replay fences", () => {
   test.each([
     ["compaction", "abort"], ["generate", "reader.cancel"], ["title", "abort"],
     ["legacy", "reader.cancel"], ["compaction", "global Stop"],
-  ] satisfies [string, string][])("%s teardown via %s: only global Stop invalidates the prepared primary", (kind, action) =>
+  ] satisfies [string, string][])("Pure ACP %s teardown via %s: only global Stop invalidates the prepared primary", (kind, action) =>
     withPluginFixture(async (f) => {
+      await f.bridge.setCodeMode(f.sid, false)
       const abort = new AbortController()
       const { stream } = await f.lm.doStream({
+        tools: [],
         headers: { "x-opencode-session-id": f.sid, ...(kind === "legacy" ? {} : { "x-opencode-request-kind": kind }) },
         prompt: lower([human("aux", "AUX")]), abortSignal: abort.signal,
       })
@@ -1974,6 +2146,7 @@ describe("primary detached tool roundtrip", () => {
       const step = await detached(f)
       for (const kind of ["generate", "title", "compaction"]) {
         const generated = await within(Promise.resolve(f.lm.doGenerate({
+          tools: sdkTools(hostTools),
           headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": kind },
           prompt: lower([...step.messages, human("auxiliary")]),
         })), 500, kind)
@@ -2147,6 +2320,7 @@ describe("explicit bridge steering", () => {
 
       // Open a reasoning block and a pending Code Mode MCP call.
       proc.send({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } })
+      // Enter synchronously so steer always lands before the pending batch's flush timer.
       const signal = fakeAbortSignal()
       const relay = (f.bridge as any).handleIncomingMcpCall(f.sid, "execute", { code: "1" }, signal.signal)
       const session = (f.bridge as any).sessions.get(f.sid)
@@ -2271,16 +2445,14 @@ describe("explicit bridge steering", () => {
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
     }))
 
-  test("steer during a detached OpenCode tool roundtrip installs a settling barrier and clears partial native state", () =>
+  test("steer during a detached OpenCode tool roundtrip installs a settling barrier and releases the relay", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.open()
       const proc = f.procs[0]
       const session = (f.bridge as any).sessions.get(f.sid)
       const turn = session.activeTurn
 
-      const signal = fakeAbortSignal()
-      const relay = (f.bridge as any).handleIncomingMcpCall(f.sid, "execute", { code: "1" }, signal.signal)
-      ;(f.bridge as any).tryFlushToolCalls(session, turn)
+      const relay = proc.wire.execute()
       const firstParts = await readAll(stream)
       expect(firstParts.at(-1)).toMatchObject({
         type: "finish",
@@ -2295,26 +2467,17 @@ describe("explicit bridge steering", () => {
       expect(session.settlingPrompt).toBeUndefined()
       expect(session.activeTurn).toBe(turn)
 
-      // Defensive leftovers on the detached turn must be cleared by steer.
-      turn.wrapperCandidates = new Map([
-        ["w", { name: "call_mcp_tool", rawInput: {}, status: "in_progress" }],
-      ])
-      turn.activeNativeTools.set("n", { name: "run_command", status: "in_progress" })
-
       const cancelGate = Promise.withResolvers<boolean>()
       proc.cancelHandler = () => cancelGate.promise
       const cancelling = f.bridge.handleSteer(f.sid)
       expect(proc.cancelCalls).toEqual(["acp-session-1"])
       expect(session.activeTurn).toBeUndefined()
-      expect(turn.wrapperCandidates?.size ?? 0).toBe(0)
-      expect(turn.activeNativeTools.size).toBe(0)
       expect(session.settlingPrompt).toBeInstanceOf(Promise)
       const barrier = session.settlingPrompt
       expect(await relay).toEqual({
         content: [{ type: "text", text: "Steered by new prompt" }],
         isError: true,
       })
-      expect(signal.stats).toEqual({ added: 1, removed: 1 })
 
       // No in-flight agy prompt owns the barrier, so steer installed one: the
       // follow-up waits until cancel settles.
@@ -2379,6 +2542,7 @@ describe("non-steer deliveries and idle/no-op steering", () => {
       expect(f.procs).toHaveLength(0)
 
       // Idle ACP session (warm, no active turn).
+      f.bridge.updateContextSnapshot(f.sid, hostSnapshot)
       await f.bridge.warmSession(f.sid)
       await waitFor(() => f.bridge.getState(f.sid).connected)
       const proc = f.procs[0]
@@ -2539,12 +2703,13 @@ describe("superseded turn cleanup", () => {
 describe("setup supersession and concurrent steers", () => {
   test("setup supersession returns a clean superseded stop stream instead of rejecting", () =>
     withPluginFixture(async (f) => {
+      f.bridge.updateContextSnapshot(f.sid, hostSnapshot)
       await f.bridge.warmSession(f.sid)
       await waitFor(() => f.bridge.getState(f.sid).connected)
       const proc = f.procs[0]
       const gate = Promise.withResolvers<void>()
       let firstModelEntered = false
-      proc.harness.on("session/set_config_option", async (params) => {
+      proc.wire.on("session/set_config_option", async (params) => {
         if (!firstModelEntered && params.configId === "model" && params.value === "gemini-4-neon") {
           firstModelEntered = true
           await gate.promise
@@ -2653,9 +2818,7 @@ describe("steered detached tool continuation", () => {
       const proc = f.procs[0]
       const session = (f.bridge as any).sessions.get(f.sid)
       const turn = session.activeTurn
-      const signal = fakeAbortSignal()
-      const relay = (f.bridge as any).handleIncomingMcpCall(f.sid, "execute", { code: "1" }, signal.signal)
-      ;(f.bridge as any).tryFlushToolCalls(session, turn)
+      const relay = proc.wire.execute()
       const firstParts = await readAll(first)
       const toolCall = firstParts.find((p) => p.type === "tool-call")
       expect(toolCall).toBeDefined()
@@ -2716,6 +2879,7 @@ describe("pending permissions on steer", () => {
 
   test("a pending interactive permission assertion resolves cancelled when steered", () =>
     withPluginFixture(async (f) => {
+      await f.bridge.setCodeMode(f.sid, false)
       await f.bridge.setMode(f.sid, "default")
       const approvalGate = Promise.withResolvers<void>()
       let assertCalls = 0
@@ -2752,6 +2916,7 @@ describe("pending permissions on steer", () => {
 
   test("late permission requests after steer are cancelled even in auto mode or for mcp_oc tools", () =>
     withPluginFixture(async (f) => {
+      await f.bridge.setCodeMode(f.sid, false)
       const { stream } = await f.open()
       const proc = f.procs[0]
       await promptly(f.bridge.handleSteer(f.sid))
@@ -2875,6 +3040,7 @@ describe("late upstream API failures racing with steer", () => {
       await promptly(f.bridge.handleSteer(f.sid))
       await promptly(partsA.finished)
       expect(session.settlingOwner?.proc).toBe(proc)
+      expect(f.store.get(`antigravity-acp:session:${f.sid}`)).toEqual({ profile: "opencode-harness-v1", id: "acp-session-1" })
 
       proc.send({
         sessionUpdate: "agent_message_chunk",
@@ -2950,9 +3116,7 @@ describe("retained detached stop entries", () => {
       const proc = f.procs[0]
       const session = (f.bridge as any).sessions.get(f.sid)
       const turnA = session.activeTurn
-      const signal = fakeAbortSignal()
-      const relay = (f.bridge as any).handleIncomingMcpCall(f.sid, "execute", { code: "1" }, signal.signal)
-      ;(f.bridge as any).tryFlushToolCalls(session, turnA)
+      const relay = proc.wire.execute()
       const partsA = await readAll(streamA)
       const toolCall = partsA.find((p) => p.type === "tool-call")
       expect(toolCall).toBeDefined()
@@ -2971,7 +3135,7 @@ describe("retained detached stop entries", () => {
       // Gate B's setup at the model config RPC (different model forces a switch).
       const bGate = Promise.withResolvers<void>()
       let bSetModelEntered = false
-      proc.harness.on("session/set_config_option", async (params) => {
+      proc.wire.on("session/set_config_option", async (params) => {
         if (!bSetModelEntered && params.configId === "model" && params.value === "claude-opus-5-5") {
           bSetModelEntered = true
           await bGate.promise
@@ -3023,9 +3187,7 @@ describe("retained detached stop entries", () => {
       const { stream: streamA } = await f.open({ text: "A" })
       const proc = f.procs[0]
       const session = (f.bridge as any).sessions.get(f.sid)
-      const turnA = session.activeTurn
-      ;(f.bridge as any).handleIncomingMcpCall(f.sid, "execute", { code: "1" }, fakeAbortSignal().signal)
-      ;(f.bridge as any).tryFlushToolCalls(session, turnA)
+      const relay = proc.wire.execute()
       const partsA = await readAll(streamA)
       const toolCall = partsA.find((p) => p.type === "tool-call")
       expect(toolCall).toBeDefined()
@@ -3033,6 +3195,7 @@ describe("retained detached stop entries", () => {
       await promptly(f.bridge.handleSteer(f.sid))
       expect(session.detachedStops).toBeDefined()
 
+      expect(await relay).toMatchObject({ isError: true })
       // B starts before A's prompt settles: its unmatched prompt retains detachedStops.
       const bOpen = f.open({ text: "B prompt" })
       await tick()
@@ -3086,6 +3249,7 @@ describe("permission interruption and promptSettled guards", () => {
 
   test("pending interactive permission assertion is interrupted and resolves cancelled when steered", () =>
     withPluginFixture(async (f) => {
+      await f.bridge.setCodeMode(f.sid, false)
       await f.bridge.setMode(f.sid, "default")
       let interrupted = false
       f.setPermissionAssert(() =>
@@ -3114,6 +3278,7 @@ describe("permission interruption and promptSettled guards", () => {
 
   test("ordinary prompt rejection cancels pending interactive permission assertions", () =>
     withPluginFixture(async (f) => {
+      await f.bridge.setCodeMode(f.sid, false)
       await f.bridge.setMode(f.sid, "default")
       let interrupted = false
       f.setPermissionAssert(() =>
@@ -3138,22 +3303,16 @@ describe("permission interruption and promptSettled guards", () => {
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
     }))
 
-  test("detached prompt settlement cancels pending interactive permission assertions", () =>
+  test("parked prompt settlement cancels pending interactive permission assertions", () =>
     withPluginFixture(async (f) => {
+      await f.bridge.setCodeMode(f.sid, false)
       await f.bridge.setMode(f.sid, "default")
       let interrupted = false
       f.setPermissionAssert(() =>
         Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => { interrupted = true }))),
       )
-      const { stream } = await f.open()
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const turn = session.activeTurn
-      ;(f.bridge as any).handleIncomingMcpCall(f.sid, "execute", { code: "1" }, fakeAbortSignal().signal)
-      ;(f.bridge as any).tryFlushToolCalls(session, turn)
-      await readAll(stream)
+      const { proc, session, turn } = await parkPrimary(f)
       expect(turn.controller).toBeUndefined()
-      expect(turn.dispatchedCallIds.size).toBe(1)
 
       const pending = proc.permission(permissionRequest)
       await waitFor(() => (turn.pendingPermissionCancels?.size ?? 0) === 1)
@@ -3170,6 +3329,7 @@ describe("permission interruption and promptSettled guards", () => {
 
   test("late permission approval cannot return selected once promptSettled is true", () =>
     withPluginFixture(async (f) => {
+      await f.bridge.setCodeMode(f.sid, false)
       await f.bridge.setMode(f.sid, "default")
       const approvalGate = Promise.withResolvers<void>()
       let assertCalls = 0
@@ -3466,10 +3626,7 @@ describe("multiple detached terminal records", () => {
       const { stream: streamA } = await f.open({ text: "A" })
       const proc = f.procs[0]
       const session = (f.bridge as any).sessions.get(f.sid)
-      const turnA = session.activeTurn
-      const signalA = fakeAbortSignal()
-      const relayA = (f.bridge as any).handleIncomingMcpCall(f.sid, "execute", { code: "A" }, signalA.signal)
-      ;(f.bridge as any).tryFlushToolCalls(session, turnA)
+      const relayA = proc.wire.execute("A")
       const partsA = await readAll(streamA)
       const callA = partsA.find((p) => p.type === "tool-call")
       expect(callA).toBeDefined()
@@ -3485,9 +3642,7 @@ describe("multiple detached terminal records", () => {
       const { stream: streamB } = await promptly(f.open({ text: "B" }))
       const turnB = session.activeTurn
       expect(turnB).toBeDefined()
-      const signalB = fakeAbortSignal()
-      const relayB = (f.bridge as any).handleIncomingMcpCall(f.sid, "execute", { code: "B" }, signalB.signal)
-      ;(f.bridge as any).tryFlushToolCalls(session, turnB)
+      const relayB = proc.wire.execute("B")
       const partsB = await readAll(streamB)
       const callB = partsB.find((p) => p.type === "tool-call")
       expect(callB).toBeDefined()
@@ -3557,7 +3712,7 @@ describe("serialized model mutations across superseding turns", () => {
       const modelCalls: string[] = []
       const bSetModelGate = Promise.withResolvers<void>()
       let bSetModelEntered = false
-      proc.harness.on("session/set_config_option", async (params: any) => {
+      proc.wire.on("session/set_config_option", async (params: any) => {
         if (params?.configId !== "model") return undefined
         modelCalls.push(String(params.value))
         if (params.value === "claude-opus-5-5") {
@@ -3726,8 +3881,7 @@ describe("detached terminal records on prompt rejection", () => {
       const proc = f.procs[0]
       const session = (f.bridge as any).sessions.get(f.sid)
       const turnA = session.activeTurn
-      ;(f.bridge as any).handleIncomingMcpCall(f.sid, "execute", { code: "1" }, fakeAbortSignal().signal)
-      ;(f.bridge as any).tryFlushToolCalls(session, turnA)
+      const relay = proc.wire.execute()
       const partsA = await readAll(streamA)
       const callA = partsA.find((p) => p.type === "tool-call")
       expect(callA).toBeDefined()
@@ -3737,6 +3891,7 @@ describe("detached terminal records on prompt rejection", () => {
         new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached"),
       )
       await waitFor(() => Array.isArray(session.detachedStops) && session.detachedStops.length === 1)
+      expect(await relay).toMatchObject({ isError: true })
       expect(session.activeTurn).toBeUndefined()
       expect(proc.notifyCancelCalls).toEqual(["acp-session-1"])
       expect(session.detachedStops[0].callIds.has(callA!.toolCallId)).toBe(true)
@@ -3784,15 +3939,14 @@ describe("detached terminal records on prompt rejection", () => {
       const { stream: streamA } = await f.open({ text: "A" })
       const proc = f.procs[0]
       const session = (f.bridge as any).sessions.get(f.sid)
-      const turnA = session.activeTurn
-      ;(f.bridge as any).handleIncomingMcpCall(f.sid, "execute", { code: "1" }, fakeAbortSignal().signal)
-      ;(f.bridge as any).tryFlushToolCalls(session, turnA)
+      const relay = proc.wire.execute()
       const partsA = await readAll(streamA)
       const callA = partsA.find((p) => p.type === "tool-call")
       expect(callA).toBeDefined()
 
       proc.promptCalls[0].reject(new Error("upstream prompt failed"))
       await waitFor(() => Array.isArray(session.detachedStops) && session.detachedStops.length === 1)
+      expect(await relay).toMatchObject({ isError: true })
       expect(session.activeTurn).toBeUndefined()
       expect(session.detachedStops[0].callIds.has(callA!.toolCallId)).toBe(true)
       const recorded = session.detachedStops[0].parts
@@ -3935,6 +4089,7 @@ describe("permission interruption on interrupt/finalize and detachedStops reset"
 
   test("ordinary handleInterrupt cancels and interrupts a pending interactive permission assertion", () =>
     withPluginFixture(async (f) => {
+      await f.bridge.setCodeMode(f.sid, false)
       await f.bridge.setMode(f.sid, "default")
       let interrupted = false
       f.setPermissionAssert(() =>
@@ -3962,6 +4117,7 @@ describe("permission interruption on interrupt/finalize and detachedStops reset"
 
   test("normal attached prompt completion interrupts a pending interactive permission assertion", () =>
     withPluginFixture(async (f) => {
+      await f.bridge.setCodeMode(f.sid, false)
       await f.bridge.setMode(f.sid, "default")
       let interrupted = false
       f.setPermissionAssert(() =>
@@ -3992,17 +4148,17 @@ describe("permission interruption on interrupt/finalize and detachedStops reset"
   test("resetSession and deleteSession clear retained detachedStops", () =>
     withPluginFixture(async (f) => {
       const makeDetached = async (text: string) => {
-        const { stream } = await promptly(f.open({ text }))
+        const { stream } = await within(f.open({ text }), 500, "fresh session")
         const session = (f.bridge as any).sessions.get(f.sid)
-        const turn = session.activeTurn
-        ;(f.bridge as any).handleIncomingMcpCall(f.sid, "execute", { code: "1" }, fakeAbortSignal().signal)
-        ;(f.bridge as any).tryFlushToolCalls(session, turn)
+        const proc = f.procs.at(-1)!
+        const relay = proc.wire.execute()
         const parts = await readAll(stream)
         const call = parts.find((p) => p.type === "tool-call")
         expect(call).toBeDefined()
         await promptly(f.bridge.handleSteer(f.sid))
         expect(session.detachedStops).toHaveLength(1)
-        return { session, proc: f.procs[f.procs.length - 1] }
+        expect(await relay).toMatchObject({ isError: true })
+        return { session, proc }
       }
 
       const first = await makeDetached("A")
@@ -4021,13 +4177,184 @@ describe("permission interruption on interrupt/finalize and detachedStops reset"
     }))
 })
 
+describe("harness plugin integration", () => {
+  const selectedAgent = {
+    agentGet: ({ agentID }: { agentID: string }) =>
+      Effect.succeed({ data: { id: agentID, system: `${agentID.toUpperCase()}_AGENT_SYSTEM` } }),
+  }
+
+  test("B prepared during A setup cannot replace A's persona", () =>
+    withPluginFixture(async (f) => {
+      const gate = gateSetup(f)
+      const optionsA = await f.context([human("msg_alpha", "A prompt")], undefined, providerID, {
+        agent: "alpha", system: [harnessInstruction("ALPHA_INSTRUCTION")],
+      })
+      const opening = f.lm.doStream(optionsA)
+      await within(gate.entered, 500, "A setup")
+      await f.context([human("msg_beta", "B prompt")], undefined, providerID, {
+        agent: "beta", system: [harnessInstruction("BETA_INSTRUCTION")],
+      })
+      gate.release()
+      const { stream } = await within(Promise.resolve(opening), 500, "A dispatch")
+      expect(f.procs).toHaveLength(1)
+      const proc = f.procs[0]!
+      expect(proc.processOptions.harness).toBe(true)
+      expect(proc.processOptions.harnessContext).toContain("ALPHA_AGENT_SYSTEM")
+      expect(proc.processOptions.harnessContext).toContain("ALPHA_INSTRUCTION")
+      expect(proc.processOptions.harnessContext).not.toContain("BETA")
+      ack(proc)
+      expectStop(await within(readAll(stream), 500, "A completion"))
+    }, selectedAgent))
+
+  test.each(["failure", "mismatch"] as const)("harness selection %s fails visibly without spawning", (mode) =>
+    withPluginFixture(async (f) => {
+      const { stream } = await f.primary([human("msg_bad", "run")])
+      const parts = await within(readAll(stream), 500, "selection failure")
+      expect(parts.some((p) => p.type === "text-delta" && p.delta.includes("Could not verify the OpenCode agent"))).toBe(true)
+      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "acp_preflight_failed" } })
+      expect(f.procs).toHaveLength(0)
+    }, {
+      agentGet: mode === "failure"
+        ? () => Effect.fail(new Error("offline"))
+        : () => Effect.succeed({ data: { id: "other", system: "WRONG_AGENT_SYSTEM" } }),
+    }))
+
+  test.each([
+    ["valid error", "error", "HOST_DENIED", true, "none", false],
+    ["valid success", "text", "TOOL_OK", false, "none", false],
+    ["config echo keeps steer", "text", "TOOL_OK", false, "echo", false],
+    ["effort change fences steer", "text", "TOOL_OK", false, "drift", false],
+    ["missing human error", "error", "HOST_DENIED", true, "human", false],
+    ["missing human success", "text", "TOOL_OK", false, "human", false],
+    ["malformed media error", "error", "HOST_DENIED", true, "media-malformed", false],
+    ["missing media success", "content", "OK_MEDIA", false, "media-missing", false],
+    ["lookup failure with user rows", "error", "HOST_DENIED", true, "human", true],
+  ] as const)("harness loopback continuation: %s", async (_, resultType, value, isError, envelope, failLookup) => {
+    let fail = false
+    const agentGet = (input: { agentID: string }) => fail
+      ? Effect.fail(new Error("offline"))
+      : selectedAgent.agentGet(input)
+    await withPluginFixture(async (f) => {
+      const context = { agent: "build", system: [harnessInstruction("HARNESS_INSTRUCTION")] }
+      const result = resultType === "content"
+        ? { type: "content", value: [text(value), { type: "file", mime: "image/png", uri: "data:image/png;base64,Ag==" }] }
+        : { type: resultType, value }
+      const step = await detached(f, human("msg_harness", "run"), result, context)
+      const { proc } = step
+      expect(proc.processOptions.harness).toBe(true)
+      expect(proc.processOptions.harnessContext).toContain("BUILD_AGENT_SYSTEM")
+      expect(proc.processOptions.harnessContext).toContain("HARNESS_INSTRUCTION")
+      const extra = human("msg_invalid_human", "PRIVATE_INVALID_HUMAN")
+      fail = failLookup
+      const steer = envelope === "echo" || envelope === "drift"
+      if (steer) {
+        await f.enqueue(another.id)
+        proc.send({ sessionUpdate: "current_mode_update", currentModeId: "auto" })
+        proc.send({ sessionUpdate: "config_option_update", configOptions: configOptions({
+          model: "gemini-4-neon", thought_level: envelope === "echo" ? "high" : "low", mode: "auto",
+        }) })
+        await f.inbox("delivered", another.id)
+      }
+      const rows = steer ? [...step.messages, another] : step.messages
+      const continuation = await f.context(envelope === "human" ? [...rows, extra] : rows,
+        undefined, providerID, context)
+      if (resultType !== "content") {
+        // V3 flattens both typed denials and successes into identical text envelopes.
+        const results = continuation.prompt.flatMap((m) => m.role === "tool" ? m.content : [])
+          .filter((p) => p.type === "tool-result")
+        expect(results).toHaveLength(1)
+        expect(results[0]).toMatchObject({
+          toolCallId: step.messages.at(-1)!.content[0].id,
+          output: { type: "text", value },
+        })
+      }
+      if (envelope === "human") {
+        expect(continuation.prompt.pop()).toEqual({ role: "user", content: [text("PRIVATE_INVALID_HUMAN")] })
+      } else if (envelope === "media-missing") {
+        const index = continuation.prompt.findIndex((m) => m.role === "tool")
+        expect(continuation.prompt[index + 1]).toMatchObject({ role: "user" })
+        expect((continuation.prompt[index + 1] as any).content[0]).toEqual(text("Attached media from tool result:"))
+        continuation.prompt.splice(index + 1, 1)
+      } else if (envelope === "media-malformed") {
+        continuation.prompt.push({
+          role: "user",
+          content: [text("Attached media from tool result:"), { type: "file", mediaType: "image/png", data: "Ag==" }],
+        })
+      }
+      const resumed = await within(Promise.resolve(f.lm.doStream(continuation)), 500, "harness continuation")
+      const reply = await within(step.relay, 500, "loopback classification")
+      expect(f.procs).toHaveLength(1)
+      expect(proc.promptCalls).toHaveLength(envelope === "echo" ? 2 : 1)
+      if (envelope === "echo") expect(proc.promptCalls[1]!.blocks).toEqual([text("same")])
+      expect(JSON.stringify(proc.promptCalls[0]!.blocks)).not.toContain("PRIVATE_INVALID_HUMAN")
+      if (failLookup) {
+        expect(reply).toMatchObject({ isError: true })
+        expect(JSON.stringify(reply)).toContain("Could not verify the OpenCode agent")
+        const tail = await within(readAll(resumed.stream), 500, "visible lookup failure")
+        expect(tail.some((p) => p.type === "text-delta" && p.delta.includes("Could not verify the OpenCode agent"))).toBe(true)
+        expect(tail.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "acp_preflight_failed" } })
+        proc.promptCalls[0].resolve({ stopReason: "cancelled" })
+        return
+      }
+      expect(reply).toEqual({ content: [text(value)], isError })
+      expect(proc.cancelCalls).toHaveLength(0)
+      ack(proc)
+      const tail = await within(readAll(resumed.stream), 500, "harness completion")
+      expectStop(tail)
+      if (envelope === "drift") expect(hasStatus(tail, /mode configuration changed/i)).toBe(true)
+    }, { agentGet })
+  })
+
+  test("session.tool.called then newer session.execution.succeeded releases the detached turn via event bus", () =>
+    withPluginFixture(async (f) => {
+      const step = await detached(f, human("msg_event", "run"), undefined, {
+        agent: "build", system: [harnessInstruction("EVENT_INSTRUCTION")],
+      })
+      const id = step.messages.at(-1)!.content[0].id
+      await f.emit("session.tool.called", { sessionID: f.sid, id: "other" }, 10)
+      await f.emit("session.execution.succeeded", { sessionID: f.sid }, 11)
+      await f.emit("session.tool.called", { sessionID: f.sid, id }, 12)
+      await f.emit("session.execution.succeeded", { sessionID: "ses-other" }, 13)
+      await f.emit("session.execution.succeeded", { sessionID: f.sid }, 12)
+      expect(f.bridge.getState(f.sid).busy).toBe(true)
+      await f.emit("session.execution.succeeded", { sessionID: f.sid }, 14)
+      expect(await within(step.relay, 500, "event release")).toMatchObject({ isError: true })
+      expect(f.bridge.getState(f.sid).busy).toBe(false)
+      step.proc.promptCalls[0]?.resolve({ stopReason: "cancelled" })
+    }, selectedAgent))
+
+  test.each(["generate", "compaction", "title"] as const)("idle harness %s auxiliary does not borrow the interactive session or send a prompt", (kind) =>
+    withPluginFixture(async (f) => {
+      const options = await f.context([human("msg_idle", "run")], undefined, providerID, {
+        agent: "build", system: [harnessInstruction("IDLE_INSTRUCTION")],
+      })
+      const opened = await f.lm.doStream(options)
+      const proc = f.procs[0]!
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text("done") })
+      ack(proc)
+      expectStop(await within(readAll(opened.stream), 500, "interactive completion"))
+      expect(f.bridge.getState(f.sid).busy).toBe(false)
+      const generated = await within(Promise.resolve(f.lm.doGenerate({
+        headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": kind },
+        prompt: lower([human("msg_auxiliary", "PRIVATE_AUXILIARY_PROMPT")]),
+      })), 500, `${kind} auxiliary`)
+      expect(generated).toMatchObject({
+        content: [],
+        finishReason: { unified: "stop", raw: "harness_auxiliary_unsupported" },
+      })
+      expect(f.procs).toHaveLength(1)
+      expect(proc.promptCalls).toHaveLength(1)
+      expect(JSON.stringify(proc.promptCalls[0]!.blocks)).not.toContain("PRIVATE_AUXILIARY_PROMPT")
+    }, selectedAgent))
+})
+
 describe("acp-client final update drain", () => {
   function drainFixture() {
     const harness = createHarness({ newSessionCalls: 0 })
     const updates: Array<{ sid: string; update: AcpSessionUpdate }> = []
     const proc = new AcpProcess(
       {
-        cwd: "/nonexistent",
+        cwd,
         binaryPath: "/nonexistent/no-binary",
         onUpdate: (sid, update) => updates.push({ sid, update }),
         onExit: () => {},
@@ -4037,7 +4364,7 @@ describe("acp-client final update drain", () => {
     const start = async (): Promise<string> => {
       await proc.initialize()
       await proc.authenticate()
-      const { sessionId } = await proc.newSession({ cwd: "/nonexistent" })
+      const { sessionId } = await proc.newSession({ cwd })
       expect(sessionId).toBe("acp-session-1")
       expect(harness.protocolErrors).toEqual([])
       return sessionId

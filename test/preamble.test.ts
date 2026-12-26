@@ -11,19 +11,31 @@ import { SessionBridgeManager } from "../src/session-bridge.js"
 
 let previousSwitch: string | undefined
 let previousFile: string | undefined
+let previousHome: string | undefined
+const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME"
 const sessionID = "oc-session"
-const directory = "/workspace/project"
+const profile = "opencode-harness-v1"
+const storageKey = `antigravity-acp:session:${sessionID}`
+const preambleKey = `antigravity-acp:preamble:${sessionID}`
+let root: string
 let home: string
+let directory: string
 let preamblePath: string
 const agentPath = (agent: string) => join(dirname(preamblePath), `antigravity-acp-preamble-${agent}.md`)
+const harnessSnapshot = (bridge: SessionBridgeManager) =>
+  bridge.updateContextSnapshot(sessionID, { systemText: "", agent: "default", tools: {} })
 
 beforeEach(() => {
   previousSwitch = process.env.ANTIGRAVITY_ACP_PREAMBLE
   previousFile = process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE
-  home = mkdtempSync(join(tmpdir(), "acp-preamble-"))
-  const configDir = join(home, ".config", "opencode")
-  mkdirSync(configDir, { recursive: true })
-  preamblePath = join(configDir, "antigravity-acp-preamble.md")
+  previousHome = process.env[homeKey]
+  root = mkdtempSync(join(tmpdir(), "acp-preamble-"))
+  home = join(root, "home")
+  directory = join(root, "workspace")
+  mkdirSync(join(home, ".config", "opencode"), { recursive: true })
+  mkdirSync(directory, { recursive: true })
+  process.env[homeKey] = home
+  preamblePath = join(home, ".config", "opencode", "antigravity-acp-preamble.md")
   delete process.env.ANTIGRAVITY_ACP_PREAMBLE
   delete process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE
 })
@@ -33,7 +45,9 @@ afterEach(() => {
   else process.env.ANTIGRAVITY_ACP_PREAMBLE = previousSwitch
   if (previousFile === undefined) delete process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE
   else process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE = previousFile
-  rmSync(home, { recursive: true })
+  if (previousHome === undefined) delete process.env[homeKey]
+  else process.env[homeKey] = previousHome
+  rmSync(root, { recursive: true })
 })
 
 test("replaces every placeholder literally, preserving Markdown", () => {
@@ -136,7 +150,7 @@ const assistant = (value: string, acp = false): LanguageModelV3Prompt[number] =>
 })
 
 interface SharedBridgeState {
-  storage?: Map<string, string>
+  storage?: Map<string, unknown>
   prompts?: { id: string; blocks: readonly AcpContentBlock[] }[]
   newSessions?: string[]
   resumeAttempts?: string[]
@@ -145,7 +159,7 @@ interface SharedBridgeState {
 }
 
 function mockBridge(onSetModel?: () => void, shared?: SharedBridgeState) {
-  const storage = shared?.storage ?? new Map<string, string>()
+  const storage = shared?.storage ?? new Map<string, unknown>()
   const prompts = shared?.prompts ?? []
   const newSessions = shared?.newSessions ?? []
   const resumeAttempts = shared?.resumeAttempts ?? []
@@ -157,7 +171,7 @@ function mockBridge(onSetModel?: () => void, shared?: SharedBridgeState) {
     session: { get: () => Effect.succeed({ location: { directory } }) },
     storage: {
       get: (key: string) => Effect.sync(() => storage.get(key)),
-      set: (key: string, value: string) => Effect.sync(() => storage.set(key, value)),
+      set: (key: string, value: unknown) => Effect.sync(() => storage.set(key, value)),
       remove: (key: string) => Effect.sync(() => storage.delete(key)),
     },
   } as never, "/fallback", (id) => {
@@ -319,10 +333,11 @@ test("a same-process tool-set refresh sends a preamble only on the replacement's
   writeFileSync(preamblePath, "opening")
   const { bridge, prompts, newSessions, send, warmInstalled } = mockBridge()
   try {
+    harnessSnapshot(bridge)
     await bridge.warmSession(sessionID)
     await warmInstalled
     bridge.updateContextSnapshot(sessionID, {
-      systemText: "outer instructions",
+      systemText: "",
       agent: "default",
       tools: { sample: { description: "Sample tool", input: { type: "object" } } },
     })
@@ -384,26 +399,31 @@ test("successful resume does not resend; failed resume prepends to the replaceme
 test("delivered then reload does not resend the preamble", async () => {
   writeFileSync(preamblePath, "preamble")
   const shared: Required<SharedBridgeState> = {
-    storage: new Map<string, string>(),
+    storage: new Map<string, unknown>(),
     prompts: [],
     newSessions: [],
     resumeAttempts: [],
   }
   const first = mockBridge(undefined, shared)
   try {
-    await first.bridge.setCodeMode(sessionID, false)
+    harnessSnapshot(first.bridge)
     await first.send([user("first")])
   } finally {
     await first.bridge.disposeAll()
   }
+  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
+  expect(shared.storage.get(preambleKey)).toBe("agy-1")
 
   const reloaded = mockBridge(undefined, shared)
   try {
+    harnessSnapshot(reloaded.bridge)
     await reloaded.send([user("after reload")])
   } finally {
     await reloaded.bridge.disposeAll()
   }
 
+  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
+  expect(shared.storage.get(preambleKey)).toBe("agy-1")
   expect(shared.newSessions).toEqual(["agy-1"])
   expect(shared.resumeAttempts).toEqual(["agy-1"])
   expect(shared.prompts).toEqual([
@@ -415,22 +435,24 @@ test("delivered then reload does not resend the preamble", async () => {
 test("warm start then reload resumes without re-injecting the preamble", async () => {
   writeFileSync(preamblePath, "preamble")
   const shared: Required<SharedBridgeState> = {
-    storage: new Map<string, string>(),
+    storage: new Map<string, unknown>(),
     prompts: [],
     newSessions: [],
     resumeAttempts: [],
   }
   const first = mockBridge(undefined, shared)
   try {
-    await first.bridge.setCodeMode(sessionID, false)
+    harnessSnapshot(first.bridge)
     await first.bridge.warmSession(sessionID)
     await first.warmInstalled
   } finally {
     await first.bridge.disposeAll()
   }
+  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
 
   const reloaded = mockBridge(undefined, shared)
   try {
+    harnessSnapshot(reloaded.bridge)
     await reloaded.send([user("first after reload")])
     await reloaded.send([user("second after reload")])
   } finally {
@@ -440,6 +462,8 @@ test("warm start then reload resumes without re-injecting the preamble", async (
   // The warmed session was never prompted, but its stored id resumes with no
   // marker — indistinguishable from a pre-upgrade session with history, so the
   // preamble counts as delivered rather than risking a mid-conversation inject.
+  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
+  expect(shared.storage.get(preambleKey)).toBe("agy-1")
   expect(shared.newSessions).toEqual(["agy-1"])
   expect(shared.resumeAttempts).toEqual(["agy-1"])
   expect(shared.prompts).toEqual([
@@ -451,7 +475,7 @@ test("warm start then reload resumes without re-injecting the preamble", async (
 test("pre-upgrade resume (stored id, no marker) does not inject into history", async () => {
   writeFileSync(preamblePath, "preamble")
   const shared: Required<SharedBridgeState> = {
-    storage: new Map<string, string>(),
+    storage: new Map<string, unknown>(),
     prompts: [],
     newSessions: [],
     resumeAttempts: [],
@@ -460,17 +484,17 @@ test("pre-upgrade resume (stored id, no marker) does not inject into history", a
   try {
     await bridge.setCodeMode(sessionID, false)
     // Seed after setCodeMode: resetSession wipes stored ids.
-    // Seed after setCodeMode: resetSession wipes stored ids.
-    shared.storage.set("antigravity-acp:session:oc-session", "agy-0")
+    shared.storage.set(storageKey, "agy-0")
     await send([user("first"), assistant("Earlier ACP reply", true), user("follow-up")])
   } finally {
     await bridge.disposeAll()
   }
 
+  expect(shared.storage.get(storageKey)).toBe("agy-0")
   expect(shared.newSessions).toEqual([])
   expect(shared.resumeAttempts).toEqual(["agy-0"])
   expect(shared.prompts).toEqual([{ id: "agy-0", blocks: [text("follow-up")] }])
-  expect(shared.storage.get("antigravity-acp:preamble:oc-session")).toBe("agy-0")
+  expect(shared.storage.get(preambleKey)).toBe("agy-0")
 })
 
 test("a failed first prompt retries with the preamble still pending", async () => {
@@ -490,34 +514,41 @@ test("a failed first prompt retries with the preamble still pending", async () =
 test("new acpSessionId after model switch sends the preamble once again across reload", async () => {
   writeFileSync(preamblePath, "preamble")
   const shared: Required<SharedBridgeState> = {
-    storage: new Map<string, string>(),
+    storage: new Map<string, unknown>(),
     prompts: [],
     newSessions: [],
     resumeAttempts: [],
   }
   const first = mockBridge(undefined, shared)
   try {
-    await first.bridge.setCodeMode(sessionID, false)
+    harnessSnapshot(first.bridge)
     await first.send([user("first")])
   } finally {
     await first.bridge.disposeAll()
   }
+  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
 
   const afterSwitch = mockBridge(undefined, shared)
   try {
+    harnessSnapshot(afterSwitch.bridge)
     await afterSwitch.send([user("first"), assistant("Other model reply"), user("switched back")])
     await afterSwitch.send([user("follow-up")])
   } finally {
     await afterSwitch.bridge.disposeAll()
   }
+  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-2" })
+  expect(shared.storage.get(preambleKey)).toBe("agy-2")
 
   const reloadedAgain = mockBridge(undefined, shared)
   try {
+    harnessSnapshot(reloadedAgain.bridge)
     await reloadedAgain.send([user("after second reload")])
   } finally {
     await reloadedAgain.bridge.disposeAll()
   }
 
+  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-2" })
+  expect(shared.storage.get(preambleKey)).toBe("agy-2")
   expect(shared.newSessions).toEqual(["agy-1", "agy-2"])
   expect(shared.resumeAttempts).toEqual(["agy-2"])
   expect(shared.prompts[0]).toEqual({ id: "agy-1", blocks: [text("preamble"), text("first")] })
@@ -534,26 +565,30 @@ test("new acpSessionId after model switch sends the preamble once again across r
 test("warm start and reload remain unaffected when preamble is off or file is missing", async () => {
   const runCase = async () => {
     const shared: Required<SharedBridgeState> = {
-      storage: new Map<string, string>(),
+      storage: new Map<string, unknown>(),
       prompts: [],
       newSessions: [],
       resumeAttempts: [],
     }
     const first = mockBridge(undefined, shared)
     try {
-      await first.bridge.setCodeMode(sessionID, false)
+      harnessSnapshot(first.bridge)
       await first.bridge.warmSession(sessionID)
       await first.warmInstalled
     } finally {
       await first.bridge.disposeAll()
     }
+    expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
     const reloaded = mockBridge(undefined, shared)
     try {
+      harnessSnapshot(reloaded.bridge)
       await reloaded.send([user("hello")])
     } finally {
       await reloaded.bridge.disposeAll()
     }
     expect(shared.resumeAttempts).toEqual(["agy-1"])
+    expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
+    expect(shared.storage.get(preambleKey)).toBe("agy-1")
     return shared.prompts
   }
 

@@ -17,6 +17,10 @@ function encode(schema: JsonSchema.JsonSchema, value: unknown) {
 async function fixture(
   run: (bridge: SessionBridgeManager, handlers: any, hooks: Map<string, Function>, events: unknown[]) => Promise<void>,
   support: "events" | "missing" | "reject" = "events",
+  observe: {
+    storageGet?: (key: string) => Effect.Effect<unknown>
+    sessionGet?: () => void
+  } = {},
 ) {
   let bridge!: SessionBridgeManager
   let handlers: any
@@ -30,10 +34,19 @@ async function fixture(
   })
   const ctx = {
     location,
-    storage: { get: () => Effect.succeed(undefined), remove: () => Effect.void, set: () => Effect.void },
+    storage: {
+      get: (key: string) => observe.storageGet ? observe.storageGet(key) : Effect.succeed(undefined),
+      remove: () => Effect.void,
+      set: () => Effect.void,
+    },
     provider: { transform: () => Effect.void },
     aisdk: { hook: () => Effect.void },
-    session: { hook: (name: string, fn: Function) => Effect.sync(() => { hooks.set(name, fn) }) },
+    session: {
+      hook: (name: string, fn: Function) => Effect.sync(() => { hooks.set(name, fn) }),
+      ...(observe.sessionGet
+        ? { get: () => { observe.sessionGet?.(); return Effect.succeed({ location }) } }
+        : {}),
+    },
     event: { subscribe: () => Stream.empty },
     rpc: {
       register: (definition: typeof AcpRpc, methods: unknown) => {
@@ -142,4 +155,65 @@ test.each(["missing", "reject"] as const)("event support: %s does not break hook
     expect(state).toMatchObject({ sessionID, mode: "plan" })
     expect(events).toEqual([])
   }, support)
+})
+
+test("warmSession RPC leaves a cached harness snapshot alone; Pure can still warm", async () => {
+  await fixture(async (bridge, rpc) => {
+    bridge.updateContextSnapshot(sessionID, {
+      systemText: "cached stale persona",
+      agent: "build",
+      tools: { execute: { description: "Run code", input: { type: "object" } } },
+    })
+    expect(bridge.getState(sessionID).relayedToolCount).toBe(1)
+    const warm = spyOn(bridge, "warmSession").mockImplementation(async () => bridge.getState(sessionID))
+    try {
+      const harnessState = await Effect.runPromise(rpc.warmSession({ sessionID }, call))
+      expect(warm.mock.calls).toEqual([])
+      expect(harnessState).toMatchObject({ sessionID, starting: false, connected: false, acpSessionId: null })
+      expect(encode(AcpRpc.methods.warmSession.output, harnessState)).toMatchObject({ sessionID, starting: false })
+      await Effect.runPromise(rpc.setCodeMode({ sessionID, codeModeEnabled: false }, call))
+      const pureState = await Effect.runPromise(rpc.warmSession({ sessionID }, call))
+      expect(warm.mock.calls).toEqual([[sessionID]])
+      expect(pureState).toMatchObject({ sessionID, codeModeEnabled: false, starting: false })
+    } finally {
+      warm.mockRestore()
+    }
+  })
+})
+
+test("warmSession RPC started in Pure cannot warm after switching to Code Mode during cooldown load", async () => {
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let sessionGets = 0
+  await fixture(async (bridge, rpc) => {
+    bridge.updateContextSnapshot(sessionID, {
+      systemText: "cached stale persona",
+      agent: "build",
+      tools: { execute: { description: "Run code", input: { type: "object" } } },
+    })
+    await Effect.runPromise(rpc.setCodeMode({ sessionID, codeModeEnabled: false }, call))
+    const warm = Effect.runPromise(rpc.warmSession({ sessionID }, call))
+    await entered.promise
+    await Effect.runPromise(rpc.setCodeMode({ sessionID, codeModeEnabled: true }, call))
+    const getsAfterSwitch = sessionGets
+    release.resolve()
+    const state = await warm
+    expect(state).toMatchObject({
+      sessionID,
+      codeModeEnabled: true,
+      starting: false,
+      connected: false,
+      acpSessionId: null,
+    })
+    expect(sessionGets).toBe(getsAfterSwitch)
+    expect(bridge.getState(sessionID)).toMatchObject({ starting: false, connected: false, acpSessionId: null })
+  }, "events", {
+    storageGet: (key) => key === "antigravity-acp:cooldown"
+      ? Effect.promise(() => {
+          entered.resolve()
+          return release.promise.then(() => undefined)
+        })
+      : Effect.succeed(undefined),
+    sessionGet: () => { sessionGets++ },
+  })
 })

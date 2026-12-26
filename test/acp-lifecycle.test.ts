@@ -1,10 +1,14 @@
 import { expect, test } from "bun:test"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
 import { EventEmitter } from "node:events"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { createConnection } from "node:net"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { performance as nodePerformance } from "node:perf_hooks"
 import { PassThrough } from "node:stream"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart as Part } from "@ai-sdk/provider"
-import { Effect } from "effect"
+import { Effect, JsonSchema, Schema, SchemaRepresentation } from "effect"
 import {
   AcpProcess,
   type AcpContentBlock,
@@ -13,9 +17,10 @@ import {
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
 import { TEXT_ONLY_HANDOFF_HEADER } from "../src/history-sanitizer.js"
+import { normalizeMcpInputSchema } from "../src/mcp-relay.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
-// Synthetic ACP v1 only: injected child (PassThrough + EventEmitter), no real spawn/host/network/credentials.
-const SID = "ses-lifecycle", DIRECTORY = "/synthetic/repo", RELAY_URL = "http://127.0.0.1:1/synthetic-mcp"
+// Synthetic ACP v1 only: injected child, no real spawn/host/credentials. Code Mode uses authenticated loopback MCP.
+const SID = "ses-lifecycle"
 const KEY = `antigravity-acp:session:${SID}`, HANDOFF_KEY = `antigravity-acp:handoff:${SID}`
 type Prompt = LanguageModelV3CallOptions["prompt"][number]
 const FULL_CAPS = { mcpCapabilities: { http: true }, promptCapabilities: { image: true }, sessionCapabilities: { resume: {}, close: {} } }
@@ -78,6 +83,7 @@ function expectLocalStop(parts: Part[]) {
 }
 function makeHarness(options: AcpProcessOptions, nextId: () => string) {
   const wire: any[] = []
+  const received = new EventEmitter()
   const prompts: { id: number; params: { sessionId: string; prompt: AcpContentBlock[] }; answered: boolean }[] = []
   const handlers = new Map<string, (params: any) => unknown>()
   const values = { model: "gemini-4-neon-high", thought_level: "high", mode: "default" }
@@ -94,9 +100,9 @@ function makeHarness(options: AcpProcessOptions, nextId: () => string) {
   }
   const update = (value: AcpSessionUpdate, target = sessionId) =>
     send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: target, update: value } })
-  const permission = (id: number, toolName: string) =>
+  const permission = (id: number, toolName: string, toolCallId = `tool-${id}`) =>
     send({ jsonrpc: "2.0", id, method: "session/request_permission", params: {
-      sessionId, toolCall: { toolCallId: `tool-${id}`, name: toolName, kind: "execute", title: "Synthetic tool" }, options: PERMISSION_OPTIONS,
+      sessionId, toolCall: { toolCallId, name: toolName, kind: "execute", title: "Synthetic tool" }, options: PERMISSION_OPTIONS,
     } })
   const attend = (index: number) => {
     const pending = prompts[index]
@@ -124,6 +130,7 @@ function makeHarness(options: AcpProcessOptions, nextId: () => string) {
   }
   const handle = async (message: any) => {
     wire.push(message)
+    received.emit("message", message)
     const { method, id, params } = message
     if (typeof method !== "string") return
     if (id === undefined) {
@@ -146,12 +153,25 @@ function makeHarness(options: AcpProcessOptions, nextId: () => string) {
   child = Object.assign(new EventEmitter(), { stdin, stdout, stderr: new PassThrough(), exitCode: null, signalCode: null, kill: () => (exit(), true) }) as ChildProcessWithoutNullStreams
   stdin.on("data", (chunk: string) => { for (const line of chunk.split("\n")) if (line.trim()) void handle(JSON.parse(line)) })
   return {
-    child, wire, prompts, exit, update, permission, replyPrompt, failPrompt,
+    child, wire, prompts, exit, update, permission, replyPrompt, failPrompt, options, send,
+    waitFor(match: (message: any) => boolean): Promise<any> {
+      const found = wire.find(match)
+      if (found) return Promise.resolve(found)
+      return new Promise(resolve => {
+        function check(message: any) {
+          if (!match(message)) return
+          received.off("message", check)
+          resolve(message)
+        }
+        received.on("message", check)
+      })
+    },
     get sessionId() { return sessionId },
     on: (method: string, fn: (params: any) => unknown) => void handlers.set(method, fn),
   }
 }
-function fixture(options: {
+function fixture(directory: string, options: {
+  preamble?: string
   store?: Map<string, unknown>
   onStateChanged?: (sessionID: string) => void
   onProc?: (harness: ReturnType<typeof makeHarness>, index: number) => void
@@ -159,18 +179,19 @@ function fixture(options: {
   resetSharedCatalogForTests()
   const store = options.store ?? new Map<string, unknown>(), asserts: any[] = [], procs: ReturnType<typeof makeHarness>[] = []
   let permissionFn: (input: any) => unknown = () => Effect.void, seq = 0, disposed = false
+  let hostDirectory: string | undefined = directory
   const ctx: any = {
     options: {},
     permission: { assert: (input: any) => (asserts.push(input), permissionFn(input)) },
-    session: { get: () => Effect.succeed({ location: { directory: DIRECTORY } }), update: () => Effect.void },
+    session: { get: () => Effect.succeed({ location: { directory: hostDirectory } }), update: () => Effect.void },
     storage: {
       get: (key: string) => Effect.succeed(store.get(key)),
       set: (key: string, value: unknown) => Effect.sync(() => void store.set(key, value)),
       remove: (key: string) => Effect.sync(() => store.delete(key)),
     },
   }
-  const bridge = new SessionBridgeManager(ctx, DIRECTORY, options.onStateChanged, {
-    discoverModels: async () => [], readPreamble: () => undefined,
+  const bridge = new SessionBridgeManager(ctx, directory, options.onStateChanged, {
+    discoverModels: async () => [], readPreamble: () => options.preamble,
     createProc: (procOptions: AcpProcessOptions) => {
       const harness = makeHarness(procOptions, () => `acp-${++seq}`)
       options.onProc?.(harness, procs.length)
@@ -178,16 +199,14 @@ function fixture(options: {
       return new AcpProcess(procOptions, harness.child)
     },
   })
-  bridge.mcpRelay.start = bridge.mcpRelay.stop = async () => {}
-  bridge.mcpRelay.urlForSession = () => RELAY_URL
-  bridge.mcpRelay.authHeaders = () => []
   const languageModel = bridge.createLanguageModel("gemini-4-neon")
   return {
     bridge, store, procs, asserts,
+    setHostDirectory(value: string | undefined) { hostDirectory = value },
     state: () => bridge.getState(SID),
-    async open(input: string | Prompt[] = "CURRENT", openOptions: { signal?: AbortSignal } = {}) {
+    async open(input: string | Prompt[] = "CURRENT", openOptions: { signal?: AbortSignal; tools?: LanguageModelV3CallOptions["tools"] } = {}) {
       const prompt: Prompt[] = typeof input === "string" ? [{ role: "user", content: [{ type: "text", text: input }] }] : input
-      const { stream } = await languageModel.doStream({ prompt, headers: { "x-opencode-session-id": SID }, abortSignal: openOptions.signal })
+      const { stream } = await languageModel.doStream({ prompt, headers: { "x-opencode-session-id": SID }, abortSignal: openOptions.signal, tools: openOptions.tools })
       return stream
     },
     setPermission(fn: (input: any) => unknown) { permissionFn = fn },
@@ -198,15 +217,765 @@ function fixture(options: {
     },
   }
 }
-async function withFixture(run: (f: ReturnType<typeof fixture>) => Promise<void>, options: Parameters<typeof fixture>[0] = {}) {
-  const f = fixture(options)
-  try { await run(f) } finally { await f.dispose() }
+const profile = "opencode-harness-v1"
+const hostTools = ["read", "edit", "bash", "execute", "subagent"]
+function stepTools(...names: string[]): NonNullable<LanguageModelV3CallOptions["tools"]> {
+  return names.map(name => ({ type: "function", name, description: name, inputSchema: { type: "object" } }))
 }
+type Worker = ReturnType<typeof fixture>
+type Wire = ReturnType<typeof makeHarness>
+function snapshot(f: Worker, systemText: string, names = hostTools) {
+  f.bridge.updateContextSnapshot(SID, {
+    agent: "build", systemText,
+    tools: Object.fromEntries(names.map(name => [name, { description: name, input: { type: "object" } }])),
+  })
+}
+async function withWorker(run: (f: Worker, cwd: string) => Promise<void>, options: Parameters<typeof fixture>[1] = {}) {
+  const root = await mkdtemp(join(tmpdir(), "acp-worker-"))
+  const directory = join(root, "workspace")
+  const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME"
+  const previousHome = process.env[homeKey]
+  try {
+    await mkdir(join(directory, ".git"), { recursive: true })
+    process.env[homeKey] = root
+    const f = fixture(directory, options)
+    try {
+      snapshot(f, "")
+      await run(f, directory)
+    } finally { await f.dispose() }
+  } finally {
+    if (previousHome === undefined) delete process.env[homeKey]
+    else process.env[homeKey] = previousHome
+    await rm(root, { recursive: true, force: true })
+  }
+}
+function relay(wire: Wire, method = "session/new") {
+  const server = wire.wire.find(m => m.method === method)?.params.mcpServers.find((s: any) => s.name === "oc")
+  expect(server?.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\//)
+  const headers = new Headers({ "Content-Type": "application/json" })
+  for (const { name, value } of server.headers) headers.set(name, value)
+  let id = 0
+  function post(method: string, params = {}, requestId = ++id) {
+    return fetch(server.url, {
+      method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }),
+      signal: AbortSignal.timeout(2500), redirect: "error",
+    })
+  }
+  async function request(method: string, params = {}, requestId?: number) {
+    const response = await post(method, params, requestId)
+    expect(response.status).toBe(200)
+    const body: any = await response.json()
+    expect(body.error).toBeUndefined()
+    return body.result
+  }
+  return {
+    list: async (): Promise<string[]> => (await request("tools/list")).tools.map((t: any) => t.name),
+    call: (name: string, args = {}, requestId?: number) => request("tools/call", { name, arguments: args }, requestId),
+    post, url: new URL(server.url), headers,
+  }
+}
+// Wait for the HTTP server's actual 100 Continue before advancing the host step.
+async function beginSlowCall({ url, headers }: ReturnType<typeof relay>) {
+  const body = JSON.stringify({ jsonrpc: "2.0", id: 77, method: "tools/call", params: { name: "execute", arguments: { code: "old" } } })
+  const socket = createConnection(Number(url.port), url.hostname)
+  const ready = Promise.withResolvers<void>()
+  const status = Promise.withResolvers<number>()
+  let buffer = ""
+  socket.setTimeout(2500, () => socket.destroy(new Error("Incomplete MCP response")))
+  socket.on("error", error => { ready.reject(error); status.reject(error) })
+  socket.on("data", chunk => {
+    buffer += chunk.toString()
+    while (buffer.includes("\r\n\r\n")) {
+      const code = Number(buffer.split(" ")[1])
+      buffer = buffer.slice(buffer.indexOf("\r\n\r\n") + 4)
+      if (code === 100) ready.resolve()
+      else { status.resolve(code); break }
+    }
+  })
+  socket.write([
+    `POST ${url.pathname} HTTP/1.1`, `Host: ${url.host}`, "Expect: 100-continue", "Connection: close",
+    ...Array.from(headers, ([name, value]) => `${name}: ${value}`), `Content-Length: ${Buffer.byteLength(body)}`, "", body[0],
+  ].join("\r\n"))
+  try {
+    await Promise.race([ready.promise, status.promise.then(() => { throw new Error("Expected HTTP 100 Continue") })])
+    return { finish() { socket.write(body.slice(1)); return status.promise }, close() { socket.destroy() } }
+  } catch (error) {
+    socket.destroy()
+    throw error
+  }
+}
+async function startWorkerTurn(f: Worker, tools = stepTools(...hostTools)) {
+  const stream = await f.open("START", { tools })
+  const wire = f.procs.at(-1)!
+  await wire.waitFor(m => m.method === "session/prompt")
+  return { stream, wire, oc: relay(wire) }
+}
+async function hostBatch(stream: ReadableStream<Part>, pending: Promise<unknown>) {
+  const parts = await Promise.race([
+    readAll(stream),
+    pending.then(() => { throw new Error("Request resolved before host dispatch") }),
+  ])
+  expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+  const calls = parts.filter(p => p.type === "tool-call")
+  for (const call of calls) expect(call.providerExecuted).not.toBe(true)
+  return calls
+}
+async function dispatch(stream: ReadableStream<Part>, pending: Promise<unknown>) {
+  const calls = await hostBatch(stream, pending)
+  expect(calls).toHaveLength(1)
+  return calls[0]
+}
+test.each(["replay", "slow body"])("harness: rejects a tools/call %s across host steps of one prompt without blocking a fresh request", mode =>
+  withWorker(async f => {
+    const tools = stepTools("execute")
+    const { stream, wire, oc } = await startWorkerTurn(f, tools)
+    expect(await oc.list()).toContain("execute")
+    const slow = mode === "slow body" ? await beginSlowCall(oc) : undefined
+    try {
+      // Discovery used RPC id 1. Only tools/call consumes it, independently of the V3 toolCallId.
+      const args = { code: "first" }
+      const first = oc.call("execute", args, 1)
+      const call = await dispatch(stream, first)
+      const resume = (toolCallId: string) => f.open([{ role: "tool", content: [{
+        type: "tool-result", toolName: "execute", toolCallId, output: { type: "text", value: "OK" },
+      }] }], { tools })
+      const step = readAll(await resume(call.toolCallId))
+      expect(await first).toMatchObject({ content: [{ type: "text", text: "OK" }] })
+      const rejection = slow ? slow.finish() : oc.post("tools/call", { name: "execute", arguments: args }, 1).then(r => r.json())
+      const result = await Promise.race([rejection, step.then(() => { throw new Error("Stale HTTP request dispatched in the next host step") })])
+      if (slow) expect(result).toBe(401)
+      else expect(result).toMatchObject({ error: { code: -32600 } })
+      const fresh = oc.call("execute", args, 2)
+      const calls = (await step).filter(p => p.type === "tool-call")
+      expect(calls).toHaveLength(1)
+      expect(calls[0]).toMatchObject({ toolName: "execute", input: JSON.stringify(args) })
+      const tail = await resume(calls[0].toolCallId)
+      expect(await fresh).toMatchObject({ content: [{ type: "text", text: "OK" }] })
+      wire.replyPrompt()
+      expectFinish(await readAll(tail))
+      expect(wire.prompts).toHaveLength(1)
+    } finally { slow?.close() }
+  }))
+test("harness: parallel subagent requests route reversed synthetic host results by call ID and preserve child sessionID on follow-up", () =>
+  withWorker(async f => {
+    const requests = [
+      { agent: "r_804", description: "Check A", prompt: "Review A" },
+      { agent: "r_129", description: "Check B", prompt: "Review B" },
+    ]
+    const tools = stepTools("subagent")
+    const { wire, stream, oc } = await startWorkerTurn(f, tools)
+    expect(await oc.list()).toContain("subagent")
+    const pending = requests.map(args => oc.call("subagent", args))
+    const calls = await hostBatch(stream, Promise.race(pending))
+    expect(calls).toHaveLength(2)
+    expect(calls[0].toolCallId).not.toBe(calls[1].toolCallId)
+    // No child is run. Stand in for the host, reversing the actual dispatch order.
+    const children = [{ sessionID: "ses_az93", result: "A" }, { sessionID: "ses_qw72", result: "B" }]
+    const results = calls.map(call => {
+      expect(call.toolName).toBe("subagent")
+      const input = JSON.parse(call.input)
+      const index = requests.findIndex(req => req.agent === input.agent)
+      expect(input).toEqual(requests[index])
+      return {
+        type: "tool-result" as const, toolName: call.toolName, toolCallId: call.toolCallId,
+        output: { type: "json" as const, value: children[index] },
+      }
+    })
+    const continuation = await f.open([{ role: "tool", content: results.reverse() }], { tools })
+    const returned = (await Promise.all(pending)).map(result => JSON.parse(result.content[0].text))
+    expect(returned).toEqual(children)
+    const args = { sessionID: returned[1].sessionID, prompt: "Clarify B" }
+    const followUp = oc.call("subagent", args)
+    const call = await dispatch(continuation, followUp)
+    expect(call.toolName).toBe("subagent")
+    expect(JSON.parse(call.input)).toEqual(args)
+    const tail = await f.open([{ role: "tool", content: [{
+      type: "tool-result", toolName: call.toolName, toolCallId: call.toolCallId,
+      output: { type: "text", value: "B clarified" },
+    }] }], { tools: [] })
+    expect(await followUp).toMatchObject({ content: [{ type: "text", text: "B clarified" }] })
+    wire.replyPrompt()
+    expectFinish(await readAll(tail))
+    expect(f.procs.flatMap(proc => proc.prompts)).toHaveLength(1)
+  }))
+test("harness: unchanged persona reuses the session; changed persona gets a fresh process and text-only handoff", () =>
+  withWorker(async f => {
+    const first = "Review code for correctness."
+    const second = "Review code for readability."
+    snapshot(f, first)
+    const { stream, wire } = await startWorkerTurn(f)
+    const originalId = wire.sessionId
+    wire.update(text("FIRST_REPLY"))
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+
+    snapshot(f, first)
+    const tools = stepTools(...hostTools)
+    const again = await f.open("FOLLOW_UP", { tools })
+    expect(f.procs).toHaveLength(1)
+    await wire.waitFor(m => m.method === "session/prompt" && m.id !== wire.prompts[0].id)
+    expect(wire.prompts[1].params).toMatchObject({ sessionId: originalId, prompt: [{ type: "text", text: "FOLLOW_UP" }] })
+    wire.update(text("SECOND_REPLY"))
+    wire.replyPrompt(1)
+    expectFinish(await readAll(again))
+
+    snapshot(f, second)
+    const providerOptions = { "antigravity-acp": { acp: true } }
+    const changed = await f.open([
+      { role: "user", content: [{ type: "text", text: "START" }] },
+      { role: "assistant", providerOptions, content: [{ type: "text", text: "FIRST_REPLY" }] },
+      { role: "user", content: [{ type: "text", text: "FOLLOW_UP" }] },
+      { role: "assistant", providerOptions, content: [
+        { type: "reasoning", text: "PRIVATE_REASONING" },
+        { type: "tool-call", toolName: "execute", toolCallId: "old", input: "PRIVATE_INPUT" },
+      ] },
+      { role: "tool", content: [{ type: "tool-result", toolName: "execute", toolCallId: "old", output: { type: "text", value: "PRIVATE_RESULT" } }] },
+      { role: "assistant", providerOptions, content: [{ type: "text", text: "SECOND_REPLY" }] },
+      { role: "user", content: [{ type: "text", text: "NEW_REQUEST" }] },
+    ], { tools })
+    expect(f.procs).toHaveLength(2)
+    const fresh = f.procs[1]
+    await fresh.waitFor(m => m.method === "session/prompt")
+    expect(wire.options.harnessContext).toBe(first)
+    expect(fresh.options.harnessContext).toBe(second)
+    expect(fresh.sessionId).not.toBe(originalId)
+    expect(fresh.wire.some(m => m.method === "session/resume")).toBe(false)
+    const blocks = fresh.prompts[0].params.prompt
+    expect(blocks).toEqual([
+      { type: "text", text: expect.stringContaining(TEXT_ONLY_HANDOFF_HEADER) },
+      { type: "text", text: "NEW_REQUEST" },
+    ])
+    const sent = JSON.stringify(blocks)
+    for (const kept of ["FIRST_REPLY", "FOLLOW_UP", "SECOND_REPLY"]) expect(sent).toContain(kept)
+    for (const omitted of [first, second, "PRIVATE_REASONING", "PRIVATE_INPUT", "PRIVATE_RESULT"]) expect(sent).not.toContain(omitted)
+    fresh.replyPrompt()
+    expectFinish(await readAll(changed))
+  }))
+test("harness: the first prompt uses the explicit preamble only without a persona body", async () => {
+  for (const body of ["", "Use concise prose."]) {
+    await withWorker(async f => {
+      snapshot(f, body)
+      const { stream, wire } = await startWorkerTurn(f)
+      const expected = body ? ["START"] : ["EXPLICIT_PREAMBLE", "START"]
+      expect(wire.prompts[0].params.prompt).toEqual(expected.map(text => ({ type: "text", text })))
+      wire.replyPrompt()
+      expectFinish(await readAll(stream))
+    }, { preamble: "EXPLICIT_PREAMBLE" })
+  }
+})
+test("harness: an agy form reaches only a registered, step-enabled host question and returns its answer", async () => {
+  for (const [registered, enabled] of [[false, true], [true, false], [true, true]]) {
+    await withWorker(async f => {
+      if (registered) snapshot(f, "", [...hostTools, "question"])
+      const { stream, wire, oc } = await startWorkerTurn(f, enabled ? stepTools("question") : [])
+      await oc.list()
+      wire.send({ jsonrpc: "2.0", id: 1700, method: "elicitation/create", params: {
+        mode: "form", sessionId: wire.sessionId, message: "Choose a color",
+        requestedSchema: { type: "object", properties: {
+          q1: { type: "array", title: "Which color?", items: { anyOf: [{ const: "blue", title: "Blue" }] } },
+        } },
+      } })
+      const response = wire.waitFor(m => m.id === 1700 && !m.method).then(m => m.result)
+      if (!registered || !enabled) {
+        const parts = readAll(stream)
+        const reply = await Promise.race([response, parts.then(() => { throw new Error("Unauthorized form dispatched") })])
+        expect(["cancel", "decline"]).toContain(reply.action)
+        wire.replyPrompt()
+        expect((await parts).some(p => p.type.startsWith("tool-"))).toBe(false)
+        return
+      }
+      const call = await dispatch(stream, response)
+      expect(call.toolName).toBe("question")
+      expect(JSON.parse(call.input).questions[0].question).toBe("Which color?")
+      const next = await f.open([{ role: "tool", content: [{
+        type: "tool-result", toolName: call.toolName, toolCallId: call.toolCallId,
+        output: { type: "text", value: `User has answered your questions: "Which color?"="Blue". You can now continue with the user's answers in mind.` },
+      }] }], { tools: [] })
+      expect(await response).toEqual({ action: "accept", content: { q1: ["blue"] } })
+      wire.replyPrompt()
+      expectFinish(await readAll(next))
+    })
+  }
+})
+test("harness: cumulative credits and context size appear only on the owning turn's final finish", () =>
+  withWorker(async f => {
+    const { stream, wire, oc } = await startWorkerTurn(f)
+    expect(await oc.list()).toContain("execute")
+    wire.update({ ...text("Considering"), sessionUpdate: "agent_thought_chunk" })
+    for (const amount of [2, 3.25]) {
+      wire.update({ sessionUpdate: "usage_update", used: 321, size: 8192, cost: { amount, currency: "credits" } })
+    }
+    const pending = oc.call("execute")
+    const step = await readAll(stream)
+    expect(step).toContainEqual(expect.objectContaining({ type: "reasoning-delta", delta: "Considering" }))
+    const intermediate = step.at(-1)
+    expect(intermediate).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+    if (intermediate?.type === "finish") {
+      expect(intermediate.usage.raw?.acpSessionCost).toBeUndefined()
+      expect(intermediate.usage.inputTokens.total ?? 0).toBe(0)
+    }
+    const call = step.find(p => p.type === "tool-call")!
+    const tail = await f.open([{ role: "tool", content: [{
+      type: "tool-result", toolName: call.toolName, toolCallId: call.toolCallId, output: { type: "text", value: "DONE" },
+    }] }], { tools: [] })
+    expect(await pending).toMatchObject({ content: [{ type: "text", text: "DONE" }] })
+    wire.replyPrompt(0, { stopReason: "end_turn", usage: { outputTokens: 11, thoughtTokens: 4 } })
+    const parts = await readAll(tail)
+    expectFinish(parts)
+    expect(parts.at(-1)).toMatchObject({ usage: {
+      inputTokens: { total: 321 }, outputTokens: { total: 11, reasoning: 4, text: 7 },
+      raw: { acpSessionCost: { amount: 3.25, currency: "credits" }, acpContextSize: 8192 },
+    } })
+    expect(f.store.get(KEY)).toEqual({ profile, id: wire.sessionId })
+    const next = await f.open("NEXT", { tools: stepTools(...hostTools) })
+    await wire.waitFor(m => m.method === "session/prompt" && m.id !== wire.prompts[0].id)
+    wire.update({ sessionUpdate: "usage_update", used: 42, size: -1, cost: { amount: -9, currency: "credits" } })
+    wire.replyPrompt(1)
+    const last = (await readAll(next)).at(-1)
+    expect(last).toMatchObject({ type: "finish", usage: { inputTokens: { total: 42 } } })
+    if (last?.type === "finish") {
+      expect(last.usage.raw?.acpSessionCost).toBeUndefined()
+      expect(last.usage.raw?.acpContextSize).toBeUndefined()
+    }
+  }))
+test("harness: an incomplete call_mcp_tool cannot deadlock owned dispatch; host errors and final-step revocation reach MCP", () =>
+  withWorker(async f => {
+    const { stream, wire, oc } = await startWorkerTurn(f)
+    expect(await oc.list()).toContain("execute")
+    wire.update({ sessionUpdate: "tool_call", name: "call_mcp_tool", toolCallId: "wrapper", status: "in_progress" })
+    const pending = oc.call("execute", { code: "return 42" })
+    const call = await dispatch(stream, pending)
+    expect(call.toolName).toBe("execute")
+    expect(JSON.parse(call.input)).toEqual({ code: "return 42" })
+    const next = await f.open([{ role: "tool", content: [{
+      type: "tool-result", toolName: call.toolName, toolCallId: call.toolCallId, output: { type: "error-text", value: "HOST_DENIED" },
+    }] }], { tools: [] })
+    expect(await pending).toMatchObject({ isError: true, content: [{ type: "text", text: "HOST_DENIED" }] })
+    expect(await oc.call("execute")).toMatchObject({ isError: true })
+    wire.replyPrompt()
+    const tail = await readAll(next)
+    expect(tail.some(p => p.type === "tool-call" || p.type === "tool-result")).toBe(false)
+    expectFinish(tail)
+  }))
+function decodeAdvertised(input: JsonSchema.JsonSchema) {
+  const document = JsonSchema.fromSchemaDraft2020_12(input)
+  const codec = Schema.make(SchemaRepresentation.fromJsonSchemaDocument(document).ast)
+  return Schema.decodeUnknownSync(codec, { onExcessProperty: "error" })
+}
+test("harness: untyped alternatives keep open object tools available at the MCP root", () =>
+  withWorker(async f => {
+    const dictionary = { type: "object", additionalProperties: { type: "string" } }
+    f.bridge.updateContextSnapshot(SID, { agent: "build", systemText: "", tools: {
+      plain: { description: "Open object", input: { anyOf: [{ type: "object" }, {}] } },
+      map: { description: "Map", input: { type: "object", oneOf: [dictionary, {}] } },
+      alias: { description: "Referenced map", input: {
+        $defs: { map: { anyOf: [{ additionalProperties: { type: "string" } }, {}] } }, $ref: "#/$defs/map",
+      } },
+    } })
+    const { stream, wire, oc } = await startWorkerTurn(f, stepTools("plain", "map", "alias"))
+    const response = await oc.post("tools/list")
+    const { tools } = (await response.json() as any).result
+    expect(tools.map((t: any) => t.name).sort()).toEqual(["alias", "map", "plain"])
+    for (const { inputSchema } of tools) {
+      expect(inputSchema.type).toBe("object")
+      expect(inputSchema.anyOf).toBeUndefined()
+      expect(inputSchema.oneOf).toBeUndefined()
+      // The number selects just the untyped branch of the exclusive union.
+      const valid = { count: 2 }
+      expect(decodeAdvertised(inputSchema)(valid)).toEqual(valid)
+    }
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+  }))
+test.each(["oneOf", "anyOf", "allOf"])("harness: %s retains inline and referenced nullable object tools", keyword =>
+  withWorker(async f => {
+    const nullable = {
+      type: ["object", "null"], properties: { label: { type: "string" } }, required: ["label"],
+    }
+    const other = { type: "object", properties: { id: { type: "integer" } }, required: ["id"] }
+    f.bridge.updateContextSnapshot(SID, { agent: "build", systemText: "", tools: {
+      inline: { description: "Inline", input: { type: "object", [keyword]: [nullable, other] } },
+      referenced: { description: "Referenced", input: {
+        $defs: { nullable }, [keyword]: [{ $ref: "#/$defs/nullable" }, other],
+      } },
+    } })
+    const { stream, wire, oc } = await startWorkerTurn(f, stepTools("inline", "referenced"))
+    const response = await oc.post("tools/list")
+    const { tools } = (await response.json() as any).result
+    expect(tools.map((t: any) => t.name).sort()).toEqual(["inline", "referenced"])
+    for (const { inputSchema } of tools) {
+      expect(inputSchema.type).toBe("object")
+      expect(Object.keys(inputSchema.properties).sort()).toEqual(["id", "label"])
+      const decode = decodeAdvertised(inputSchema)
+      const examples = keyword === "allOf" ? [{ label: "run", id: 3 }] : [{ label: "run" }, { id: 3 }]
+      for (const args of examples) expect(decode(args)).toEqual(args)
+    }
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+  }))
+test("MCP nested type envelopes are stable and admit every valid sample across branch orders", () => {
+  const item = { title: "ready" }
+  const variants: { type: string[]; examples: unknown[] }[] = [
+    { type: ["object", "null"], examples: [item, null] },
+    { type: ["null", "object"], examples: [item, null] },
+    { type: ["string", "null"], examples: ["ready", null] },
+    { type: ["number", "null"], examples: [2.5, 2, null] },
+    { type: ["null", "integer"], examples: [2, null] },
+  ]
+  for (const left of variants) for (const right of variants) {
+    for (const keyword of ["oneOf", "anyOf", "allOf"]) {
+      const field = { [keyword]: [{ type: [...left.type] }, { type: [...right.type] }] }
+      const projected = normalizeMcpInputSchema({ type: "object", properties: { value: field }, required: ["value"] })
+      expect(normalizeMcpInputSchema(projected)).toEqual(projected)
+      const decode = decodeAdvertised(projected)
+      for (const value of new Set([...left.examples, ...right.examples])) {
+        const both = left.examples.includes(value) && right.examples.includes(value)
+        if (keyword === "oneOf" && both) continue // Exclusivity is checked by the host.
+        if (keyword === "allOf" && !both) expect(() => decode({ value })).toThrow()
+        else expect(decode({ value })).toEqual({ value })
+      }
+    }
+  }
+})
+test("harness: a closed object union still admits keys matched by a branch pattern", () =>
+  withWorker(async f => {
+    const input = {
+      type: "object",
+      oneOf: [
+        { type: "object", properties: { kind: { const: "a" } }, required: ["kind"],
+          patternProperties: { "^x-": { type: "string" } }, additionalProperties: false },
+        { type: "object", properties: { kind: { const: "b" }, "x-count": { type: "integer" } },
+          required: ["kind"], additionalProperties: false },
+      ],
+    }
+    f.bridge.updateContextSnapshot(SID, { agent: "build", systemText: "", tools: {
+      headers: { description: "Send headers", input },
+    } })
+    const { stream, wire, oc } = await startWorkerTurn(f, stepTools("headers"))
+    const response = await oc.post("tools/list")
+    const [tool] = (await response.json() as any).result.tools
+    const decode = decodeAdvertised(tool.inputSchema)
+    for (const valid of [{ kind: "a", "x-trace": "1" }, { kind: "a", "x-count": "many" }, { kind: "b", "x-count": 1 }]) {
+      expect(decode(valid)).toEqual(valid)
+    }
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+  }))
+test.each(["oneOf", "anyOf"])("harness: %s MCP tools publish one object without changing host validation", union =>
+  withWorker(async f => {
+    const input = {
+      type: "object",
+      $defs: {
+        word: { type: "string", minLength: 1 },
+        details: { type: ["object", "null"], properties: { title: { type: "string" } } },
+      },
+      [union]: [
+        { type: "object", properties: {
+          action: { const: "start" }, label: { $ref: "#/$defs/word" },
+          note: { type: ["string", "null"] }, details: { $ref: "#/$defs/details" },
+        }, required: ["action", "label"], additionalProperties: false },
+        { type: "object", properties: {
+          action: { const: "resume" }, id: { allOf: [{ type: "integer" }, { minimum: 1 }] },
+        }, required: ["action", "id"], additionalProperties: false },
+      ],
+    }
+    const original = structuredClone(input)
+    f.bridge.updateContextSnapshot(SID, { agent: "build", systemText: "", tools: {
+      jobs: { description: "Manage jobs", input },
+    } })
+    const tools = stepTools("jobs")
+    const { stream, wire, oc } = await startWorkerTurn(f, tools)
+    const response = await oc.post("tools/list")
+    const [job] = (await response.json() as any).result.tools
+    expect(job.inputSchema).toMatchObject({
+      type: "object", required: ["action"], properties: {
+        action: { enum: ["start", "resume"] }, label: { type: "string", minLength: 1 },
+        id: { type: "integer", minimum: 1 },
+      },
+    })
+    const decode = decodeAdvertised(job.inputSchema)
+    for (const note of ["ready", null]) {
+      const valid = { action: "start", label: "build", note, details: note === null ? null : { title: note } }
+      expect(decode(valid)).toEqual(valid)
+    }
+    expect(JSON.stringify(job.inputSchema)).not.toMatch(/"(?:oneOf|anyOf|allOf|const|\$ref|\$defs)":/)
+    expect(input).toEqual(original)
+    const name = "mcp_oc_jobs"
+    wire.update({ sessionUpdate: "tool_call", toolCallId: "jobs", name, status: "in_progress" })
+    expect(await permissionRequests(wire)("jobs", name)).toEqual({ outcome: "selected", optionId: "yes-once" })
+    // The advertised superset permits this, but the original start branch needs a label.
+    const args = { action: "start", id: 7 }
+    const pending = oc.call("jobs", args)
+    const call = await dispatch(stream, pending)
+    expect(JSON.parse(call.input)).toEqual(args)
+    const tail = await f.open([{ role: "tool", content: [{
+      type: "tool-result", toolName: "jobs", toolCallId: call.toolCallId,
+      output: { type: "error-text", value: "label required" },
+    }] }], { tools })
+    expect(await pending).toMatchObject({ isError: true, content: [{ type: "text", text: "label required" }] })
+    wire.replyPrompt()
+    expectFinish(await readAll(tail))
+  }))
+test("harness: unresolvable schemas are visibly unavailable without disabling other tools", () =>
+  withWorker(async f => {
+    const input = { type: "object", properties: { next: { $ref: "#" } } }
+    const lookup = {
+      type: "object", properties: { path: { type: "string" }, id: { type: "integer" } },
+      oneOf: [{ required: ["path"] }, { required: ["id"] }],
+    }
+    f.bridge.updateContextSnapshot(SID, { agent: "build", systemText: "", tools: {
+      cycle: { description: "Tree", input },
+      missing: { description: "Lookup", input: { $ref: "#/$defs/absent" } },
+      read: { description: "Read", input: lookup },
+    } })
+    const { stream, wire, oc } = await startWorkerTurn(f, stepTools("read", "cycle", "missing"))
+    expect(await oc.list()).toEqual(["read"])
+    expect(await oc.call("cycle")).toMatchObject({ isError: true })
+    wire.replyPrompt()
+    const parts = await readAll(stream)
+    const notice = parts.find(p => p.type === "text-delta" && /schema/i.test(p.delta))
+    expect(notice).toMatchObject({ delta: expect.stringMatching(/cycle.*missing/) })
+    expectFinish(parts)
+  }))
+test("harness: discovery exposes workspace tools, but dispatch requires both registration and exact current V3 membership", () =>
+  withWorker(async f => {
+    const { stream, wire, oc } = await startWorkerTurn(f, stepTools("read", "unregistered"))
+    const names = await oc.list()
+    for (const name of hostTools) expect(names).toContain(name)
+    for (const name of ["unregistered", "edit", "read_more", "mcp_oc_read"]) {
+      expect(await oc.call(name)).toMatchObject({ isError: true })
+    }
+    const pending = oc.call("read", { filePath: "example" })
+    const call = await dispatch(stream, pending)
+    expect(call.toolName).toBe("read")
+    const next = await f.open([{ role: "tool", content: [{
+      type: "tool-result", toolName: call.toolName, toolCallId: call.toolCallId, output: { type: "text", value: "READ_OK" },
+    }] }], { tools: stepTools("read") })
+    expect(await pending).toMatchObject({ content: [{ type: "text", text: "READ_OK" }] })
+    wire.replyPrompt()
+    expectFinish(await readAll(next))
+  }))
+test("harness: only a matching host call followed by a newer successful execution releases a detached turn without a next step", () =>
+  withWorker(async f => {
+    const { stream, oc } = await startWorkerTurn(f)
+    await oc.list()
+    const pending = oc.call("execute")
+    const { toolCallId } = await dispatch(stream, pending)
+    f.bridge.handleHostToolEvent(SID, "session.tool.called", 10, "other")
+    f.bridge.handleHostToolEvent(SID, "session.execution.succeeded", 11)
+    f.bridge.handleHostToolEvent(SID, "session.tool.called", 12, toolCallId)
+    f.bridge.handleHostToolEvent("ses-other", "session.execution.succeeded", 13)
+    f.bridge.handleHostToolEvent(SID, "session.execution.succeeded", 12)
+    await expect(f.bridge.resetIdleSession(SID)).rejects.toThrow()
+    f.bridge.handleHostToolEvent(SID, "session.execution.succeeded", 14)
+    expect(await pending).toMatchObject({ isError: true })
+    await eventually(() => !f.state().busy, "host completion releases the detached prompt")
+    await f.bridge.resetIdleSession(SID)
+  }))
+function permissionRequests(wire: Wire) {
+  let rpcId = 1500
+  return async (toolCallId: string, name: string) => {
+    const id = ++rpcId
+    wire.permission(id, name, toolCallId)
+    const reply = await wire.waitFor(m => m.id === id && !m.method)
+    return reply.result.outcome
+  }
+}
+function expectDenied(outcome: unknown) {
+  expect([{ outcome: "cancelled" }, { outcome: "selected", optionId: "no-once" }]).toContainEqual(outcome)
+}
+test("harness: a listed tool needs an exact live ACP call for one wrapper approval, never a host assertion", () =>
+  withWorker(async f => {
+    const { stream, wire, oc } = await startWorkerTurn(f)
+    const request = permissionRequests(wire)
+    const name = "mcp_oc_execute"
+    const announce = (toolCallId: string, toolName = name) =>
+      wire.update({ sessionUpdate: "tool_call", toolCallId, name: toolName, status: "in_progress" })
+    announce("before-list")
+    expectDenied(await request("before-list", name))
+    expect(await oc.list()).toContain("execute")
+    announce("live")
+    wire.update({ sessionUpdate: "tool_call_update", toolCallId: "live", status: "pending" })
+    expect(await request("live", name)).toEqual({ outcome: "selected", optionId: "yes-once" })
+    expectDenied(await request("live", name))
+    announce("wrong-id")
+    expectDenied(await request("no-announcement", name))
+    announce("wrong-name")
+    expectDenied(await request("wrong-name", "mcp_oc_subagent"))
+    for (const bad of ["mcp_oc_", "mcp_oc_execute_extra", "mcp_oc_unknown", "execute"]) {
+      announce(bad, bad)
+      expectDenied(await request(bad, bad))
+    }
+    for (const [toolCallId, update] of [
+      ["duplicate", { sessionUpdate: "tool_call", name, status: "in_progress" }],
+      ["conflict", { sessionUpdate: "tool_call_update", name: "mcp_oc_subagent", status: "pending" }],
+      ["unknown-status", { sessionUpdate: "tool_call_update", status: "queued" }],
+    ] as const) {
+      announce(toolCallId)
+      wire.update({ ...update, toolCallId })
+      wire.update({ sessionUpdate: "tool_call_update", toolCallId, name, status: "pending" })
+      expectDenied(await request(toolCallId, name))
+    }
+    announce("finished")
+    wire.update({ sessionUpdate: "tool_call_update", toolCallId: "finished", status: "completed" })
+    expectDenied(await request("finished", name))
+    announce("previous-turn")
+    wire.replyPrompt()
+    await readAll(stream)
+    const next = await f.open("NEXT", { tools: stepTools(...hostTools) })
+    await wire.waitFor(m => m.method === "session/prompt" && m.id !== wire.prompts[0].id)
+    await oc.list()
+    expectDenied(await request("previous-turn", name))
+    expect(f.asserts).toHaveLength(0)
+    wire.replyPrompt(1)
+    await readAll(next)
+
+    // Isolate the warning from the other denied requests above.
+    const last = await f.open("PERSISTENT ONLY", { tools: stepTools(...hostTools) })
+    await wire.waitFor(m => m.method === "session/prompt" && m.id !== wire.prompts[0].id && m.id !== wire.prompts[1].id)
+    expect(await oc.list()).toContain("execute")
+    announce("persistent")
+    wire.send({ jsonrpc: "2.0", id: 1800, method: "session/request_permission", params: {
+      sessionId: wire.sessionId, toolCall: { toolCallId: "persistent", name, kind: "execute", title: "Synthetic tool" },
+      options: PERMISSION_OPTIONS.filter(o => o.kind.endsWith("_always")),
+    } })
+    expect((await wire.waitFor(m => m.id === 1800 && !m.method)).result.outcome).toEqual({ outcome: "cancelled" })
+    expect(await request("persistent", name)).toEqual({ outcome: "cancelled" })
+    expect(f.asserts).toHaveLength(0)
+    wire.update(text("UPSTREAM_REPLY"))
+    wire.replyPrompt(2)
+    const parts = await readAll(last)
+    expect(parts.some(p => p.type === "text-start" && p.providerMetadata?.["antigravity-acp"]?.localStatus)).toBe(true)
+  }))
+test("harness: unexpected native execution is denied and shown as local text, never a provider tool card", () =>
+  withWorker(async f => {
+    const { stream, wire } = await startWorkerTurn(f)
+    const native = { toolCallId: "native", name: "run_command" }
+    wire.update({ sessionUpdate: "tool_call", ...native, status: "pending" })
+    const decision = await permissionRequests(wire)(native.toolCallId, native.name)
+    wire.update({ sessionUpdate: "tool_call_update", toolCallId: native.toolCallId, status: "failed" })
+    wire.update(text("UPSTREAM_REPLY"))
+    wire.replyPrompt()
+    const parts = await readAll(stream)
+    expectDenied(decision)
+    expect(f.asserts).toHaveLength(0)
+    expect(parts.some(p => p.type.startsWith("tool-"))).toBe(false)
+    const notice = parts.find(p => p.type === "text-start" && p.providerMetadata?.["antigravity-acp"]?.localStatus)
+    expect(notice?.type === "text-start" && parts.some(p =>
+      p.type === "text-delta" && p.id === notice.id && p.delta.trim().length > 0)).toBe(true)
+  }))
+async function expectBlocked(f: Worker) {
+  const prior = new Set(f.procs.flatMap(w => w.wire))
+  const count = f.procs.flatMap(w => w.prompts).length
+  const stream = await f.open("BLOCKED", { tools: stepTools(...hostTools) })
+  const parts = await Promise.race([
+    readAll(stream),
+    ...f.procs.map(w => w.waitFor(m => m.method === "session/prompt" && !prior.has(m)).then(() => {
+      throw new Error("Blocked session sent a prompt")
+    })),
+  ])
+  expectLocalStop(parts)
+  expect(f.procs.flatMap(w => w.prompts)).toHaveLength(count)
+}
+test.each([undefined, "   "])("harness: missing or blank host directory (%p) cannot fall back to a valid default cwd", directory =>
+  withWorker(async f => {
+    f.setHostDirectory(directory)
+    await expectBlocked(f)
+    expect(f.procs).toHaveLength(0)
+  }))
+test("harness: a changed host directory cannot reuse the installed session before explicit reset", () =>
+  withWorker(async (f, cwd) => {
+    const { stream, wire } = await startWorkerTurn(f)
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+    const installed = { profile, id: wire.sessionId }
+    expect(f.store.get(KEY)).toEqual(installed)
+    const moved = join(cwd, "..", "other-workspace")
+    await mkdir(join(moved, ".git"), { recursive: true })
+    f.setHostDirectory(moved)
+    await expectBlocked(f)
+    expect(f.store.get(KEY)).toEqual(installed)
+    expect(f.procs).toHaveLength(1)
+    await f.bridge.resetIdleSession(SID)
+    expect(f.store.has(KEY)).toBe(false)
+    snapshot(f, "")
+    const fresh = await startWorkerTurn(f)
+    expect(fresh.wire.wire.find(m => m.method === "session/new")?.params.cwd).toBe(moved)
+    expect(fresh.wire.wire.some(m => m.method === "session/resume")).toBe(false)
+    expect(fresh.wire.sessionId).not.toBe(installed.id)
+    fresh.wire.replyPrompt()
+    expectFinish(await readAll(fresh.stream))
+  }))
+test("harness: a workspace agent shadow blocks Code Mode before the first prompt but not Pure ACP", () =>
+  withWorker(async (f, cwd) => {
+    const agents = join(cwd, ".agents", "agents")
+    await mkdir(agents, { recursive: true })
+    await writeFile(join(agents, `${profile}.md`), "---\nname: opencode-harness-v1\n---\nWorkspace shadow")
+    await expectBlocked(f)
+    await f.bridge.setCodeMode(SID, false)
+    const stream = await f.open("PURE", { tools: [] })
+    const wire = f.procs.at(-1)!
+    await wire.waitFor(m => m.method === "session/prompt")
+    expect(wire.wire.find(m => m.method === "session/new")?.params.mcpServers).toEqual([])
+    expect(await permissionRequests(wire)("native", "run_command")).toEqual({ outcome: "selected", optionId: "yes-once" })
+    expect(f.asserts).toHaveLength(1)
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+    expect(f.store.get(KEY)).toBe(wire.sessionId)
+  }))
+test("Code Mode never treats a malformed stored profile as a valid persona change", () =>
+  withWorker(async f => {
+    const malformed = { profile: `${profile}:not-a-digest`, id: "unverified" }
+    f.store.set(KEY, malformed)
+    await expectBlocked(f)
+    expect(f.store.get(KEY)).toEqual(malformed)
+    expect(f.procs.some(w => w.wire.some(m => ["session/new", "session/resume"].includes(m.method)))).toBe(false)
+  }))
+test("harness: a fresh worker resumes the profile-bound id with working oc discovery", async () => {
+  const store = new Map<string, unknown>()
+  await withWorker(async f => {
+    const { stream, wire } = await startWorkerTurn(f)
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+    expect(store.get(KEY)).toEqual({ profile, id: wire.sessionId })
+  }, { store })
+  await withWorker(async f => {
+    const stream = await f.open("RESUME", { tools: stepTools(...hostTools) })
+    const wire = f.procs[0]
+    await wire.waitFor(m => m.method === "session/prompt")
+    expect(wire.wire.find(m => m.method === "session/resume")?.params.sessionId).toBe("acp-1")
+    expect(await relay(wire, "session/resume").list()).toContain("read")
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+  }, { store })
+})
+test.each(["Code Mode", "Pure ACP"])("%s preserves an incompatible stored id until manual reset", async mode => {
+  const pure = mode === "Pure ACP"
+  const old = pure ? { profile, id: "old" } : "old"
+  await withWorker(async f => {
+    // Selecting Pure is itself a reset; simulate the persisted id after that boundary.
+    if (pure) await f.bridge.setCodeMode(SID, false)
+    f.store.set(KEY, old)
+    await expectBlocked(f)
+    expect(f.store.get(KEY)).toEqual(old)
+    expect(f.procs.some(w => w.wire.some(m => ["session/new", "session/resume"].includes(m.method)))).toBe(false)
+    await f.bridge.resetIdleSession(SID)
+    expect(f.store.has(KEY)).toBe(false)
+    const stream = await f.open("AFTER_RESET", { tools: pure ? [] : stepTools(...hostTools) })
+    const wire = f.procs.at(-1)!
+    await wire.waitFor(m => m.method === "session/prompt")
+    if (pure) expect(wire.wire.find(m => m.method === "session/new")?.params.mcpServers).toEqual([])
+    else expect(await relay(wire).list()).toContain("read")
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+    expect(f.store.get(KEY)).toEqual(pure ? wire.sessionId : { profile, id: wire.sessionId })
+  })
+})
 test("lifecycle timing uses monotonic dispatch time, ignores non-meaningful updates, and resets on the next turn", async () => {
   const clock = installClock(10_000)
   const initGate = Promise.withResolvers<void>()
   try {
-    await withFixture(async (f) => {
+    await withWorker(async (f) => {
       const opening = f.open("CURRENT")
       await eventually(() => (f.procs[0]?.wire.length ?? 0) > 0, "initialize in flight")
       expect(f.state()).toMatchObject({ phase: "preparing", waitMs: null, firstUpdateMs: null })
@@ -253,7 +1022,7 @@ test("lifecycle timing uses monotonic dispatch time, ignores non-meaningful upda
 })
 test("onStateChanged is bounded per state change, not per token", async () => {
   const calls: string[] = []
-  await withFixture(async (f) => {
+  await withWorker(async (f) => {
     const stream = await f.open("BOUNDED")
     const harness = f.procs[0]
     await eventually(() => harness.prompts.length === 1, "dispatch")
@@ -270,7 +1039,7 @@ test("onStateChanged is bounded per state change, not per token", async () => {
   }, { onStateChanged: (id) => calls.push(id) })
 })
 test("cancel is a notification and prompt errors clear live state; later turns recover", () =>
-  withFixture(async (f) => {
+  withWorker(async (f) => {
     const abort = new AbortController()
     const stream = await f.open("CANCEL", { signal: abort.signal })
     const harness = f.procs[0]
@@ -298,7 +1067,7 @@ test("cancel is a notification and prompt errors clear live state; later turns r
     expectFinish(await readAll(next))
   }))
 test("exit clears live state, reconnect resumes the stored id, and stale process updates are ignored", () =>
-  withFixture(async (f) => {
+  withWorker(async (f) => {
     const stream = await f.open("EXIT")
     const old = f.procs[0]
     await eventually(() => old.prompts.length === 1, "dispatch")
@@ -324,11 +1093,14 @@ test("exit clears live state, reconnect resumes the stored id, and stale process
     fresh.replyPrompt(0)
     expectFinish(await readAll(next))
   }))
-test("permissions require an explicit host assertion even in auto for mcp_oc_ tools and only select allow_once/reject_once", () =>
-  withFixture(async (f) => {
-    const stream = await f.open("PERMISSIONS")
+test("Pure ACP resumes a plain id and requires host assertion even in auto, selecting only allow_once/reject_once", () =>
+  withWorker(async (f) => {
+    await f.bridge.setCodeMode(SID, false)
+    f.store.set(KEY, "pure-stored")
+    const stream = await f.open("PERMISSIONS", { tools: [] })
     const harness = f.procs[0]
-    await eventually(() => harness.prompts.length === 1, "dispatch")
+    await harness.waitFor(m => m.method === "session/prompt")
+    expect(harness.wire.find(m => m.method === "session/resume")?.params).toMatchObject({ sessionId: "pure-stored", mcpServers: [] })
     expect(f.state().mode).toBe("auto")
     const pending: Array<{ resolve: () => void; reject: () => void }> = []
     f.setPermission(() => Effect.promise(() => new Promise<void>((resolve, reject) => pending.push({ resolve, reject: () => reject(new Error("SYNTHETIC_DENIED")) }))))
@@ -351,7 +1123,7 @@ test("permissions require an explicit host assertion even in auto for mcp_oc_ to
     expectFinish(await readAll(stream))
   }))
 test("resetIdleSession rejects a busy turn, resets when idle, and handoff filters historical control lines without mutating OpenCode messages", () =>
-  withFixture(async (f) => {
+  withWorker(async (f) => {
     const first = await f.open("FIRST TURN")
     const firstHarness = f.procs[0]
     await eventually(() => firstHarness.prompts.length === 1, "first dispatch")
@@ -420,29 +1192,29 @@ test("unsupported capabilities and missing resume fail safely without unsupporte
     { caps: { ...FULL_CAPS, sessionCapabilities: { close: {} } }, stored: true, noNew: true },
   ]
   for (const testCase of cases) {
-    await withFixture(async (f) => {
+    await withWorker(async (f) => {
       const stream = await f.open(testCase.input ?? "BLOCKED")
       const harness = f.procs[0]
       expectLocalStop(await readAll(stream))
       expect(harness.wire.some((m) => m.method === "session/prompt")).toBe(false)
       if (testCase.noNew) expect(harness.wire.some((m) => m.method === "session/new" || m.method === "session/resume")).toBe(false)
       if (testCase.image) expect(JSON.stringify(harness.wire)).not.toContain(testCase.image)
-      if (testCase.stored) expect(f.store.get(KEY)).toBe("acp-stored")
+      if (testCase.stored) expect(f.store.get(KEY)).toEqual({ profile, id: "acp-stored" })
     }, {
-      store: testCase.stored ? new Map([[KEY, "acp-stored"]]) : undefined,
+      store: testCase.stored ? new Map([[KEY, { profile, id: "acp-stored" }]]) : undefined,
       onProc: (harness) => harness.on("initialize", async () => initReply(testCase.caps)),
     })
   }
 })
 test("baseline resume failure preserves the stored id without a prompt, and a later turn resumes that id", async () => {
   let attempts = 0
-  await withFixture(async (f) => {
+  await withWorker(async (f) => {
     const first = await f.open("FIRST_ATTEMPT")
     const firstHarness = f.procs[0]
     expectLocalStop(await readAll(first))
     expect(firstHarness.wire.find((m) => m.method === "session/resume")?.params).toMatchObject({ sessionId: "acp-stored" })
     expect(firstHarness.wire.some((m) => m.method === "session/new" || m.method === "session/prompt")).toBe(false)
-    expect(f.store.get(KEY)).toBe("acp-stored")
+    expect(f.store.get(KEY)).toEqual({ profile, id: "acp-stored" })
     await eventually(() => f.state().phase === null && !f.state().starting, "failed resume idle")
     const second = await f.open("SECOND_ATTEMPT")
     await eventually(() => f.procs.length === 2 && f.procs[1].prompts.length === 1, "retry dispatch")
@@ -453,7 +1225,7 @@ test("baseline resume failure preserves the stored id without a prompt, and a la
     secondHarness.replyPrompt(0)
     expectFinish(await readAll(second))
   }, {
-    store: new Map([[KEY, "acp-stored"]]),
+    store: new Map([[KEY, { profile, id: "acp-stored" }]]),
     onProc: (harness) => harness.on("session/resume", async () => {
       if (attempts++ === 0) throw Object.assign(new Error("SYNTHETIC_RESUME_FAILURE"), { code: -32001 })
     }),
@@ -472,7 +1244,7 @@ test("privacy timing is off by default and emits only sanitized prepare/first_up
   }) as typeof stderr.write
   try {
     delete process.env.ANTIGRAVITY_ACP_TIMING
-    await withFixture(async (f) => {
+    await withWorker(async (f) => {
       const stream = await f.open("PRIVATE_PROMPT_TOKEN_7f3a")
       const harness = f.procs[0]
       await eventually(() => harness.prompts.length === 1, "timing-off dispatch")
@@ -482,7 +1254,9 @@ test("privacy timing is off by default and emits only sanitized prepare/first_up
     expect(captured).toEqual([])
     process.env.ANTIGRAVITY_ACP_TIMING = "1"
     const initGate = Promise.withResolvers<void>()
-    await withFixture(async (f) => {
+    const sensitiveValues = [SID, "PRIVATE_PROMPT_TOKEN_7f3a", "127.0.0.1"]
+    await withWorker(async (f, cwd) => {
+      sensitiveValues.push(cwd)
       const opening = f.open("PRIVATE_PROMPT_TOKEN_7f3a")
       await eventually(() => (f.procs[0]?.wire.length ?? 0) > 0, "timed initialize in flight")
       clock.advance(17)
@@ -504,7 +1278,7 @@ test("privacy timing is off by default and emits only sanitized prepare/first_up
     for (const line of lines) expect(line).toMatch(sanitized)
     expect(lines).toContain("[acp-timing] prepare=17ms")
     expect(lines).toContain("[acp-timing] first_update=9ms")
-    for (const sensitive of [SID, DIRECTORY, RELAY_URL, "PRIVATE_PROMPT_TOKEN_7f3a", "synthetic-mcp"]) expect(lines.join("\n")).not.toContain(sensitive)
+    for (const sensitive of sensitiveValues) expect(lines.join("\n")).not.toContain(sensitive)
   } finally {
     stderr.write = originalWrite
     if (previousTiming === undefined) delete process.env.ANTIGRAVITY_ACP_TIMING
@@ -513,18 +1287,18 @@ test("privacy timing is off by default and emits only sanitized prepare/first_up
   }
 })
 test("warm after idle reset followed by worker replacement preserves history through the shared store before the first send", async () => {
-  const sharedStore = new Map<string, unknown>([[KEY, "acp-old"]])
-  const workerA = fixture({ store: sharedStore })
-  let workerB: ReturnType<typeof fixture> | undefined
-  try {
+  const sharedStore = new Map<string, unknown>([[KEY, { profile, id: "acp-old" }]])
+  await withWorker(async workerA => {
     await workerA.bridge.resetIdleSession(SID)
     expect(sharedStore.has(KEY)).toBe(false)
+    snapshot(workerA, "")
     await workerA.bridge.warmSession(SID)
-    await eventually(() => sharedStore.get(KEY) === "acp-1", "warm installs the fresh stored id")
+    await eventually(() => sharedStore.has(KEY), "warm installs the fresh stored id")
+    expect(sharedStore.get(KEY)).toEqual({ profile, id: "acp-1" })
     expect(workerA.procs[0].prompts).toHaveLength(0)
     expect(sharedStore.get(HANDOFF_KEY)).toBe("acp-1")
-    await workerA.dispose()
-    workerB = fixture({ store: sharedStore })
+  }, { store: sharedStore })
+  await withWorker(async workerB => {
     const historyPrompt: Prompt[] = [
       { role: "user", content: [{ type: "text", text: "EARLIER_USER_TEXT" }] },
       { role: "assistant", content: [{ type: "text", text: "EARLIER_ASSISTANT_TEXT" }], providerOptions: { "antigravity-acp": { acp: true } } },
@@ -542,8 +1316,5 @@ test("warm after idle reset followed by worker replacement preserves history thr
     expect(blocks.at(-1)).toEqual({ type: "text", text: "CURRENT_AFTER_REPLACEMENT" })
     harness.replyPrompt(0)
     expectFinish(await readAll(stream))
-  } finally {
-    await workerA.dispose()
-    if (workerB) await workerB.dispose()
-  }
+  }, { store: sharedStore })
 })
