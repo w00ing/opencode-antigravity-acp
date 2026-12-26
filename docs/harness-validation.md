@@ -23,7 +23,7 @@
 - **Bounded persona sources:** Build it only from the selected string-typed OpenCode `agent.system` and allowlisted instruction metadata: `core/instructions`, `core/skill-guidance` (including the skill index), `core/mcp-guidance`, and `core/codemode` via metadata only. Raw system prose and unallowlisted sources are excluded.
 - **Sanitize, cap, hash:** Sanitize the persona, cap it at 24 KiB, keep generated copies private, and bind its content hash into the harness profile. Sanitization is best-effort: arbitrary prose in included sources is delivered to `agy`, and its secrecy is not guaranteed.
 - **Stale persona:** A changed persona content hash restarts a fresh ACP session and uses the existing plain-text-only handoff (16k cap; no tools/results, reasoning, or old media) instead of resuming the old persona.
-- **Profile mismatch:** Stored resume IDs belong to the harness profile. A different profile must be refused visibly and require an explicit idle `/agy-reset`; never silently resume across profiles or auto-reset.
+- **Profile migration:** Resume only an exact profile match. A valid legacy string in Code Mode, a harness record in Pure ACP, or another recognized version or persona uses `session/new` and the bounded text handoff automatically. Never replay the old ACP session or require a Desktop command.
 - **Optional preamble:** Use the optional preamble only as a first-prompt fallback when the persona body is absent; do not add it alongside a non-empty body.
 
 ### Full live snapshot, MCP, credentials, and question bridge
@@ -137,8 +137,11 @@ All items are pending execution. Run only in disposable fixtures; record sanitiz
 
 ### 12. Profile-bound resume, stale persona, and explicit idle `/agy-reset`
 
-- [ ] A stored resume ID from a different profile is refused visibly instead of resuming; the ID is preserved until the user performs an explicit idle `/agy-reset`, after which a fresh session works.
-- [ ] `/agy-reset` refuses while a turn or permission request is pending; after settling, the explicit reset succeeds. No automatic reset occurs on slow waits or profile mismatch.
+- [ ] A legacy string in Code Mode and a harness record in Pure ACP each produce a fresh session, one recent-text handoff and one current request. The next turn sends only new input.
+- [ ] A failed replacement leaves the old binding available for retry. Restart after publication but before dispatch: resume the new ID and deliver the pending handoff once. Invalid or unreadable storage fails closed without a Desktop-only recovery step.
+- [ ] The binding remains pending until prompt success is persisted. A crash before then may repeat context, never an automatic prompt. Retry a failed commit or old marker removal. Restart after success: a stale legacy marker cannot trigger a second handoff.
+- [ ] A project move (including across worker restart), missing resume capability, method-not-found or confirmed missing session uses a fresh session and text handoff. Timeout, authentication or transport failure keeps the binding and asks the user to send again.
+- [ ] `/agy-reset` refuses while a turn or permission request is pending; after settling, the explicit reset succeeds. Slow waits never trigger automatic resets. Profile migration needs no reset command.
 - [ ] Within the same harness family, a stale persona content hash restarts a fresh ACP session with the plain-text-only handoff, without resurrecting old persona state or tools/reasoning.
 
 ### 13. Rollback by reverting the flip patch

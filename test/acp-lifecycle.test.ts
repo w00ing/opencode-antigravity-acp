@@ -230,7 +230,8 @@ function snapshot(f: Worker, systemText: string, names = hostTools) {
     tools: Object.fromEntries(names.map(name => [name, { description: name, input: { type: "object" } }])),
   })
 }
-async function withWorker(run: (f: Worker, cwd: string) => Promise<void>, options: Parameters<typeof fixture>[1] = {}) {
+async function withWorker(run: (f: Worker, cwd: string) => Promise<void>, options: Parameters<typeof fixture>[1] = {},
+  afterRestart?: (worker: Worker) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), "acp-worker-"))
   const directory = join(root, "workspace")
   const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME"
@@ -242,12 +243,21 @@ async function withWorker(run: (f: Worker, cwd: string) => Promise<void>, option
     try {
       snapshot(f, "")
       await run(f, directory)
+      if (afterRestart) await restart(f, directory, afterRestart)
     } finally { await f.dispose() }
   } finally {
     if (previousHome === undefined) delete process.env[homeKey]
     else process.env[homeKey] = previousHome
     await rm(root, { recursive: true, force: true })
   }
+}
+async function restart(f: Worker, cwd: string, run: (worker: Worker) => Promise<void>) {
+  await f.dispose()
+  const worker = fixture(cwd, { store: f.store })
+  try {
+    snapshot(worker, "")
+    await run(worker)
+  } finally { await worker.dispose() }
 }
 function relay(wire: Wire, method = "session/new") {
   const server = wire.wire.find(m => m.method === method)?.params.mcpServers.find((s: any) => s.name === "oc")
@@ -526,7 +536,7 @@ test("harness: cumulative credits and context size appear only on the owning tur
       inputTokens: { total: 321 }, outputTokens: { total: 11, reasoning: 4, text: 7 },
       raw: { acpSessionCost: { amount: 3.25, currency: "credits" }, acpContextSize: 8192 },
     } })
-    expect(f.store.get(KEY)).toEqual({ profile, id: wire.sessionId })
+    expect(f.store.get(KEY)).toMatchObject({ profile, id: wire.sessionId, handoff: false })
     const next = await f.open("NEXT", { tools: stepTools(...hostTools) })
     await wire.waitFor(m => m.method === "session/prompt" && m.id !== wire.prompts[0].id)
     wire.update({ sessionUpdate: "usage_update", used: 42, size: -1, cost: { amount: -9, currency: "credits" } })
@@ -876,6 +886,7 @@ async function expectBlocked(f: Worker) {
   ])
   expectLocalStop(parts)
   expect(f.procs.flatMap(w => w.prompts)).toHaveLength(count)
+  return parts
 }
 test.each([undefined, "   "])("harness: missing or blank host directory (%p) cannot fall back to a valid default cwd", directory =>
   withWorker(async f => {
@@ -883,28 +894,30 @@ test.each([undefined, "   "])("harness: missing or blank host directory (%p) can
     await expectBlocked(f)
     expect(f.procs).toHaveLength(0)
   }))
-test("harness: a changed host directory cannot reuse the installed session before explicit reset", () =>
+test.each(["live", "restart", "during setup"])("a changed project gets a fresh launch and text handoff (%s)", when =>
   withWorker(async (f, cwd) => {
     const { stream, wire } = await startWorkerTurn(f)
     wire.replyPrompt()
     expectFinish(await readAll(stream))
-    const installed = { profile, id: wire.sessionId }
-    expect(f.store.get(KEY)).toEqual(installed)
     const moved = join(cwd, "..", "other-workspace")
     await mkdir(join(moved, ".git"), { recursive: true })
-    f.setHostDirectory(moved)
-    await expectBlocked(f)
-    expect(f.store.get(KEY)).toEqual(installed)
-    expect(f.procs).toHaveLength(1)
-    await f.bridge.resetIdleSession(SID)
-    expect(f.store.has(KEY)).toBe(false)
-    snapshot(f, "")
-    const fresh = await startWorkerTurn(f)
-    expect(fresh.wire.wire.find(m => m.method === "session/new")?.params.cwd).toBe(moved)
-    expect(fresh.wire.wire.some(m => m.method === "session/resume")).toBe(false)
-    expect(fresh.wire.sessionId).not.toBe(installed.id)
-    fresh.wire.replyPrompt()
-    expectFinish(await readAll(fresh.stream))
+    const send = async (worker: Worker) => {
+      if (when === "during setup") {
+        snapshot(worker, "", ["read"])
+        wire.on("session/new", () => worker.setHostDirectory(moved))
+      } else worker.setHostDirectory(moved)
+      const next = await worker.open(migrationHistory)
+      const fresh = worker.procs.at(-1)!
+      expect(wire.prompts).toHaveLength(1)
+      expect(fresh.options.cwd).toBe(moved)
+      expect(fresh.wire.find(m => m.method === "session/new")?.params.cwd).toBe(moved)
+      expect(fresh.wire.some(m => m.method === "session/resume")).toBe(false)
+      expectMigration(fresh)
+      fresh.replyPrompt()
+      expectFinish(await readAll(next))
+    }
+    if (when === "restart") await restart(f, moved, send)
+    else await send(f)
   }))
 test("harness: a workspace agent shadow blocks Code Mode before the first prompt but not Pure ACP", () =>
   withWorker(async (f, cwd) => {
@@ -921,14 +934,24 @@ test("harness: a workspace agent shadow blocks Code Mode before the first prompt
     expect(f.asserts).toHaveLength(1)
     wire.replyPrompt()
     expectFinish(await readAll(stream))
-    expect(f.store.get(KEY)).toBe(wire.sessionId)
+    expect(f.store.get(KEY)).toMatchObject({ profile: null, id: wire.sessionId, handoff: false })
   }))
-test("Code Mode never treats a malformed stored profile as a valid persona change", () =>
+test.each(["invalid digest", "null", "read failure"])("stored session: %s fails closed without requiring Desktop", problem =>
   withWorker(async f => {
-    const malformed = { profile: `${profile}:not-a-digest`, id: "unverified" }
+    const malformed = problem === "null" ? null : { profile: `${profile}:not-a-digest`, id: "unverified" }
     f.store.set(KEY, malformed)
-    await expectBlocked(f)
-    expect(f.store.get(KEY)).toEqual(malformed)
+    if (problem === "read failure") {
+      const get = f.store.get.bind(f.store)
+      f.store.get = key => {
+        if (key === KEY) throw new Error("private storage failure")
+        return get(key)
+      }
+    }
+    const parts = await expectBlocked(f)
+    const notice = parts.map(p => p.type === "text-delta" ? p.delta : "").join("")
+    expect(notice).toMatch(/invalid|could not verify/i)
+    expect(notice).not.toMatch(/agy-reset|unverified|not-a-digest|private storage failure/)
+    expect(new Map(f.store).get(KEY)).toEqual(malformed)
     expect(f.procs.some(w => w.wire.some(m => ["session/new", "session/resume"].includes(m.method)))).toBe(false)
   }))
 test("harness: a fresh worker resumes the profile-bound id with working oc discovery", async () => {
@@ -937,9 +960,8 @@ test("harness: a fresh worker resumes the profile-bound id with working oc disco
     const { stream, wire } = await startWorkerTurn(f)
     wire.replyPrompt()
     expectFinish(await readAll(stream))
-    expect(store.get(KEY)).toEqual({ profile, id: wire.sessionId })
-  }, { store })
-  await withWorker(async f => {
+    expect(store.get(KEY)).toMatchObject({ profile, id: wire.sessionId, handoff: false })
+  }, { store }, async f => {
     const stream = await f.open("RESUME", { tools: stepTools(...hostTools) })
     const wire = f.procs[0]
     await wire.waitFor(m => m.method === "session/prompt")
@@ -947,28 +969,153 @@ test("harness: a fresh worker resumes the profile-bound id with working oc disco
     expect(await relay(wire, "session/resume").list()).toContain("read")
     wire.replyPrompt()
     expectFinish(await readAll(stream))
-  }, { store })
+  })
 })
-test.each(["Code Mode", "Pure ACP"])("%s preserves an incompatible stored id until manual reset", async mode => {
-  const pure = mode === "Pure ACP"
-  const old = pure ? { profile, id: "old" } : "old"
-  await withWorker(async f => {
-    // Selecting Pure is itself a reset; simulate the persisted id after that boundary.
-    if (pure) await f.bridge.setCodeMode(SID, false)
-    f.store.set(KEY, old)
-    await expectBlocked(f)
-    expect(f.store.get(KEY)).toEqual(old)
-    expect(f.procs.some(w => w.wire.some(m => ["session/new", "session/resume"].includes(m.method)))).toBe(false)
-    await f.bridge.resetIdleSession(SID)
-    expect(f.store.has(KEY)).toBe(false)
-    const stream = await f.open("AFTER_RESET", { tools: pure ? [] : stepTools(...hostTools) })
-    const wire = f.procs.at(-1)!
-    await wire.waitFor(m => m.method === "session/prompt")
-    if (pure) expect(wire.wire.find(m => m.method === "session/new")?.params.mcpServers).toEqual([])
-    else expect(await relay(wire).list()).toContain("read")
+const migrationHistory: Prompt[] = [
+  { role: "user", content: [{ type: "text", text: "HISTORY_REQUEST" }] },
+  { role: "assistant", providerOptions: { "antigravity-acp": { acp: true } }, content: [
+    { type: "reasoning", text: "PRIVATE_REASONING" }, { type: "text", text: "HISTORY_ANSWER" },
+  ] },
+  { role: "user", content: [{ type: "text", text: "CURRENT_REQUEST" }] },
+]
+function expectMigration(wire: Wire) {
+  expect(wire.prompts).toHaveLength(1)
+  const blocks = wire.prompts[0].params.prompt
+  expect(blocks).toEqual([
+    { type: "text", text: expect.stringContaining(TEXT_ONLY_HANDOFF_HEADER) },
+    { type: "text", text: "CURRENT_REQUEST" },
+  ])
+  expect(blocks[0]).toMatchObject({ text: expect.stringMatching(/HISTORY_REQUEST[\s\S]*HISTORY_ANSWER/) })
+  expect(JSON.stringify(blocks[0])).not.toMatch(/PRIVATE_REASONING|CURRENT_REQUEST/)
+}
+test("handoff consumption retries failed legacy removal and commit before a thin restart", async () => {
+  let removeFailed = false, commitFailed = false
+  const store = new class extends Map<string, unknown> {
+    override delete(key: string) {
+      if (key === HANDOFF_KEY && !removeFailed) {
+        removeFailed = true
+        throw new Error("temporary removal failure")
+      }
+      return super.delete(key)
+    }
+    override set(key: string, value: unknown) {
+      if (key === KEY && (value as any)?.handoff === false && !commitFailed) {
+        commitFailed = true
+        throw new Error("temporary commit failure")
+      }
+      return super.set(key, value)
+    }
+  }([[KEY, { profile, id: "warmed" }], [HANDOFF_KEY, "warmed"]])
+  await withWorker(async (f, cwd) => {
+    const stream = await f.open(migrationHistory)
+    const wire = f.procs[0]
+    expectMigration(wire)
     wire.replyPrompt()
     expectFinish(await readAll(stream))
-    expect(f.store.get(KEY)).toEqual(pure ? wire.sessionId : { profile, id: wire.sessionId })
+    await restart(f, cwd, async next => {
+      const second = await next.open([...migrationHistory.slice(0, 2), { role: "user", content: [{ type: "text", text: "NEXT" }] }])
+      const resumed = next.procs[0]
+      expect(resumed.prompts[0].params).toMatchObject({ sessionId: "warmed", prompt: [{ type: "text", text: "NEXT" }] })
+      resumed.replyPrompt()
+      expectFinish(await readAll(second))
+    })
+    expect(removeFailed && commitFailed).toBe(true)
+    expect(store.has(HANDOFF_KEY)).toBe(false)
+  }, { store })
+})
+test.each([
+  ["legacy Code Mode", "old", false],
+  ["Pure ACP", { profile, id: "old" }, true],
+  ["changed version", { profile: "opencode-harness-v2", id: "old" }, false],
+  ["changed persona", { profile: `${profile}:${"a".repeat(64)}`, id: "old" }, false],
+] as const)("profile migration: %s carries recent text once without resuming the wrong id", (_mode, old, pure) =>
+  withWorker(async f => {
+    f.store.set(KEY, old)
+    if (pure) await f.bridge.setCodeMode(SID, false)
+    expect(f.store.get(KEY)).toEqual(old)
+    const stream = await f.open(migrationHistory)
+    const wire = f.procs[0]
+    expect(wire.wire.filter(m => m.method === "session/new")).toHaveLength(1)
+    expect(wire.wire.some(m => m.method === "session/resume")).toBe(false)
+    expect(wire.wire.find(m => m.method === "session/new").params.mcpServers.map((s: any) => s.name)).toEqual(pure ? [] : ["oc"])
+    expectMigration(wire)
+    expect(f.store.get(KEY)).toMatchObject({ profile: pure ? null : profile, id: wire.sessionId, handoff: true })
+    wire.replyPrompt()
+    const parts = await readAll(stream)
+    expectFinish(parts)
+    expect(f.store.get(KEY)).toMatchObject({ id: wire.sessionId, handoff: false })
+    expect(parts.filter(p => p.type === "text-delta").length).toBeLessThanOrEqual(1)
+    const again = await f.open([...migrationHistory.slice(0, 2), { role: "user", content: [{ type: "text", text: "NEXT" }] }])
+    expect(wire.prompts[1].params.prompt).toEqual([{ type: "text", text: "NEXT" }])
+    wire.replyPrompt(1)
+    expectFinish(await readAll(again))
+  }))
+test("profile migration: failed publication keeps the old ID and blocks dispatch", async () => {
+  let unavailable = true
+  const store = new class extends Map<string, unknown> {
+    override set(key: string, value: unknown) {
+      if (unavailable && key === KEY && value !== "old") throw new Error("write failed")
+      return super.set(key, value)
+    }
+  }([[KEY, "old"]])
+  await withWorker(async f => {
+    await f.bridge.warmSession(SID)
+    await eventually(() => f.state().connected && !f.state().starting, "replacement warm")
+    expect(store.get(KEY)).toBe("old")
+    const history = structuredClone(migrationHistory)
+    delete history[1].providerOptions
+    expectLocalStop(await readAll(await f.open(history)))
+    expect(f.procs[0].prompts).toHaveLength(0)
+    expect(store.get(KEY)).toBe("old")
+    unavailable = false
+    const retry = await f.open(history)
+    const wire = f.procs[0]
+    expect(wire.wire.filter(m => m.method === "session/new")).toHaveLength(1)
+    expectMigration(wire)
+    wire.replyPrompt()
+    expectFinish(await readAll(retry))
+  }, { store })
+})
+test("profile migration: a failed cross-provider start preserves the old binding for the next attempt", () =>
+  withWorker(async f => {
+    const history = structuredClone(migrationHistory)
+    delete history[1].providerOptions
+    expectLocalStop(await readAll(await f.open(history)))
+    expect(f.procs[0].wire.some(m => m.method === "session/new")).toBe(true)
+    expect(f.store.get(KEY)).toBe("old")
+    expect(f.procs[0].prompts).toHaveLength(0)
+    const retry = await f.open(history)
+    const wire = f.procs[1]
+    expectMigration(wire)
+    expect(f.store.get(KEY)).toMatchObject({ profile, id: wire.sessionId, handoff: true })
+    wire.replyPrompt()
+    expectFinish(await readAll(retry))
+  }, {
+    store: new Map([[KEY, "old"]]),
+    onProc: (wire, index) => { if (!index) wire.on("session/new", () => { throw new Error("start failed") }) },
+  }))
+test("profile migration: a worker restart after replacement storage still delivers the pending handoff", async () => {
+  const abort = new AbortController()
+  const store = new class extends Map<string, unknown> {
+    override set(key: string, value: unknown) {
+      super.set(key, value)
+      if (key === KEY && typeof value === "object") abort.abort()
+      return this
+    }
+  }([[KEY, "old"]])
+  await withWorker(async f => {
+    await expect(f.open(migrationHistory, { signal: abort.signal })).rejects.toHaveProperty("name", "AbortError")
+    expect(f.procs[0].prompts).toHaveLength(0)
+    expect(store.get(KEY)).toMatchObject({ profile, id: "acp-1", handoff: true })
+    expect(store.has(HANDOFF_KEY)).toBe(false)
+  }, { store }, async f => {
+    const next = await f.open(migrationHistory)
+    const wire = f.procs[0]
+    expect(wire.wire.find(m => m.method === "session/resume")?.params.sessionId).toBe("acp-1")
+    expectMigration(wire)
+    wire.replyPrompt()
+    expectFinish(await readAll(next))
+    expect(store.get(KEY)).toMatchObject({ id: "acp-1", handoff: false })
   })
 })
 test("lifecycle timing uses monotonic dispatch time, ignores non-meaningful updates, and resets on the next turn", async () => {
@@ -1183,13 +1330,34 @@ test("resetIdleSession rejects a busy turn, resets when idle, and handoff filter
     handoffHarness.replyPrompt(1)
     expectFinish(await readAll(next))
   }))
-test("unsupported capabilities and missing resume fail safely without unsupported requests or replacing the stored id", async () => {
+test.each([
+  ["missing capability", undefined],
+  ["Method not found", -32601],
+  ["Resource not found", -32002],
+  ["Failed to read session unresumable; retry, or load it with session/load", -32603],
+] as const)("permanent resume refusal (%s) creates a replacement with bounded history", (reason, code) =>
+  withWorker(async f => {
+    const stream = await f.open(migrationHistory)
+    const wire = f.procs[0]
+    expect(wire.wire.filter(m => m.method === "session/resume")).toHaveLength(code === undefined ? 0 : 1)
+    expect(wire.wire.filter(m => m.method === "session/new")).toHaveLength(1)
+    expectMigration(wire)
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+    expect(f.store.get(KEY)).toMatchObject({ profile, id: wire.sessionId, handoff: false })
+  }, {
+    store: new Map([[KEY, { profile, id: "unresumable" }]]),
+    onProc(wire) {
+      if (code === undefined) wire.on("initialize", () => initReply({ ...FULL_CAPS, sessionCapabilities: { close: {} } }))
+      else wire.on("session/resume", () => { throw Object.assign(new Error(reason), { code }) })
+    },
+  }))
+test("unsupported HTTP MCP or images fail safely without unsupported requests", async () => {
   const image = Buffer.alloc(256, 7).toString("base64")
   const imagePrompt: Prompt[] = [{ role: "user", content: [{ type: "text", text: "IMAGE_BLOCKED" }, { type: "file", mediaType: "image/png", data: image, filename: "synthetic.png" }] }]
   const cases = [
     { caps: { ...FULL_CAPS, mcpCapabilities: { http: false } }, noNew: true },
     { caps: { ...FULL_CAPS, promptCapabilities: { image: false } }, input: imagePrompt, image },
-    { caps: { ...FULL_CAPS, sessionCapabilities: { close: {} } }, stored: true, noNew: true },
   ]
   for (const testCase of cases) {
     await withWorker(async (f) => {
@@ -1199,21 +1367,22 @@ test("unsupported capabilities and missing resume fail safely without unsupporte
       expect(harness.wire.some((m) => m.method === "session/prompt")).toBe(false)
       if (testCase.noNew) expect(harness.wire.some((m) => m.method === "session/new" || m.method === "session/resume")).toBe(false)
       if (testCase.image) expect(JSON.stringify(harness.wire)).not.toContain(testCase.image)
-      if (testCase.stored) expect(f.store.get(KEY)).toEqual({ profile, id: "acp-stored" })
     }, {
-      store: testCase.stored ? new Map([[KEY, { profile, id: "acp-stored" }]]) : undefined,
       onProc: (harness) => harness.on("initialize", async () => initReply(testCase.caps)),
     })
   }
 })
-test("baseline resume failure preserves the stored id without a prompt, and a later turn resumes that id", async () => {
+test.each([
+  [-32001, "SYNTHETIC_RESUME_FAILURE"],
+  [-32603, "Failed to read session: operation timed out"],
+] as const)("transient resume failure (%i) preserves the stored id for a later send", async (code, message) => {
   let attempts = 0
   await withWorker(async (f) => {
     const first = await f.open("FIRST_ATTEMPT")
     const firstHarness = f.procs[0]
-    expectLocalStop(await readAll(first))
     expect(firstHarness.wire.find((m) => m.method === "session/resume")?.params).toMatchObject({ sessionId: "acp-stored" })
     expect(firstHarness.wire.some((m) => m.method === "session/new" || m.method === "session/prompt")).toBe(false)
+    expectLocalStop(await readAll(first))
     expect(f.store.get(KEY)).toEqual({ profile, id: "acp-stored" })
     await eventually(() => f.state().phase === null && !f.state().starting, "failed resume idle")
     const second = await f.open("SECOND_ATTEMPT")
@@ -1227,7 +1396,7 @@ test("baseline resume failure preserves the stored id without a prompt, and a la
   }, {
     store: new Map([[KEY, { profile, id: "acp-stored" }]]),
     onProc: (harness) => harness.on("session/resume", async () => {
-      if (attempts++ === 0) throw Object.assign(new Error("SYNTHETIC_RESUME_FAILURE"), { code: -32001 })
+      if (attempts++ === 0) throw Object.assign(new Error(message), { code })
     }),
   })
 })
@@ -1294,11 +1463,10 @@ test("warm after idle reset followed by worker replacement preserves history thr
     snapshot(workerA, "")
     await workerA.bridge.warmSession(SID)
     await eventually(() => sharedStore.has(KEY), "warm installs the fresh stored id")
-    expect(sharedStore.get(KEY)).toEqual({ profile, id: "acp-1" })
+    expect(sharedStore.get(KEY)).toMatchObject({ profile, id: "acp-1", handoff: true })
     expect(workerA.procs[0].prompts).toHaveLength(0)
-    expect(sharedStore.get(HANDOFF_KEY)).toBe("acp-1")
-  }, { store: sharedStore })
-  await withWorker(async workerB => {
+    expect(sharedStore.has(HANDOFF_KEY)).toBe(false)
+  }, { store: sharedStore }, async workerB => {
     const historyPrompt: Prompt[] = [
       { role: "user", content: [{ type: "text", text: "EARLIER_USER_TEXT" }] },
       { role: "assistant", content: [{ type: "text", text: "EARLIER_ASSISTANT_TEXT" }], providerOptions: { "antigravity-acp": { acp: true } } },
@@ -1316,5 +1484,5 @@ test("warm after idle reset followed by worker replacement preserves history thr
     expect(blocks.at(-1)).toEqual({ type: "text", text: "CURRENT_AFTER_REPLACEMENT" })
     harness.replyPrompt(0)
     expectFinish(await readAll(stream))
-  }, { store: sharedStore })
+  })
 })

@@ -3040,7 +3040,7 @@ describe("late upstream API failures racing with steer", () => {
       await promptly(f.bridge.handleSteer(f.sid))
       await promptly(partsA.finished)
       expect(session.settlingOwner?.proc).toBe(proc)
-      expect(f.store.get(`antigravity-acp:session:${f.sid}`)).toEqual({ profile: "opencode-harness-v1", id: "acp-session-1" })
+      expect(f.store.get(`antigravity-acp:session:${f.sid}`)).toMatchObject({ profile: "opencode-harness-v1", id: "acp-session-1" })
 
       proc.send({
         sessionUpdate: "agent_message_chunk",

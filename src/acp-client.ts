@@ -49,7 +49,11 @@ function safeRpcMessage(code: number, message: string, data: ReturnType<typeof b
   if (code === -32603 && /auth|denied|denial|forbidden|permission|quota|rate.?limit|cancel|refus|user.*reject|reject.*user|401|403|429/i.test(message)) {
     return "ACP request refused"
   }
-  if (code === -32603 && /failed to read session/i.test(message)) return "Failed to read session"
+  // Don't turn "Failed to read session: operation timed out" into evidence
+  // of a permanently unreadable session when stripping private RPC details.
+  if (code === -32603 && /^failed to read session(?: [^\s;]+; retry, or load it with session\/load)?$/i.test(message)) {
+    return "Failed to read session"
+  }
   if (code === -32002) return "ACP session not found"
   return "ACP request failed"
 }
@@ -1016,7 +1020,8 @@ export class AcpProcess {
             ? new AcpProtocolError("auth") : new Error("Unsupported ACP method")
           entry.reject(Object.assign(err, details))
         } else {
-          const summary = this.sentPrivateParams ? safeRpcMessage(code, message, details.acpData) : message
+          const summary = this.sentPrivateParams || entry.method === "session/resume"
+            ? safeRpcMessage(code, message, details.acpData) : message
           const suffix = acpCode === undefined ? "" : ` (ACP code ${acpCode})`
           entry.reject(Object.assign(new Error(summary + suffix), details))
         }

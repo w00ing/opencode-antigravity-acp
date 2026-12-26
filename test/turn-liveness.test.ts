@@ -394,7 +394,7 @@ async function expectHandoff(f: ReturnType<typeof fixture>, stream: ReadableStre
   expectStop(await closed(stream), "end_turn", false)
   expect(f.procs).toHaveLength(1)
   expect(f.bridge.getState(sid).acpSessionId).toBe(sessionId)
-  expect(f.store.get(`antigravity-acp:session:${sid}`)).toEqual(stored(sessionId))
+  expect(f.store.get(`antigravity-acp:session:${sid}`)).toMatchObject(stored(sessionId))
   expect(f.prompts).toEqual([{ sessionId, blocks: [
     { type: "text", text: expect.stringContaining("Prior ACP answer") },
     { type: "text", text: "winner" },
@@ -456,7 +456,7 @@ test.each(["acp_refresh_failed", "acp_transport_lost"])("failed tools refresh st
     expect(f.newSession).toHaveBeenCalledTimes(2) // warm + one refresh
     expect(old.resumeSession).not.toHaveBeenCalled()
     expect(f.prompts).toHaveLength(0)
-    expect(f.store.get(`antigravity-acp:session:${sid}`)).toEqual(stored("acp"))
+    expect(f.store.get(`antigravity-acp:session:${sid}`)).toMatchObject(stored("acp"))
     clock.idle()
 
     const next = await f.open({ followUp: "winner" })
@@ -489,7 +489,7 @@ test("exit before first dispatch preserves preamble and history once on same-ID 
   const opening = f.open({ followUp: "never dispatched" })
   await f.afterList()
   expect(f.setModel).toHaveBeenCalledTimes(1)
-  expect(f.store.get(`antigravity-acp:session:${sid}`)).toEqual(stored("acp"))
+  expect(f.store.get(`antigravity-acp:session:${sid}`)).toMatchObject(stored("acp"))
   f.procs[0].exit()
   expectStop(await closed(await promptly(opening)), "acp_transport_lost")
   f.gate.resolve()
@@ -845,7 +845,7 @@ test("explicit reset waits for a stopped prompt but can retire a wedged cancelle
     await tick()
     clock.advance(1999)
     expect(old.isClosed).toBe(false)
-    expect(f.store.get(`antigravity-acp:session:${sid}`)).toEqual(stored("acp"))
+    expect(f.store.get(`antigravity-acp:session:${sid}`)).toMatchObject(stored("acp"))
     clock.advance(1)
     expect(await promptly(reset)).toMatchObject({ connected: false, acpSessionId: null })
     expect(old.killImmediate).toHaveBeenCalledTimes(1)
@@ -853,7 +853,23 @@ test("explicit reset waits for a stopped prompt but can retire a wedged cancelle
     expect(f.prompts).toHaveLength(1)
   }))
 
-test("a malformed prompt reply retires the child without rearming uncertain history", () =>
+test("a connection setup timeout keeps the binding and stops locally until the user sends again", () =>
+  withBridge(async f => {
+    const key = `antigravity-acp:session:${sid}`
+    f.store.set(key, stored("acp"))
+    f.initialize.mockImplementationOnce(async () => {
+      throw Object.assign(new Error("private timeout details"), { acpTimeout: true })
+    })
+    const parts = await closed(await f.open())
+    expectStop(parts, "acp_preflight_failed")
+    const text = parts.map(part => part.type === "text-delta" ? part.delta : "").join("")
+    expect(text).toMatch(/send.*again/i)
+    expect(text).not.toMatch(/private|agy-reset/)
+    expect(f.store.get(key)).toEqual(stored("acp"))
+    expect(f.prompts).toHaveLength(0)
+  }))
+
+test("a malformed reply retains unconfirmed context, never the failed request, on explicit resume", () =>
   guarded(async (f) => {
     const stream = await f.open({ followUp: "first" })
     const [old] = f.procs
@@ -864,29 +880,35 @@ test("a malformed prompt reply retires the child without rearming uncertain hist
     expect(f.prompts).toHaveLength(1)
     const next = await f.open({ followUp: "explicit" })
     expect(f.procs[1].resumeSession.mock.calls[0][0].sessionId).toBe("acp")
-    expect(f.prompts[1].blocks).toEqual([{ type: "text", text: "explicit" }])
+    expect(f.prompts[1].blocks).toEqual([
+      { type: "text", text: expect.stringContaining("Prior ACP answer") },
+      { type: "text", text: "explicit" },
+    ])
+    expect(JSON.stringify(f.prompts[1].blocks)).not.toContain("first")
     f.procs[1].reply.resolve({ stopReason: "end_turn" })
     expectStop(await closed(next), "end_turn", false)
   }))
 
-test("delayed marker removal cannot erase a rejected handoff restored on reconnect", () =>
+test("a rejected handoff stays pending on reconnect until a prompt succeeds", () =>
   withBridge(async (f) => {
-    const key = `antigravity-acp:handoff:${sid}`
-    const remove = f.storage.remove
-    f.storage.remove = k => k === key
-      ? Effect.flatMap(Effect.promise(() => f.gate.promise), () => remove(k))
-      : remove(k)
+    const key = `antigravity-acp:session:${sid}`
     const first = await f.open({ followUp: "first" })
     f.procs[0].reply.reject(new Error("synthetic rejection"))
     expect((await closed(first)).at(-1)?.type).toBe("error")
     f.procs[0].exit()
-    f.gate.resolve()
-    await tick()
-    expect(f.store.get(key)).toBe("acp")
+    expect(f.store.get(key)).toMatchObject({ id: "acp", handoff: true })
     const retry = await f.open({ followUp: "retry" })
     expect(f.prompts[1].blocks[0]).toMatchObject({ text: expect.stringContaining("Prior ACP answer") })
+    const set = f.storage.set
+    f.storage.set = (k, v) => k === key
+      ? Effect.flatMap(Effect.promise(() => f.gate.promise), () => set(k, v))
+      : set(k, v)
     f.procs[1].reply.resolve({ stopReason: "end_turn" })
-    expectStop(await closed(retry), "end_turn", false)
+    expectStop(await closed(retry, () => {
+      expect(f.store.get(key)).toMatchObject({ handoff: true })
+      f.gate.resolve()
+    }), "end_turn", false)
+    expect(f.store.get(key)).toMatchObject({ id: "acp", handoff: false })
   }))
 
 function notice(parts: Part[]) {
@@ -947,7 +969,7 @@ test("silent prompt expires from dispatch, not setup; cancel cannot block kill o
     expect(f.cancel).not.toHaveBeenCalled()
     notice(await closed(stream))
     expect(f.bridge.getState(sid)).toMatchObject({ busy: false, connected: false })
-    expect(f.store.get(`antigravity-acp:session:${sid}`)).toEqual(stored("acp"))
+    expect(f.store.get(`antigravity-acp:session:${sid}`)).toMatchObject(stored("acp"))
     expect(f.prompts).toHaveLength(1)
     clock.idle()
 
@@ -955,7 +977,11 @@ test("silent prompt expires from dispatch, not setup; cancel cannot block kill o
     const next = await f.open({ followUp: "explicit" })
     const resumed = f.procs[1]
     expect(resumed.resumeSession.mock.calls.map(([r]) => r.sessionId)).toEqual(["acp"])
-    expect(f.prompts.slice(1)).toEqual([{ sessionId: "acp", blocks: [{ type: "text", text: "explicit" }] }])
+    expect(f.prompts.slice(1)).toEqual([{ sessionId: "acp", blocks: [
+      { type: "text", text: expect.stringContaining("Prior ACP answer") },
+      { type: "text", text: "explicit" },
+    ] }])
+    expect(JSON.stringify(f.prompts[1].blocks)).not.toContain("USER_PAYLOAD")
     clock.advance(1)
     stale()
     old.send(text("stale"))
@@ -1617,7 +1643,7 @@ test("legacy steer cancellation retires a hung proc at the 2s bound without anot
     expect(f.bridge.getState(sid)).toMatchObject({ connected: false, acpSessionId: null })
     expect(f.prompts).toHaveLength(1)
     expect(f.procs).toHaveLength(1)
-    expect(f.store.get(`antigravity-acp:session:${sid}`)).toEqual(stored("acp"))
+    expect(f.store.get(`antigravity-acp:session:${sid}`)).toMatchObject(stored("acp"))
 
     const next = await f.open({ followUp: "explicit" })
     expect(f.procs).toHaveLength(2)

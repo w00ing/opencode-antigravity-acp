@@ -1757,7 +1757,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     // Proc, session id, and storage all survive a pool-quota halt.
     expect(bridge.getState("ses-quota-1")).toMatchObject({ connected: true, acpSessionId: "acp-quota-1" })
     expect(factoryCalls[0].disposed).toBe(false)
-    expect(await Effect.runPromise(ctx.storage.get("antigravity-acp:session:ses-quota-1"))).toEqual(stored("acp-quota-1"))
+    expect(await Effect.runPromise(ctx.storage.get("antigravity-acp:session:ses-quota-1"))).toMatchObject(stored("acp-quota-1"))
 
     // Same-pool retry is gated without spawning or prompting.
     const promptsBefore = factoryCalls[0]._state.prompts.length
@@ -2648,7 +2648,7 @@ describe("Remaining fixes regression", () => {
     expect(bridge.getState("lr1").connected).toBe(false)
     // ...but the persisted acpSessionId survives eviction (no resetSession wipe).
     expect(bridge.getState("lr1").acpSessionId).toBe("acp-lru-0")
-    expect(await Effect.runPromise(ctx.storage.get("antigravity-acp:session:lr1"))).toEqual(stored("acp-lru-0"))
+    expect(await Effect.runPromise(ctx.storage.get("antigravity-acp:session:lr1"))).toMatchObject(stored("acp-lru-0"))
     expect(bridge.getState("lr2").connected).toBe(true)
     expect(bridge.getState("lr3").connected).toBe(true)
     await bridge.disposeAll()
@@ -2713,7 +2713,7 @@ describe("Remaining fixes regression", () => {
     await waitFor(() => factoryCalls[1].disposed)
     expect(bridge.getState("fg2").connected).toBe(false)
     // Storage for the evicted idle session is still preserved.
-    expect(await Effect.runPromise(ctx.storage.get("antigravity-acp:session:fg2"))).toEqual(stored("acp-fg-1"))
+    expect(await Effect.runPromise(ctx.storage.get("antigravity-acp:session:fg2"))).toMatchObject(stored("acp-fg-1"))
     release()
     expect((await readAllParts((await opening).stream)).at(-1)?.finishReason?.raw).toBe("end_turn")
     await bridge.disposeAll()
@@ -3888,7 +3888,7 @@ describe("session/resume results and errors, cached catalog on empty discovery",
       expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
       expect(calls.newSession).toBe(0)
       expect(calls.prompts).toEqual(["acp-stored"])
-      expect(store.get(KEY)).toEqual(stored("acp-stored"))
+      expect(store.get(KEY)).toMatchObject(stored("acp-stored"))
       await bridge.disposeAll()
     }
   })
@@ -3898,28 +3898,9 @@ describe("session/resume results and errors, cached catalog on empty discovery",
     await turn()
     expect(calls.newSession).toBe(0)
     expect(calls.prompts).toEqual(["acp-renamed"])
-    expect(store.get(KEY)).toEqual(stored("acp-renamed"))
+    expect(store.get(KEY)).toMatchObject(stored("acp-renamed"))
     await bridge.disposeAll()
   })
-
-  const UNREADABLE = "Failed to read session acp-stored; retry, or load it with session/load"
-  for (const [code, message] of [
-    [-32002, "Resource not found"],
-    [-32601, "Method not found"],
-    [-32603, UNREADABLE],
-  ] as const) {
-    test(`resume error ${code} (${message.slice(0, 22)}...) falls back to session/new`, async () => {
-      const { bridge, store, calls, turn } = makeResumeBridge(async () => {
-        throw Object.assign(new Error(`${message} (ACP code ${code})`), { acpCode: code })
-      })
-      const parts = await turn()
-      expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
-      expect(calls.newSession).toBe(1)
-      expect(calls.prompts).toEqual(["acp-fresh"])
-      expect(store.get(KEY)).toEqual(stored("acp-fresh"))
-      await bridge.disposeAll()
-    })
-  }
 
   const finalErrors: Array<[string, () => Error]> = [
     ["authentication required (-32000)", () => acpError(-32000)],
@@ -3936,7 +3917,8 @@ describe("session/resume results and errors, cached catalog on empty discovery",
       const parts = await turn()
       const text = parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
       expect(text).toContain("Could not resume the Antigravity session")
-      expect(text).toContain("/agy-reset")
+      expect(text).toMatch(/send.*again/i)
+      expect(text).not.toMatch(/agy-reset|ACP code|acp error/)
       expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("resume_failed")
       expect(calls.resume).toBe(1)
       expect(calls.newSession).toBe(0)
@@ -3967,7 +3949,7 @@ describe("session/resume results and errors, cached catalog on empty discovery",
     expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("resume_failed")
     expect(calls.resume).toBe(2)
     expect(calls.prompts).toEqual([])
-    expect(store.get(KEY)).toEqual(stored("acp-stored"))
+    expect(store.get(KEY)).toMatchObject(stored("acp-stored"))
     await bridge.disposeAll()
   })
 

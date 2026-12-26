@@ -7,6 +7,7 @@ import type {
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin/effect"
+import { createHash } from "node:crypto"
 import { Effect } from "effect"
 import {
   AcpProcess,
@@ -34,6 +35,7 @@ import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
+  TEXT_ONLY_HANDOFF_HEADER,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
@@ -43,7 +45,7 @@ import {
   stripUnsafeInternalLines,
   UNSAFE_INTERNAL_SIGNATURE,
 } from "./history-sanitizer.js"
-import { verifyHarnessProfile, HARNESS_PROFILE_ID, harnessProfileId } from "./harness-profile.js"
+import { verifyHarnessProfile, harnessProfileId } from "./harness-profile.js"
 import {
   EXECUTE_DISCOVERY_GUIDANCE,
   McpRelayServer,
@@ -65,7 +67,7 @@ import {
 
 /** OpenCode's built-in tool that asks the user questions. */
 const OPENCODE_QUESTION_TOOL = "question"
-const TRANSPORT_LOST = "The connection to Antigravity ACP closed. Send a new message to continue."
+const TRANSPORT_LOST = "The connection to Antigravity ACP closed. Please send your message again."
 const DELIVERY_UNAVAILABLE = "Could not verify the new message for Antigravity ACP. Please resend it."
 const STEER_UNCONFIRMED = "Antigravity ACP could not confirm delivery of your follow-up. Check the result before resending."
 const STEER_STATUS = "Continuing with your new message."
@@ -78,7 +80,7 @@ class AcpPreflightError extends Error {}
 const TOOL_UNAVAILABLE = "This OpenCode tool is not available for the current step."
 const HARNESS_ANOMALY = "Antigravity harness: unexpected or unverified tool activity. Native tool permissions are blocked."
 const HARNESS_CONTEXT_FAILED = "Could not verify the OpenCode agent for this request. Your prompt was not sent."
-const PROJECT_CHANGED = "The OpenCode project changed. Use /agy-reset before sending to the new project."
+const PROJECT_CHANGED = "The OpenCode project changed during this step. Please send your message again."
 const OC_PREFIX = "mcp_oc_"
 
 const SELECTION_DIAGNOSTICS = [
@@ -331,7 +333,6 @@ interface PromptOwner {
   readonly pendingReplies: Set<number>
   winningDispatch: number
   preamble?: boolean
-  handoff?: boolean
   cancelTimer?: ReturnType<typeof setTimeout>
 }
 
@@ -398,9 +399,11 @@ interface BridgeSession {
    */
   resetLock?: Promise<void>
   verifyReset?: "known" | "stored"
-  /** Armed at fresh install, consumed only when a real prompt is dispatched. */
+  /** Armed at fresh install, consumed only after the first prompt succeeds. */
   pendingFreshHandoff?: boolean
-  /** Only a warm replacement of a stored conversation defers its storage write. */
+  /** A provider handoff needs session/new, not destructive storage removal. */
+  forceFreshStart?: boolean
+  /** A replacement is published only when foreground setup is ready. */
   deferredSessionId?: string
   /** Warming can create a session before its first prompt is dispatched. */
   pendingPreambleSessionId?: string
@@ -427,6 +430,15 @@ interface BridgeSession {
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
 const HANDOFF_STORAGE_KEY_PREFIX = "antigravity-acp:handoff:"
+const projectKey = (cwd: string) => createHash("sha256").update(cwd).digest("hex")
+
+interface StoredBinding {
+  id: string
+  profile?: string
+  project?: string
+  handoff: boolean
+  legacyMarker?: boolean
+}
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
 const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
@@ -443,22 +455,18 @@ function isDefaultSessionTitle(title: unknown): boolean {
 // that `agy acp` 1.5.25 answers for a stored session it cannot read. Auth (-32000), quota, timeouts, process exits
 // and other internal errors say nothing about the stored session and must not start a new conversation.
 function mayFallBackToNewSession(err: unknown): boolean {
-  if (isStructuredQuotaError(err)) return false
+  if (isStructuredGlobalBreakerError(err) || isStructuredPoolQuotaError(err)) return false
   const e = err as { acpCode?: unknown; message?: unknown } | null | undefined
   if (e?.acpCode === -32002 || e?.acpCode === -32601) return true
-  return e?.acpCode === -32603 && typeof e.message === "string" && /failed to read session/i.test(e.message)
+  // AcpProcess normalizes only recognized unreadable-session responses.
+  return e?.acpCode === -32603 && e.message === "Failed to read session (ACP code -32603)"
 }
 
 /**
  * Thrown when `session/resume` fails for a reason that is not about the stored session. It is turned into a local
  * status message instead of a rejected stream, because OpenCode Core retries a failed model call.
  */
-class AcpResumeFailedError extends Error {
-  constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause))
-    this.name = "AcpResumeFailedError"
-  }
-}
+class AcpResumeFailedError extends Error {}
 
 class AcpRefreshFailedError extends Error {
   constructor() {
@@ -869,7 +877,7 @@ export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   readonly steering = new Steering()
   private sessions = new Map<string, BridgeSession>()
-  private handoffWrites = new Map<string, Promise<void>>()
+  private bindingWrites = new Map<string, Promise<void>>()
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
   private onStateChanged?: (sessionID: string) => void
   private onCatalogChanged?: () => void
@@ -1089,9 +1097,7 @@ export class SessionBridgeManager {
       dir = (info as any)?.location?.directory ?? (info as any)?.directory
     } catch {}
     if (harness && !nonBlank(dir)) throw new AcpPreflightError("Could not verify the OpenCode project. Your prompt was not sent.")
-    const cwd = nonBlank(dir) ? dir : s.cwd
-    if (harness && s.profile && cwd !== s.cwd) throw new AcpPreflightError(PROJECT_CHANGED)
-    return cwd
+    return nonBlank(dir) ? dir : s.cwd
   }
 
   private commitHarnessContext(s: BridgeSession, delivery?: Delivery): void {
@@ -1329,7 +1335,7 @@ export class SessionBridgeManager {
       // A real turn joins via startLock or reuses the install. Never retry
       // behind a reset. Preserve a failed resume's old stored id until a
       // real turn can deliver the handoff.
-      void this.ensureAcpSession(s, { retryOnStale: false, markFreshHandoff: true })
+      void this.ensureAcpSession(s, { retryOnStale: false })
         .then(() => this.trackWarmedIdle(sessionID))
         .catch(() => {})
     }
@@ -1537,8 +1543,9 @@ export class SessionBridgeManager {
       s.contextSnapshot = undefined
       this.updateContextSnapshot(sessionID, snapshot)
     }
-    // A mode change requires a new launch profile and session.
-    await this.resetSession(sessionID)
+    // Retire the live launch, not the last durable binding. The new mode
+    // will compare its profile before deciding whether resume is safe.
+    await this.resetBinding(sessionID, true)
     return this.getState(sessionID)
   }
 
@@ -1571,13 +1578,17 @@ export class SessionBridgeManager {
       if (!known && !s.startLock && !s.resetLock && !s.foregroundCount && !s.proc && this.sessions.get(sessionID) === s) {
         this.sessions.delete(sessionID)
       }
-      throw new Error("Antigravity ACP could not confirm the reset. Try /agy-reset again before sending.")
+      throw new Error("Antigravity ACP could not confirm the reset. Check session storage and try again.")
     } finally {
       s.verifyReset = undefined
     }
   }
 
   async resetSession(sessionID: string): Promise<SessionPublicState> {
+    return this.resetBinding(sessionID, false)
+  }
+
+  private async resetBinding(sessionID: string, keepStored: boolean): Promise<SessionPublicState> {
     this.steering.reset(sessionID)
     const s = this.sessions.get(sessionID)
     if (s) {
@@ -1660,6 +1671,7 @@ export class SessionBridgeManager {
         s.titleUpdating = undefined
         s.lastError = null
         s.pendingFreshHandoff = undefined
+        s.forceFreshStart = undefined
         s.deferredSessionId = undefined
         s.pendingPreambleSessionId = undefined
         s.settlingOwner?.release()
@@ -1668,7 +1680,7 @@ export class SessionBridgeManager {
         s.lastContextUsed = undefined
         s.firstUpdateMs = undefined
         this.untrackWarmedIdle(sessionID)
-        await this.runStorageRemove(sessionID)
+        if (!keepStored) await this.runStorageRemove(sessionID)
         if (verify) {
           const remaining = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
           if (remaining != null) throw new Error("Stored ACP session was not cleared")
@@ -1778,9 +1790,9 @@ export class SessionBridgeManager {
         s.lastContextUsed = undefined
         s.firstUpdateMs = undefined
         this.untrackWarmedIdle(sessionID)
-        // A provider switch is not permission to erase a different profile's ID.
-        await this.runStorageGet(sessionID, s.codeModeEnabled)
-        await this.runStorageRemove(sessionID)
+        // Keep the old binding until a replacement can be published. Read
+        // and validate it once under the ordinary session-start lock.
+        s.forceFreshStart = true
       } finally {
         if (s.resetLock === resetGate) s.resetLock = undefined
         releaseReset!()
@@ -1989,70 +2001,92 @@ export class SessionBridgeManager {
     } catch {}
   }
 
-  private async runStorageGet(sessionID: string, codeMode: boolean): Promise<{ id: string; profile?: string } | undefined> {
+  private async runStorageGet(sessionID: string): Promise<StoredBinding | undefined> {
     let val: unknown
     try {
+      await this.bindingWrites.get(sessionID)
       val = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
     } catch {
       throw new AcpPreflightError("Could not verify the stored Antigravity ACP session. Your prompt was not sent.")
     }
-    if (val == null || val === "") return
-    if (codeMode) {
-      if (typeof val === "object" && "profile" in val && nonBlank(val.profile) &&
-          (val.profile === HARNESS_PROFILE_ID || val.profile.startsWith(`${HARNESS_PROFILE_ID}:`) &&
-            /^[a-f0-9]{64}$/.test(val.profile.slice(HARNESS_PROFILE_ID.length + 1))) &&
-          "id" in val && nonBlank(val.id)) return { id: val.id, profile: val.profile }
-    } else if (typeof val === "string") return { id: val }
-    throw new AcpPreflightError("Stored Antigravity ACP session profile mismatch. Use /agy-reset before sending.")
-  }
+    if (val === undefined) return
+    // Decode the stored format independently of the requested mode. Only
+    // an exact profile match below grants permission to resume the ID.
+    const validId = (id: unknown): id is string =>
+      nonBlank(id) && id === id.trim() && !/[\u0000-\u001f\u007f]/.test(id)
+    const invalid = new AcpPreflightError("The stored Antigravity session is invalid. Your prompt was not sent. Start a new OpenCode conversation.")
+    let id: string, profile: string | undefined
+    if (val !== null && typeof val === "object" && !Array.isArray(val) && "profile" in val && "id" in val &&
+        validId(val.id) && (val.profile === null || typeof val.profile === "string" &&
+        /^opencode-harness-v(?:0|[1-9]\d*)(?::[a-f0-9]{64})?$/.test(val.profile))) {
+      id = val.id
+      profile = val.profile ?? undefined
+      if ("handoff" in val || "project" in val) {
+        if (!("handoff" in val) || typeof val.handoff !== "boolean" || !("project" in val) ||
+            typeof val.project !== "string" || !/^[a-f0-9]{64}$/.test(val.project)) throw invalid
+        return { id, profile, handoff: val.handoff, project: val.project }
+      }
+      if (!profile) throw invalid
+    } else if (validId(val)) id = val
+    else throw invalid
 
-  private async runStorageSet(sessionID: string, acpSessionId: string, profile?: string): Promise<void> {
+    // Only pre-upgrade bindings consult the separate marker. Once imported,
+    // even a stale marker with the same id cannot override the new record.
     try {
-      await Effect.runPromise(
-        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, profile ? { profile, id: acpSessionId } : acpSessionId),
-      )
-    } catch {}
-  }
-
-  private async runStorageRemove(sessionID: string): Promise<void> {
-    const marker = this.markHandoff(sessionID)
-    try {
-      await Effect.runPromise(this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`))
-    } catch {}
-    try {
-      await Effect.runPromise(this.ctx.storage.remove(`${PREAMBLE_STORAGE_KEY_PREFIX}${sessionID}`))
-    } catch {}
-    await marker
-  }
-
-  // An empty warmed session can outlive the worker that installed it. Keep
-  // this marker independent of preamble migration and never store history.
-  private markHandoff(sessionID: string, id?: string): Promise<void> {
-    const key = `${HANDOFF_STORAGE_KEY_PREFIX}${sessionID}`
-    // An immediate prompt rejection can race its dispatch-time removal.
-    // Serialize per OpenCode session, including across owner replacements.
-    const previous = this.handoffWrites.get(sessionID)
-    const write = (async () => {
-      if (previous) await previous
-      try {
-        if (id) await Effect.runPromise(this.ctx.storage.set(key, id))
-        else await Effect.runPromise(this.ctx.storage.remove(key))
-      } catch {}
-    })()
-    this.handoffWrites.set(sessionID, write)
-    void write.then(() => {
-      if (this.handoffWrites.get(sessionID) === write) this.handoffWrites.delete(sessionID)
-    })
-    return write
-  }
-
-  private async pendingHandoff(sessionID: string, id: string): Promise<boolean> {
-    try {
-      await this.handoffWrites.get(sessionID)
-      return await Effect.runPromise(this.ctx.storage.get(`${HANDOFF_STORAGE_KEY_PREFIX}${sessionID}`)) === id
+      const marker = await Effect.runPromise(this.ctx.storage.get(`${HANDOFF_STORAGE_KEY_PREFIX}${sessionID}`))
+      if (marker !== undefined && !validId(marker)) throw invalid
+      return { id, profile, handoff: marker === id, legacyMarker: marker !== undefined }
     } catch {
-      return false
+      throw new AcpPreflightError("Could not verify the stored Antigravity handoff. Your prompt was not sent. Try again.")
     }
+  }
+
+  // A late prompt settlement must never republish an id after reset or
+  // replacement. Serialize all writes, including cleanup, per conversation.
+  private async writeBinding(sessionID: string, action: () => Promise<void>): Promise<void> {
+    const previous = this.bindingWrites.get(sessionID)
+    const write = previous ? previous.then(action, action) : action()
+    this.bindingWrites.set(sessionID, write)
+    try { await write } finally {
+      if (this.bindingWrites.get(sessionID) === write) this.bindingWrites.delete(sessionID)
+    }
+  }
+
+  private async removeLegacyMarker(sessionID: string): Promise<void> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await Effect.runPromise(this.ctx.storage.remove(`${HANDOFF_STORAGE_KEY_PREFIX}${sessionID}`))
+        return
+      } catch { /* obsolete after publication; retry a transient remove once */ }
+    }
+  }
+
+  private runStorageSet(s: BridgeSession, id: string, { handoff, cleanup }: { handoff: boolean; cleanup?: boolean }): Promise<void> {
+    const record = { id, profile: s.profile ?? null, project: projectKey(s.cwd), handoff }
+    return this.writeBinding(s.sessionID, async () => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await Effect.runPromise(this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${s.sessionID}`, record))
+          break
+        } catch {
+          // Acknowledgement is idempotent. Retry it before releasing the turn.
+          if (handoff || attempt > 0) throw new AcpPreflightError("Could not save the Antigravity session. Your prompt was not sent. Try again.")
+        }
+      }
+      if (cleanup) await this.removeLegacyMarker(s.sessionID)
+    })
+  }
+
+  private runStorageRemove(sessionID: string): Promise<void> {
+    return this.writeBinding(sessionID, async () => {
+      try {
+        await Effect.runPromise(this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`))
+      } catch {}
+      try {
+        await Effect.runPromise(this.ctx.storage.remove(`${PREAMBLE_STORAGE_KEY_PREFIX}${sessionID}`))
+      } catch {}
+      await this.removeLegacyMarker(sessionID)
+    })
   }
 
   private async runPreambleDeliveredGet(sessionID: string): Promise<string | undefined> {
@@ -2092,7 +2126,7 @@ export class SessionBridgeManager {
 
   private async ensureAcpSession(
     s: BridgeSession,
-    opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean },
+    opts?: { readonly retryOnStale?: boolean; readonly hasHistory?: boolean },
   ): Promise<{ proc: AcpProcess; acpSessionId: string; freshSession: boolean }> {
     if (this.disposed) throw new PluginDisposedError()
     // A cancelled foreground caller can leave a shared start to its successor,
@@ -2124,9 +2158,14 @@ export class SessionBridgeManager {
         }
         continue
       }
-      // Persona instructions are launch-scoped. A soft handoff may have
-      // removed the session ID but retained the old persona's process.
-      if (s.proc && s.profile !== this.desiredProfile(s)) {
+      // Both the project and the persona are launch-scoped. Check even a
+      // live, otherwise reusable child before handing it a new request.
+      const current = s.proc
+      const moved = current && await this.sessionDirectory(s) !== s.cwd
+      if (this.disposed) throw new PluginDisposedError()
+      if (superseded()) throw new StaleAcpStartError()
+      if (s.proc !== current || s.resetLock || s.startLock) continue
+      if (s.proc && (moved || s.profile !== this.desiredProfile(s))) {
         const previous = s.proc
         s.relayOwner = undefined
         s.proc = undefined
@@ -2193,6 +2232,13 @@ export class SessionBridgeManager {
       try {
         const dir = await this.sessionDirectory(s)
         checkStart()
+        if (dir !== s.cwd) {
+          if (installed) throw new AcpPreflightError(PROJECT_CHANGED)
+          // Re-read the last durable project binding, including on retry
+          // after a failed replacement in a different directory.
+          s.acpSessionId = undefined
+          s.cancelledResumeId = undefined
+        }
         s.cwd = dir
         const codeModeEnabled = s.codeModeEnabled
         const harness = this.preflight(s.cwd, codeModeEnabled)
@@ -2217,7 +2263,7 @@ export class SessionBridgeManager {
             await proc.authenticate()
           } catch (err) {
             checkStart(err)
-            throw new AcpProtocolError("auth")
+            throw new AcpPreflightError("Antigravity authentication failed. Please send your message again.")
           }
         }
         // Unbounded waits above (initialize/authenticate, possibly gated for a
@@ -2232,19 +2278,16 @@ export class SessionBridgeManager {
           checkStart()
           await proc.closeSession(refreshId)
         }
-        const retained = s.acpSessionId ?? s.cancelledResumeId
-        const previous = refreshId ? undefined : retained ? { id: retained, profile: s.profile } :
-          await this.runStorageGet(s.sessionID, codeModeEnabled)
-        // Only a recognized persona revision in the same harness family can
-        // cross this boundary, via session/new and the plain-text handoff.
-        const storedId = previous?.profile === profile ? previous?.id : undefined
+        const retained = s.deferredSessionId ? undefined : s.acpSessionId ?? s.cancelledResumeId
+        const previous: StoredBinding | undefined = refreshId && !s.deferredSessionId ? undefined :
+          retained ? { id: retained, profile: s.profile, handoff: !!s.pendingFreshHandoff } : await this.runStorageGet(s.sessionID)
+        // A matching, empty session with pending history can resume after a
+        // crash. Never reuse a different project, persona or mode's id.
+        const storedId = previous && previous.profile === profile &&
+          (!previous.project || previous.project === projectKey(dir)) &&
+          (!s.forceFreshStart || (!installed && previous.handoff)) && proc.supportsResume !== false
+          ? previous.id : undefined
         checkStart()
-        if (storedId && !nonBlank(storedId)) {
-          throw new AcpResumeFailedError(new Error("Invalid stored session ID"))
-        }
-        if (storedId && proc.supportsResume === false) {
-          throw new AcpResumeFailedError(new Error("This agent does not support session/resume"))
-        }
         if (codeModeEnabled) {
           await this.mcpRelay.start()
           checkStart()
@@ -2299,10 +2342,7 @@ export class SessionBridgeManager {
           } catch (err) {
             checkStart(err)
             if (err instanceof AcpPreflightError) throw err
-            if (proc.supportsResume === true && (err as { acpCode?: unknown })?.acpCode === -32601) {
-              throw new AcpResumeFailedError(new Error("This agent does not support session/resume"))
-            }
-            if (!mayFallBackToNewSession(err)) throw new AcpResumeFailedError(err)
+            if (!mayFallBackToNewSession(err)) throw new AcpResumeFailedError()
             res = undefined
             s.setupUpdates = { generation: startGeneration, latest: new Map() }
           }
@@ -2311,15 +2351,16 @@ export class SessionBridgeManager {
 
         if (!resumedSessionId) {
           freshSession = true
-          res = await proc.newSession({
-            cwd: s.cwd,
-            mcpServers: provisionRelay(proc),
-          })
+          try {
+            res = await proc.newSession({ cwd: s.cwd, mcpServers: provisionRelay(proc) })
+          } catch (err) {
+            checkStart(err)
+            if (!previous || err instanceof AcpPreflightError || err instanceof AcpProtocolError) throw err
+            throw new AcpPreflightError("Could not start the replacement Antigravity session. Your prompt was not sent. Try again.")
+          }
         }
 
-        const [deliveredPreambleId, restoredHandoff] = resumedSessionId
-          ? await Promise.all([this.runPreambleDeliveredGet(s.sessionID), this.pendingHandoff(s.sessionID, resumedSessionId)])
-          : [undefined, false] as const
+        const deliveredPreambleId = resumedSessionId ? await this.runPreambleDeliveredGet(s.sessionID) : undefined
         // Mode flipped (or session reset) while this start was in flight:
         // let the catch block dispose the stale proc without installing it.
         checkStart()
@@ -2359,10 +2400,12 @@ export class SessionBridgeManager {
         if (s.lastError !== MODE_FAILED) s.lastError = null
         // A fresh id can be persisted before the first prompt. Only this
         // in-memory pair distinguishes its resume from a pre-upgrade session.
-        const unprompted = freshSession ||
-          (s.pendingFreshHandoff === true && s.pendingPreambleSessionId === s.acpSessionId)
-        s.pendingFreshHandoff = unprompted || restoredHandoff || undefined
-        s.deferredSessionId = freshSession && opts?.markFreshHandoff && previous ? s.acpSessionId : undefined
+        const unprompted = freshSession || s.pendingPreambleSessionId === s.acpSessionId
+        // Warms don't yet know the transcript. A brand-new foreground
+        // conversation with no history has no handoff to commit or retry.
+        s.pendingFreshHandoff = (freshSession ? !!previous || opts?.hasHistory !== false : previous?.handoff) || undefined
+        s.deferredSessionId = freshSession && previous ? s.acpSessionId : undefined
+        s.forceFreshStart = undefined
         if (!unprompted && deliveredPreambleId === undefined) {
           // Pre-upgrade resume: sessions stored before the preamble marker
           // existed have an id but no marker, and already own history — treat
@@ -2374,14 +2417,10 @@ export class SessionBridgeManager {
           s.pendingPreambleSessionId =
             unprompted || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
         }
-        // Keep the old id after failed warm resume so a restart before turn 1
-        // still triggers handoff. Brand-new warms persist now for LRU eviction.
+        // Replacements wait for a configured foreground request. Brand-new
+        // warms persist now for LRU eviction.
         if (!s.deferredSessionId) {
-          if (freshSession) {
-            await this.markHandoff(s.sessionID, s.acpSessionId)
-            checkStart()
-          }
-          await this.runStorageSet(s.sessionID, s.acpSessionId, profile)
+          await this.runStorageSet(s, s.acpSessionId, { handoff: !!s.pendingFreshHandoff, cleanup: previous?.legacyMarker })
           checkStart()
         }
 
@@ -3672,18 +3711,24 @@ export class SessionBridgeManager {
 
   // Only the original RPC carried the preamble and any handoff. A separate
   // follow-up failure must not undo their delivery.
-  private settleInitialPrompt(s: BridgeSession, owner: PromptOwner, outcome: "delivered" | "halted" | "rejected"): void {
+  private settleInitialPrompt(s: BridgeSession, owner: PromptOwner, delivered: boolean): Promise<void> | undefined {
     const { proc, acpSessionId } = owner
     if (this.disposed || s.resetLock || s.settlingOwner !== owner ||
         s.startGeneration !== owner.generation || s.proc !== proc || s.acpSessionId !== acpSessionId ||
         !this.activeProcs.has(proc)) return
-    if (outcome === "rejected" && owner.handoff) {
-      s.pendingFreshHandoff = true
-      void this.markHandoff(s.sessionID, acpSessionId)
+    if (owner.preamble) {
+      if (delivered) void this.runPreambleDeliveredSet(s.sessionID, acpSessionId)
+      else s.pendingPreambleSessionId = acpSessionId
     }
-    if (!owner.preamble) return
-    if (outcome === "delivered") void this.runPreambleDeliveredSet(s.sessionID, acpSessionId)
-    else s.pendingPreambleSessionId = acpSessionId
+    // At least once for context, never auto-retry a prompt. Until the first
+    // RPC succeeds AND this write commits, a crash leaves history pending.
+    if (!delivered || !s.pendingFreshHandoff) return
+    return this.runStorageSet(s, acpSessionId, { handoff: false }).then(() => {
+      if (s.settlingOwner === owner) s.pendingFreshHandoff = undefined
+    }, () => {
+      // Both attempts failed. Keep history pending for the next explicit
+      // turn rather than losing context or retrying a delivered prompt.
+    })
   }
 
   private settlePrompt(s: BridgeSession, owner: PromptOwner): void {
@@ -3724,7 +3769,7 @@ export class SessionBridgeManager {
     const active = s.activeTurn === turn
     if (err instanceof AcpProtocolError) {
       // A malformed reply cannot tell us whether the prompt landed. Retire
-      // even a yielded owner, without rearming history or replaying.
+      // even a yielded owner; keep pending context, never replay a prompt.
       this.retireProc(s, proc, { acpSessionId, notice: err.message, protocol: true })
       return
     }
@@ -3799,11 +3844,12 @@ export class SessionBridgeManager {
       this.settlePrompt(s, owner)
     }
     void reply.then(
-      (result) => {
+      async (result) => {
         if (!batch) {
           // An upstream error chunk can still produce a fulfilled cancellation.
           const halted = turn.abortedOnApiError && (!turn.hasFollowUp || result?.stopReason === "cancelled")
-          this.settleInitialPrompt(s, owner, halted ? "halted" : "delivered")
+          const commit = this.settleInitialPrompt(s, owner, !halted)
+          if (commit) await commit
         }
         if (s.settlingOwner === owner && s.activeTurn === turn) {
           if (batch && result?.stopReason === "cancelled") {
@@ -3823,7 +3869,7 @@ export class SessionBridgeManager {
       },
       (error) => {
         if (!batch && !(error instanceof AcpTransportClosedError || error instanceof AcpProtocolError)) {
-          this.settleInitialPrompt(s, owner, "rejected")
+          this.settleInitialPrompt(s, owner, false)
         }
         this.promptFailed(s, owner, error, batch)
         settled()
@@ -3891,7 +3937,7 @@ export class SessionBridgeManager {
           if (turn.harness.provision.context !== (s.contextSnapshot?.systemText ?? "")) {
             throw new AcpPreflightError("The OpenCode agent changed. The previous tool step was stopped.")
           }
-          await this.sessionDirectory(s)
+          if (await this.sessionDirectory(s) !== s.cwd) throw new AcpPreflightError(PROJECT_CHANGED)
           if (!current()) return
           this.preflight(s.cwd, s.codeModeEnabled)
           if (!delivery?.unverified) turn.harness.available = available
@@ -4309,6 +4355,9 @@ export class SessionBridgeManager {
         }
         const history = delivery?.history ?? options.prompt
         const needsHandoff = hasUnseenNonAcpAssistantHistory(history)
+        const hasHistory = delivery
+          ? history.some((m) => m.role === "assistant" && m.content.length > 0 && !isLocalStatusMessage(m))
+          : history.filter((m) => m.role !== "system").length > 1
         const sameTools = !staged || !existingTurn?.harness ||
           harnessSignature(staged.tools) === s.contextSnapshot?.toolSignature
         if (delivery && existingTurn && (existingTurn.awaitingSteer || (held && existingTurn === prior)) &&
@@ -4427,7 +4476,9 @@ export class SessionBridgeManager {
         // prompt; switching back after normal-model turns starts a fresh agy
         // session on the SAME live proc (no respawn/re-auth) and sends a
         // plain-text-only handoff (no tool/reasoning replay).
-        if (needsHandoff) {
+        // A warm or not-yet-published replacement is already a fresh, empty
+        // session. Do not close it and repeat session/new on a storage retry.
+        if (needsHandoff && !(s.proc && s.deferredSessionId && s.deferredSessionId === s.acpSessionId)) {
           const cwd = bridge.isHarnessEnabled(sessionID) ? await wait(bridge.sessionDirectory(s)) : s.cwd
           checkSetup()
           bridge.preflight(cwd, s.codeModeEnabled)
@@ -4435,13 +4486,14 @@ export class SessionBridgeManager {
         }
         checkSetup()
 
-        // Retry setup once for an intentional reset only, never for transport
-        // loss. Revalidate before every fallback, cache write and dispatch.
+        // Retry setup once for an intentional reset or project move, never
+        // for transport loss. No prompt has been dispatched at this point.
         let ensured: Awaited<ReturnType<typeof bridge.ensureAcpSession>>
         let freshSession = false
+        let replaced = false
         for (let attempt = 0; ; attempt++) {
           setupGeneration = s.startGeneration
-          ensured = await wait(bridge.ensureAcpSession(s))
+          ensured = await wait(bridge.ensureAcpSession(s, { hasHistory }))
           const { proc, acpSessionId } = ensured
           setupProc = proc
           const generation = s.startGeneration
@@ -4543,19 +4595,27 @@ export class SessionBridgeManager {
               }
             }
             if (s.deferredSessionId === acpSessionId) {
-              // A replacement warm deferred persistence. Let resets and other
-              // callers join this single write even if the foreground aborts.
-              s.deferredSessionId = undefined
+              // One atomic publication: old binding or new id with history
+              // pending. No interval exists with an unmarked replacement.
               s.startProc = proc
-              const profile = s.profile
-              await wait(bridge.trackStart(s, bridge.markHandoff(sessionID, acpSessionId)
-                .then(() => bridge.runStorageSet(sessionID, acpSessionId, profile))))
+              await wait(bridge.trackStart(s, bridge.runStorageSet(s, acpSessionId, { handoff: true, cleanup: true })
+                .then(() => { s.deferredSessionId = undefined })))
               checkOwner()
+              replaced = true
             }
             // A concurrent mode RPC can queue behind the model gate. Never
             // dispatch with an unconfirmed mode or a newly invalidated model.
             if (!configurationReady(s, target)) {
               throw new AcpPreflightError("Antigravity ACP configuration changed. Your prompt was not sent.")
+            }
+            if (bridge.isHarnessEnabled(sessionID)) {
+              const cwd = await wait(bridge.sessionDirectory(s))
+              checkOwner()
+              if (cwd !== s.cwd) {
+                if (attempt !== 0) throw new AcpPreflightError(PROJECT_CHANGED)
+                setupProc = undefined
+                continue
+              }
             }
             break
           } catch (err) {
@@ -4565,10 +4625,6 @@ export class SessionBridgeManager {
         }
         const { proc, acpSessionId } = ensured
         const generation = s.startGeneration
-        if (bridge.isHarnessEnabled(sessionID)) {
-          await wait(bridge.sessionDirectory(s))
-          checkSetup()
-        }
 
         // T3-Code-style create_with_handoff: plain-text-only history when
         // switching back after normal-model turns, else raw thin prompt.
@@ -4579,9 +4635,6 @@ export class SessionBridgeManager {
         // single user turn, nothing prior) stay on the raw thin prompt.
         // pendingFreshHandoff covers the warm path: the fresh install happened
         // in an earlier call, so this turn consumes the flag to restore history.
-        const hasHistory = delivery
-          ? history.some((m) => m.role === "assistant" && m.content.length > 0 && !isLocalStatusMessage(m))
-          : history.filter((m) => m.role !== "system").length > 1
         // A cancelled setup can leave a fresh session installed without its
         // first prompt. On retry pendingFreshHandoff still triggers the handoff.
         const hadFreshStart = freshSession || s.pendingFreshHandoff === true
@@ -4633,12 +4686,9 @@ export class SessionBridgeManager {
 
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
           if (options.abortSignal?.aborted) return
-          if (s.pendingFreshHandoff) void bridge.markHandoff(sessionID)
-          s.pendingFreshHandoff = undefined
           // Consumed here but persisted only after the prompt settles
           // successfully: a failed first prompt retries with the preamble.
           const owner = bridge.beginPrompt(s, turn)
-          owner.handoff = sendsHandoff
           if (s.pendingPreambleSessionId === acpSessionId) {
             owner.preamble = true
             s.pendingPreambleSessionId = undefined
@@ -4654,6 +4704,9 @@ export class SessionBridgeManager {
             if (bridge.steering.takeOutputLoss(sessionID)) {
               bridge.emitStatus(turn, "The previous response may be incomplete. Verify any tool effects before repeating work.")
             }
+          }
+          if (replaced && sendsHandoff && promptBlocks.some(b => b.type === "text" && b.text.startsWith(TEXT_ONLY_HANDOFF_HEADER))) {
+            bridge.emitStatus(turn, "Carried over recent conversation text.\n")
           }
           const unavailable = s.contextSnapshot?.unavailableSchemas
           if (unavailable?.length) {
@@ -4683,6 +4736,12 @@ export class SessionBridgeManager {
               ? bridge.createImmediateTextStream(STEER_STATUS, err.steered ? "steered" : "superseded")
               : bridge.createImmediateStopStream("superseded") }
           }
+          // A timeout before resume (e.g. initialize), or an auth refusal
+          // during replacement, must not escape into Core's automatic retries.
+          const rpc = err as { acpTimeout?: unknown; acpCode?: unknown } | undefined
+          if (rpc?.acpTimeout === true || rpc?.acpCode === -32000) {
+            err = new AcpPreflightError("Could not connect to Antigravity. Please send your message again.")
+          }
           // A reset can finish before a shared refresh rejection reaches this caller.
           const ownsSetup = !s.resetLock && s.startGeneration === setupGeneration && s.stopSetup === stopSetup
           if (err instanceof AcpPreflightError || err instanceof AcpProtocolError) {
@@ -4707,7 +4766,7 @@ export class SessionBridgeManager {
           }
           // A failed resume must stay local: OpenCode Core retries rejected streams.
           if (err instanceof AcpResumeFailedError) {
-            const msg = `Could not resume the Antigravity session: ${err.message}. Send another message to try again, or run /agy-reset to start a fresh session.`
+            const msg = "Could not resume the Antigravity session. Please send your message again."
             s.lastError = msg
             bridge.notifyChanged(sessionID)
             return { stream: bridge.createImmediateTextStream(msg, "resume_failed") }

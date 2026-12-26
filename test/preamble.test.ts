@@ -411,7 +411,7 @@ test("delivered then reload does not resend the preamble", async () => {
   } finally {
     await first.bridge.disposeAll()
   }
-  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
+  expect(shared.storage.get(storageKey)).toMatchObject({ profile, id: "agy-1" })
   expect(shared.storage.get(preambleKey)).toBe("agy-1")
 
   const reloaded = mockBridge(undefined, shared)
@@ -422,7 +422,7 @@ test("delivered then reload does not resend the preamble", async () => {
     await reloaded.bridge.disposeAll()
   }
 
-  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
+  expect(shared.storage.get(storageKey)).toMatchObject({ profile, id: "agy-1" })
   expect(shared.storage.get(preambleKey)).toBe("agy-1")
   expect(shared.newSessions).toEqual(["agy-1"])
   expect(shared.resumeAttempts).toEqual(["agy-1"])
@@ -448,7 +448,7 @@ test("warm start then reload resumes without re-injecting the preamble", async (
   } finally {
     await first.bridge.disposeAll()
   }
-  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
+  expect(shared.storage.get(storageKey)).toMatchObject({ profile, id: "agy-1" })
 
   const reloaded = mockBridge(undefined, shared)
   try {
@@ -462,7 +462,7 @@ test("warm start then reload resumes without re-injecting the preamble", async (
   // The warmed session was never prompted, but its stored id resumes with no
   // marker — indistinguishable from a pre-upgrade session with history, so the
   // preamble counts as delivered rather than risking a mid-conversation inject.
-  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
+  expect(shared.storage.get(storageKey)).toMatchObject({ profile, id: "agy-1" })
   expect(shared.storage.get(preambleKey)).toBe("agy-1")
   expect(shared.newSessions).toEqual(["agy-1"])
   expect(shared.resumeAttempts).toEqual(["agy-1"])
@@ -483,14 +483,13 @@ test("pre-upgrade resume (stored id, no marker) does not inject into history", a
   const { bridge, send } = mockBridge(undefined, shared)
   try {
     await bridge.setCodeMode(sessionID, false)
-    // Seed after setCodeMode: resetSession wipes stored ids.
     shared.storage.set(storageKey, "agy-0")
     await send([user("first"), assistant("Earlier ACP reply", true), user("follow-up")])
   } finally {
     await bridge.disposeAll()
   }
 
-  expect(shared.storage.get(storageKey)).toBe("agy-0")
+  expect(shared.storage.get(storageKey)).toMatchObject({ id: "agy-0", profile: null, handoff: false })
   expect(shared.newSessions).toEqual([])
   expect(shared.resumeAttempts).toEqual(["agy-0"])
   expect(shared.prompts).toEqual([{ id: "agy-0", blocks: [text("follow-up")] }])
@@ -526,7 +525,7 @@ test("new acpSessionId after model switch sends the preamble once again across r
   } finally {
     await first.bridge.disposeAll()
   }
-  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
+  expect(shared.storage.get(storageKey)).toMatchObject({ profile, id: "agy-1" })
 
   const afterSwitch = mockBridge(undefined, shared)
   try {
@@ -536,7 +535,7 @@ test("new acpSessionId after model switch sends the preamble once again across r
   } finally {
     await afterSwitch.bridge.disposeAll()
   }
-  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-2" })
+  expect(shared.storage.get(storageKey)).toMatchObject({ profile, id: "agy-2" })
   expect(shared.storage.get(preambleKey)).toBe("agy-2")
 
   const reloadedAgain = mockBridge(undefined, shared)
@@ -547,7 +546,7 @@ test("new acpSessionId after model switch sends the preamble once again across r
     await reloadedAgain.bridge.disposeAll()
   }
 
-  expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-2" })
+  expect(shared.storage.get(storageKey)).toMatchObject({ profile, id: "agy-2" })
   expect(shared.storage.get(preambleKey)).toBe("agy-2")
   expect(shared.newSessions).toEqual(["agy-1", "agy-2"])
   expect(shared.resumeAttempts).toEqual(["agy-2"])
@@ -578,7 +577,7 @@ test("warm start and reload remain unaffected when preamble is off or file is mi
     } finally {
       await first.bridge.disposeAll()
     }
-    expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
+    expect(shared.storage.get(storageKey)).toMatchObject({ profile, id: "agy-1" })
     const reloaded = mockBridge(undefined, shared)
     try {
       harnessSnapshot(reloaded.bridge)
@@ -587,7 +586,7 @@ test("warm start and reload remain unaffected when preamble is off or file is mi
       await reloaded.bridge.disposeAll()
     }
     expect(shared.resumeAttempts).toEqual(["agy-1"])
-    expect(shared.storage.get(storageKey)).toEqual({ profile, id: "agy-1" })
+    expect(shared.storage.get(storageKey)).toMatchObject({ profile, id: "agy-1" })
     expect(shared.storage.get(preambleKey)).toBe("agy-1")
     return shared.prompts
   }
