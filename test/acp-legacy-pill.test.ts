@@ -103,21 +103,15 @@ test("legacy pill follows host activity after warm, even without RPC events", as
   await flush()
   expect(f.show().label).toContain("Waiting · 19s")
   expect(f.counts.reads).toBe(initial + 1)
-  f.tick()
-  expect(f.show().tone).not.toBe("warning")
-  await flush()
-  expect(f.counts.reads).toBe(initial + 2)
-  expect(f.show().label).toContain("Waiting · 19s")
-  f.tick()
-  await flush()
-  expect(f.counts.reads).toBe(initial + 2)
   f.state.waitMs = 20_000
-  f.tick(2000)
+  f.tick(60_000)
   await flush()
-  expect(f.show()).toMatchObject({ label: "ACP · Slow start · 20s+", tone: "warning" })
+  expect(f.counts.reads).toBe(initial + 2)
+  expect(f.show().label).toContain("Waiting · 20s")
+  expect(f.show().tone).not.toBe("warning")
   await f.reset.run()
   expect(f.counts.resets).toBe(0)
-  expect(f.counts.reads).toBe(initial + 3)
+  expect(f.counts.reads).toBe(initial + 2)
   f.host.status = "idle"
   Object.assign(f.state, { busy: false, phase: null, waitMs: null })
   f.show()
@@ -130,7 +124,7 @@ test("legacy pill follows host activity after warm, even without RPC events", as
   f.dispose()
 })
 
-test.each([true, false])("active checks stop after seven reads despite repeated show (events: %s)", async (events) => {
+test.each([true, false])("one fallback snapshot despite repeated show (events: %s)", async (events) => {
   const f = fixture(events)
   f.host.providerID = "antigravity-acp"
   f.host.status = events ? "running" : ""
@@ -144,14 +138,14 @@ test.each([true, false])("active checks stop after seven reads despite repeated 
     expect(f.show().label).toContain("Waiting · 19s")
     await flush()
   }
-  expect(f.counts.reads).toBe(initial + 7)
+  expect(f.counts.reads).toBe(initial + 1)
   expect(f.timers.size).toBe(0)
   Object.assign(f.state, { busy: false, phase: null, waitMs: null })
   if (events) f.emit()
   else f.host.status = "running"
   f.show()
   await flush()
-  expect(f.counts.reads).toBe(initial + 8)
+  expect(f.counts.reads).toBe(initial + 2)
   f.host.status = "idle"
   f.show()
   await flush()
@@ -219,7 +213,7 @@ test("a disconnected read cannot overwrite the next connection", async () => {
   f.dispose()
 })
 
-test("older hosts without events or status refresh only on a later show", async () => {
+test("older hosts without events or status do not poll on render; reconnect refreshes", async () => {
   const f = fixture(false)
   f.host.status = ""
   f.host.providerID = "antigravity-acp"
@@ -231,6 +225,12 @@ test("older hosts without events or status refresh only on a later show", async 
   f.tick()
   f.tick()
   expect(f.counts.reads).toBe(initial)
+  for (let i = 0; i < 50; i++) f.show()
+  await flush()
+  expect(f.counts.reads).toBe(initial)
+  f.host.connected = false
+  f.show()
+  f.host.connected = true
   f.show()
   await flush()
   expect(f.show().label).toContain("Running")

@@ -54,8 +54,7 @@ export function logNativeTool(name: string, kind: string | undefined, rawInput: 
   seenNativeToolPairs.add(key)
   try {
     const redacted = redactDebugValue({ name, kind: kind ?? null, rawInput, mappedTo })
-    const entry = JSON.stringify(redacted,
-      (_key, value) => typeof value === "string" ? value.slice(0, 300) : value)
+    const entry = JSON.stringify(redacted)
     const file = process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE || join(tmpdir(), "antigravity-acp-toolcalls.jsonl")
     const fd = openSync(file,
       fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT |

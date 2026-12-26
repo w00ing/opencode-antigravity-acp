@@ -4,12 +4,12 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
-export const HARNESS_PROFILE_ID = "opencode-harness-v1"
+export const HARNESS_PROFILE_ID = "opencode-harness-v2"
 export const AUXILIARY_PROFILE_ID = "opencode-auxiliary-v1"
 const auxiliaryDirectory = fileURLToPath(new URL("./auxiliary-agent", import.meta.url))
-const auxiliaryDigest = "26604bf6be3fd6ab417fd492721cbf48d1aad2451e8b3481802c8623dd09c4d0"
+const auxiliaryFile = { size: 255, digest: "5f9691c13d341856a03e009de8567fe9137285770c9aa742cd4022b117bd1fe6" }
 export const HARNESS_DIRECTORY = fileURLToPath(new URL("./harness", import.meta.url))
-const digest = "cf81f83e82df74876e59b8f4ed00a14fb411081febc0b548e039e16c1515ebb5"
+const harnessFile = { size: 413, digest: "761e5afc59da7edd8c11ae8eeead1f2b915eff220c108769ba49677719c498be" }
 const verificationError = "Cannot verify the OpenCode harness profile."
 const agentRoots = [".agents", ".agent", "_agents", "_agent"]
 
@@ -22,9 +22,9 @@ function sha256(bytes: Buffer | string): string {
 }
 
 export function harnessProfileId(context = ""): string {
-  check(typeof context === "string" && Buffer.byteLength(context) <= 24 * 1024 &&
+  check(typeof context === "string" &&
     !context.includes("\0") && Buffer.from(context).toString() === context)
-  return context ? `${HARNESS_PROFILE_ID}:${sha256(`${HARNESS_PROFILE_ID}\0${digest}\0${context}`)}` : HARNESS_PROFILE_ID
+  return context ? `${HARNESS_PROFILE_ID}:${sha256(`${HARNESS_PROFILE_ID}\0${harnessFile.digest}\0${context}`)}` : HARNESS_PROFILE_ID
 }
 
 function checkPrivate(entry: fs.Stats, mode: number): void {
@@ -32,7 +32,7 @@ function checkPrivate(entry: fs.Stats, mode: number): void {
 }
 
 // The whole --add-dir tree is trusted, not just the requested filename.
-function verifyTree(directory: string, expected: string, agent = HARNESS_PROFILE_ID): Buffer {
+function verifyTree(directory: string, expected: { size: number; digest: string }, agent = HARNESS_PROFILE_ID): Buffer {
   const generated = directory !== HARNESS_DIRECTORY && directory !== auxiliaryDirectory
   let file = directory
   for (const child of [".agents", "agents", `${agent}.md`]) {
@@ -44,7 +44,7 @@ function verifyTree(directory: string, expected: string, agent = HARNESS_PROFILE
     file = path.join(file, child)
   }
   const entry = fs.lstatSync(file)
-  check(entry.isFile() && entry.size <= 64 * 1024)
+  check(entry.isFile() && entry.size === expected.size)
   if (generated) {
     checkPrivate(entry, 0o600)
     check(entry.nlink === 1)
@@ -55,7 +55,7 @@ function verifyTree(directory: string, expected: string, agent = HARNESS_PROFILE
     check(opened.isFile() && opened.dev === entry.dev && opened.ino === entry.ino && opened.size === entry.size)
     const bytes = Buffer.alloc(entry.size)
     check(fs.readSync(fd, bytes, 0, bytes.length, 0) === bytes.length && fs.fstatSync(fd).size === bytes.length)
-    check(sha256(bytes) === expected)
+    check(sha256(bytes) === expected.digest)
     return bytes
   } finally {
     fs.closeSync(fd)
@@ -115,7 +115,7 @@ function checkWorkspace(folder: string): string {
 
 function preflight(cwd: string) {
   try {
-    const base = verifyTree(HARNESS_DIRECTORY, digest)
+    const base = verifyTree(HARNESS_DIRECTORY, harnessFile)
     checkWorkspace(HARNESS_DIRECTORY)
     const home = process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME
     check(home && path.isAbsolute(home) && path.isAbsolute(cwd))
@@ -182,22 +182,26 @@ export function leaseHarnessProfile(cwd: string, context = "") {
   if (harnessProfileId(context) === HARNESS_PROFILE_ID) {
     return { directory: HARNESS_DIRECTORY, verify: () => verifyHarnessProfile(cwd), release() {} }
   }
-  // The bridge supplies only allowlisted persona text, never a prompt or history.
+  // The bridge supplies only resolved role and rendered instructions, never history.
   const bytes = Buffer.concat([base, Buffer.from(`\n## OpenCode persona\n\n${context}\n`)])
   return privateProfile(cwd, home, project, HARNESS_PROFILE_ID, bytes)
 }
 
-export function leaseAuxiliaryProfile(cwd: string) {
-  // No user bytes are needed for this agent. Like the base harness, verify
-  // the immutable packaged tree on every use, including on non-POSIX hosts.
+export function leaseAuxiliaryProfile(cwd: string, context = "") {
   const verify = () => {
     try {
       preflight(cwd)
-      verifyTree(auxiliaryDirectory, auxiliaryDigest, AUXILIARY_PROFILE_ID)
+      verifyTree(auxiliaryDirectory, auxiliaryFile, AUXILIARY_PROFILE_ID)
       checkWorkspace(auxiliaryDirectory)
     } catch { throw new Error(verificationError) }
   }
   verify()
+  if (context) {
+    const { home, project } = preflight(cwd)
+    const base = verifyTree(auxiliaryDirectory, auxiliaryFile, AUXILIARY_PROFILE_ID)
+    harnessProfileId(context)
+    return privateProfile(cwd, home, project, AUXILIARY_PROFILE_ID, Buffer.concat([base, Buffer.from(`\n${context}\n`)]))
+  }
   return { directory: auxiliaryDirectory, verify, release() {} }
 }
 
@@ -315,7 +319,7 @@ function privateProfile(cwd: string, home: string, project: string, agent: strin
       check(created.isDirectory())
       checkPrivate(created, 0o700)
     }
-    const expected = sha256(bytes)
+    const expected = { size: bytes.length, digest: sha256(bytes) }
     const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW
     const fd = fs.openSync(path.join(dir, `${agent}.md`), flags, 0o600)
     try {

@@ -1,146 +1,139 @@
 import { describe, expect, test } from "bun:test"
-import { harnessPersona } from "../src/harness-persona.js"
+import { readdirSync, readFileSync } from "node:fs"
+import { harnessPersona, systemUpdate } from "../src/harness-persona.js"
+import { Projection, replyCheckpoint, toolEvidence } from "../src/history-sync.js"
+import { normalizeMcpInputSchema } from "../src/mcp-relay.js"
+import { auxiliaryPrompt, extractToolResultsFromPrompt } from "../src/history-sanitizer.js"
 
 function context(...instructions: unknown[]) {
   return { metadata: { experimental: { instructions } } }
 }
 
-describe("harnessPersona", () => {
-  test("combines live agent rules and approved guidance without promoting raw or user input", () => {
-    const body = harnessPersona("release reviewer", "Never push. Run bun test.", [
-      { ...context({ key: "core/instructions", text: "excluded user" }), role: "user" },
-      {
-        ...context(
-          { key: "plugin/instructions", text: "excluded plugin" },
-          { key: "core/environment", text: "excluded environment" },
-          { key: "core/instructions", text: "AGENTS.md: Run CI=1 bun run build" },
-          { key: "core/skill-guidance", text: "<skills><name>release-audit</name></skills>" },
-          { key: "core/mcp-guidance", text: "Read the tracker." },
-          { key: "core/codemode", text: "await tools.tracker.list()" },
-        ),
-        text: "excluded raw system",
-        providerOptions: { instructions: "excluded provider" },
-      },
-    ])
-    for (const rule of ["release reviewer", "Never push. Run bun test.", "CI=1 bun run build",
-      "<name>release-audit</name>", "Read the tracker.", "tools.tracker.list"]) {
-      expect(body).toContain(rule)
-    }
-    expect(body).not.toContain("excluded")
-    expect(body).toMatch(/registered tools.*permissions.*delegat/i)
+describe("fidelity: harnessPersona", () => {
+  test("verbatim: rendered instructions retain example code, type annotations and schema definitions", () => {
+    const rules = [
+      "Never expose `.env`, passwords, access tokens or private keys.",
+      "Example only:\r\nAuthorization: Bearer synthetic-example\r\n\r\nclientSecret: \"fixture-only\"",
+      "const token = Symbol()\ninputTokens: {\nmaxTokens: 4096\nCookie: theme=dark",
+      "tools.opencode.session.prompt({sessionID: string, accessToken: string, token?: string, clientSecret?: string | null})",
+      "type Options = { access_token: string; apiKey: string; refreshToken?: string; credential: unknown }",
+      '{"type":"object","properties":{"accessToken":{"type":"string"},"secretKey":{"description":"optional","type":"string"}}}',
+      "See /Applications/OpenCode.app/Contents/Resources/opencode-cli and opencode-go/deepseek-v4.1-flash#high.",
+    ].join("\n")
+    expect(harnessPersona("lead", rules, [])).toContain(rules)
+    const schema = { type: "object", properties: {
+      accessToken: { type: "string", description: rules },
+      budget: { type: "number", description: "Maximum tokens: 4096" },
+    }, examples: ['clientSecret: "fixture-only"'] }
+    expect(normalizeMcpInputSchema(schema)).toEqual(schema)
   })
 
-  test("removes private controls from both sources without dropping adjacent workspace rules", () => {
-    const body = harnessPersona("bad\nidentity", "Check types.\ntools [ 'opencode' ].session.create()", [
-      context({
-        key: "core/skill-guidance",
-        text: "- `opencode`: controls\n  hidden operation\nUse tools[\"opencode\"][\"worktree_list\"]\nRun tests.",
-      }),
-    ])
-    expect(body).toContain("Check types.")
-    expect(body).toContain("Run tests.")
-    expect(body).not.toMatch(/identity|session|hidden|worktree|controls/)
-  })
-
-  test("rejects credential-bearing sources in full, allowing fallback or an independent safe source", () => {
-    const marker = "synthetic-example"
-    const rejected = [
-      `password: ${marker}`, `CLIENT_SECRET=${marker}`, `Authorization: Bearer ${marker}`,
-      `X-Api-Key: ${marker}`, `AKIA${"Z".repeat(16)}`, `sk-${marker}`,
-      `-----BEGIN OPENSSH PRIVATE KEY-----\n${marker}\n-----END OPENSSH PRIVATE KEY-----`,
-      `cat .env.local\nCUSTOM_NAME=${marker}`, `~/.ssh/id_ed25519`, `./secrets/${marker}`,
-      `https://example:${marker}@example.invalid`, `CUSTOM_NAME=${marker}`,
-    ]
-    for (const text of rejected) {
-      const entry = context({ key: "core/instructions", text })
-      expect(harnessPersona("review", text, [entry]).length).toBe(0)
-      const body = harnessPersona("review", undefined, [entry, context({ key: "core/instructions", text: "Run lint." })])
-      expect(body.includes(text)).toBe(false)
-      expect(body).toContain("Run lint.")
+  test("ordinary TypeScript reads stay successful and complete", () => {
+    const root = new URL("../src/", import.meta.url)
+    const files = readdirSync(root).filter(f => f.endsWith(".ts"))
+    expect(files).toContain("session-bridge.ts")
+    for (const file of files) {
+      const value = readFileSync(new URL(file, root), "utf8")
+      const result = extractToolResultsFromPrompt([{ role: "tool", content: [
+        { type: "tool-result", toolName: "read", toolCallId: file, output: { type: "text", value } },
+      ] }], new Set([file])).get(file)
+      expect(result?.isError).toBe(false)
+      expect(result?.text === value).toBe(true)
     }
   })
 
-  test("identity alone cannot suppress fallback; malformed entries and huge sources are skipped", () => {
-    const oversized = "a".repeat(1024 * 1024)
-    const invalid = [null, "raw", context(null, { key: "core/instructions", text: oversized },
-      { key: "core/instructions", get text() { throw new Error("not a data field") } })]
-    expect(harnessPersona("review", oversized, invalid)).toBe("")
-    expect(harnessPersona("review", undefined, [...invalid, context({ key: "core/instructions", text: "Keep this." })]))
-      .toContain("Keep this.")
+  test("data channels retain text and the host's success or failure", () => {
+    const value = "fixture-only"
+    const text = `tools.opencode.session.move()\nclientSecret: "${value}"`
+    const p = new Projection()
+    for (const role of ["User", "Skill", "Background", "Checkpoint"] as const) p.input(role, role, text)
+    const row = { role: "assistant" as const, content: [{ type: "text" as const, text }] }
+    p.response(row)
+    expect(p.groups.at(-1)?.hash).toEqual(replyCheckpoint(text).hash)
+    const output = { type: "json", value: { dbPassword: value } }
+    const evidence = toolEvidence({ role: "tool", content: [{ type: "tool-result", name: "execute", id: "id", result: output }] } as any)
+    const actual = extractToolResultsFromPrompt([{ role: "tool", content: [{ type: "tool-result", toolName: "execute",
+      toolCallId: "id", output }] }] as any, new Set(["id"])).get("id")
+    const next = { role: "user" as const, content: [{ type: "text" as const, text: "continue" }] }
+    for (const item of [...p.groups, evidence, actual, auxiliaryPrompt("compaction", [row, next])]) {
+      expect(JSON.stringify(item)).toContain(value)
+    }
+    expect(actual).toEqual({ text: JSON.stringify(output.value), isError: false })
+    const error = extractToolResultsFromPrompt([{ role: "tool", content: [{ type: "tool-result", toolName: "execute",
+      toolCallId: "id", output: { type: "error-text", value: text } }] }], new Set(["id"])).get("id")
+    expect(error).toEqual({ text, isError: true })
+  })
+  test("resolved role and rendered host sources retain order and exact text, not the replaced prompt or provider settings", () => {
+    const role = "---\nBody, not frontmatter\n---\n\n\nCheck `.env` policy.\r\n/Applications/OpenCode.app/Contents/\n" +
+      "No CLI. builder: opencode-go/deepseek-v4.1-flash#high. Use tools['opencode'].session.prompt."
+    const keys = ["core/agent", "core/date", "core/environment", "core/cwd-instructions", "core/machines/v2",
+      "core/codemode", "core/mcp-guidance", "core/instructions", "core/reference-guidance", "core/temp-dir",
+      "core/skill-guidance", "core/codemode-agents", "api/custom", "plugin/rules"]
+    const entries = keys.map((key, i) => ({ key, text: `Rule ${i}: tools.opencode.session.move({sessionID: string})` }))
+    const selected = entries.filter(x => x.key !== "core/date").map(x => x.text)
+    const body = harnessPersona("release reviewer".repeat(100), role, [
+      { type: "text", text: "EXCLUDED_DEFAULT" },
+      { ...context(...entries), type: "text", text: "EXCLUDED_RENDERING", providerOptions: { instructions: "EXCLUDED_PROVIDER" } },
+      { type: "text", text: "Other system text" },
+      { ...context({ key: "core/instructions", text: "EXCLUDED_USER" }), role: "user" },
+      { get options() { throw Error("not a data field") } },
+    ])
+    expect(body).toBe([`# Agent role (from OpenCode)\n${role}`, ...selected, "Other system text"].join("\n\n"))
+    expect(body).not.toContain("EXCLUDED")
+    expect(harnessPersona("agent", undefined, [{ type: "text", text: "Default" }])).toBe("")
   })
 
-  test("rejects quoted, shell and structured assignments even amid policy prose", () => {
-    const sample = "synthetic example"
-    const cases = [
-      `{"BUILD_KEY":"${sample}"}`, `export DB_PASS='${sample}' # local`,
-      String.raw`{\"db_pwd\":\"${sample}\"}`, `“http_auth”: “${sample}”`,
-      `\`password\` = ${sample}`, `CUSTOM_NAME = "${sample}"`,
-      `{"env":{"CUSTOM_NAME":"${sample}"}}`, `- 'BUILD_TARGET': ${sample}`,
-      `Never log bearer tokens or secrets: ${sample}`, `Do not expose bearer ${sample} in output.`,
-      "Do not commit `.env` files.\ncat .env.local",
-      "Do not read ~/.ssh/id_rsa.", "Do not commit .env.production files.", 'cat".env"',
-    ]
-    const leaked = cases.filter((line) => harnessPersona("review", `Never push.\n${line}`, []))
-    expect(leaked.length).toBe(0)
-  })
-
-  test("ordinary non-disclosure rules do not suppress project guidance", () => {
+  test("paths, tokens in prose, argument signatures, model IDs and workflow controls are ordinary text", () => {
     const rules = ["Secrets:", "NOTE: Keep changes local.", "Never echo bearer tokens.",
       "Do not commit `.env` files.", "Never log bearer tokens or secrets.",
-      "Do not expose bearer tokens in output.", "Do not read ~/.ssh keys.", "Run bun test."]
-    const body = harnessPersona("review", rules.join("\n\n"), [])
-    for (const rule of rules) expect(body).toContain(rule)
+      "Do not expose bearer tokens in output.", "Do not read ~/.ssh keys.", "Run CI=1 bun test.",
+      "cat .env.local", "Do not read ~/.ssh/id_rsa.", "./secrets/example", "/tmp/auth.json",
+      "- opencode", "  session_move({sessionID: string, token: string, apiKey?: string})",
+      'namespace: "opencode"', 'Use tools["opencode"]["worktree_list"]']
+    expect(harnessPersona("review", rules.join("\n\n"), [])).toContain(rules.join("\n\n"))
   })
 
-  test("strips frontmatter and nested private namespace listings regardless of guidance key", () => {
-    const keys = ["core/instructions", "core/skill-guidance", "core/mcp-guidance", "core/codemode"]
-    const body = harnessPersona("review", "---\ntools: [hidden]\n---\nKeep agent.", [context(
-      ...keys.map((key, i) => ({
-        key, text: [
-          "---", "name: hidden", "---", "- opencode -", `  nested ${i}`,
-          'namespace: "opencode"', `  child ${i}`, '{"opencode": "private"}',
-          "### opencode", "  hidden heading", "**opencode**", "  hidden emphasis",
-          "1. __opencode__", "  hidden list", '"opencode",', "  hidden array",
-          'namespaces: ["opencode", "hidden"]', `Keep ${i}.`,
-        ].join("\n"),
-      })),
+  test("batch4: environment source is verbatim; fallback is one minimal line", () => {
+    const sources = context({ key: "core/date", text: "don't repeat" }, { key: "core/environment", text: "OS and cwd\nverbatim" })
+    expect(harnessPersona("a", undefined, [{}, sources], "/workspace")).toBe("OS and cwd\nverbatim")
+    expect(harnessPersona("a", undefined, [{}], "/workspace")).toBe(`cwd: /workspace; OS: ${process.platform}`)
+  })
+  test("batch4: large skills, MCP and catalog are complete without a bridge byte limit", () => {
+    const skills = "📚 번역 지침\n".repeat(3000)
+    const mcp = "Connected server rules\n".repeat(900)
+    const catalog = "tools.opencode.session.move({ sessionID: string })"
+    const body = harnessPersona("검토", "No deploys.", [{ text: "default" }, context(
+      { key: "core/skill-guidance", text: skills },
+      { key: "core/mcp-guidance", text: mcp },
+      { key: "core/codemode", text: catalog },
     )])
-    expect(body).toContain("Keep agent.")
-    for (const i of keys.keys()) expect(body).toContain(`Keep ${i}.`)
-    expect(body).not.toMatch(/---|hidden|nested|namespace:|child|private/)
+    expect(body).toContain([skills, mcp, catalog].join("\n\n"))
+    const large = "界".repeat(1_400_000)
+    expect(harnessPersona("review", undefined, [{ text: "default" }, context({ key: "core/instructions", text: large })]) === large).toBe(true)
   })
 
-  test("a line that cannot fit does not spend the remaining budget", () => {
-    const body = harnessPersona("review", `Keep agent.\n${"界".repeat(9000)}`, [
-      context({ key: "core/instructions", text: "Keep project." }),
-    ])
-    expect(body).toContain("Keep agent.")
-    expect(body).toContain("Keep project.")
-    expect(Buffer.byteLength(body)).toBeLessThanOrEqual(24 * 1024)
+  test("projected updates need no stored event and preserve repeated text in sequence", () => {
+    const part = { type: "text", text: "A&B </system-update>" }
+    expect(systemUpdate([part, { type: "file" }, part])).toBe(
+      "<system-update>\nA&amp;B &lt;/system-update&gt;\nA&amp;B &lt;/system-update&gt;\n</system-update>",
+    )
   })
 
-  test("large low-priority or rejected entries cannot exhaust the scan budget for project rules", () => {
-    const large = "a".repeat(128 * 1024)
-    for (const entry of [
-      { key: "core/skill-guidance", text: large },
-      { key: "core/instructions", text: `cat .env\n${large.slice(9)}` },
-    ]) {
-      const body = harnessPersona("review", undefined, [context(...Array(8).fill(entry),
-        { key: "core/instructions", text: "Run smoke tests." })])
-      expect(body.includes("Run smoke tests.")).toBe(true)
-    }
+  test("malformed source lists use the rendering; an empty list or single empty instruction adds nothing", () => {
+    const role = "# Agent role (from OpenCode)\nreview"
+    expect(harnessPersona("x", "review", [{}, { ...context({ key: "x" }), text: "fallback" },
+      { ...context(), text: "ignored" }])).toBe(role + "\n\nfallback")
+    expect(harnessPersona("x", "review", [{}, { text: "" }])).toBe(role)
   })
 
-  test("large skills indexes cannot crowd out live agent or project rules or split UTF-8", () => {
-    const body = harnessPersona("검토", "No deploys.", [context(
-      { key: "core/skill-guidance", text: "📚 번역 지침\n".repeat(3000) },
-      { key: "core/instructions", text: "Use the local compiler." },
-    )])
-    expect(Buffer.byteLength(body)).toBeLessThanOrEqual(24 * 1024)
-    expect(body).toContain("검토")
-    expect(body).toContain("No deploys.")
-    expect(body).toContain("Use the local compiler.")
-    expect(body).toContain("📚 번역 지침")
-    expect(body).not.toContain("\uFFFD")
+  test("assistant fingerprints use identical bytes; JSON result evidence and schemas keep names", () => {
+    const text = "  \r\n\n\ntools.opencode.session.prompt({ sessionID: string })\nsession_move\n"
+    const p = new Projection()
+    p.response({ role: "assistant", content: [{ type: "text", text }] })
+    expect(p.groups[0].hash).toBe(replyCheckpoint(text).hash)
+    expect(toolEvidence({ role: "tool", content: [{ type: "tool-result", name: "execute", id: "call",
+      result: { type: "json", value: { path: text } } }] } as any)[0]).toContain(JSON.stringify({ path: text }))
+    const input = { type: "object", properties: { session_move: { type: "string", enum: [text], description: text } } }
+    expect(normalizeMcpInputSchema(input)).toEqual(input)
   })
 })

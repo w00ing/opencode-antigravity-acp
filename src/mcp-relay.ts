@@ -1,105 +1,39 @@
 import http from "node:http"
 import crypto from "node:crypto"
 import { parseUriFragment } from "effect/JsonPointer"
-import { stripUnsafeInternalLines, UNSAFE_INTERNAL_SIGNATURE } from "./history-sanitizer.js"
+import type { AcpContentBlock } from "./acp-client.js"
 
-export const EXECUTE_DISCOVERY_GUIDANCE =
-  'Use connected OpenCode MCP tools first, not bundled CLIs, skills, or extra logins. In Code Mode `execute`, run `return search({namespace:"<server>", query:"<method>"})`. In another `execute`, use only the exact returned path and signature (template: `return await tools["<server>"]["<method>"](...)`). Discovery grants no permissions. If a tool is unavailable, search finds no match, or access is denied, report the blocker; never bypass it.'
-
-const MAX_SCHEMA_DEPTH = 32
-const SCHEMA_MAP_KEYS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"])
-const SCHEMA_ARRAY_KEYS = new Set(["allOf", "anyOf", "oneOf", "prefixItems"])
-const SCHEMA_VALUE_KEYS = new Set([
-  "items", "additionalItems", "additionalProperties", "contains", "propertyNames",
-  "if", "then", "else", "not", "unevaluatedItems", "unevaluatedProperties", "contentSchema",
-])
 const DESCRIPTIVE_KEYS = new Set([
   "description", "title", "default", "examples", "$comment", "deprecated", "readOnly", "writeOnly",
 ])
-const PLAIN_AGENT_KEYS = new Set(["type", "enum", ...DESCRIPTIVE_KEYS])
 const PLAIN_ROOT_KEYS = new Set(["$schema", "type", "properties", "required", "additionalProperties", ...DESCRIPTIVE_KEYS])
-const REJECT = Symbol("schema-reject")
-type WalkMode = "schema" | "map" | "literal" | "metadata"
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-// One bounded traversal for safety checks, normalization, and plain copies.
-// "schema" / "map" reject unsafe structural keys/values; "metadata" drops unsafe
-// non-structural annotations; "literal" copies enum/const/other keyword data.
-function walkSchema(value: unknown, ancestors: WeakSet<object>, depth: number, mode: WalkMode): unknown {
-  if (value === undefined) return mode === "metadata" ? undefined : value
-  if (value === null || typeof value === "boolean") return value
-  if (typeof value === "number") return Number.isFinite(value) ? value : REJECT
-  if (typeof value === "string") {
-    if (!UNSAFE_INTERNAL_SIGNATURE.test(value)) return value
-    return mode === "metadata" ? undefined : REJECT
-  }
-  if (typeof value !== "object" || depth > MAX_SCHEMA_DEPTH || ancestors.has(value)) return REJECT
-  ancestors.add(value)
-  try {
-    if (Array.isArray(value)) {
-      const items: unknown[] = []
-      const itemMode = mode === "schema" || mode === "map" ? "schema" : mode
-      for (const item of value) {
-        const walked = walkSchema(item, ancestors, depth + 1, itemMode)
-        if (walked === REJECT) return REJECT
-        if (walked === undefined && mode === "metadata") return undefined
-        items.push(walked)
-      }
-      return items
-    }
-    if (!isRecord(value)) return REJECT
-    const entries: [string, unknown][] = []
-    for (const key of Object.keys(value)) {
-      const child = value[key]
-      if (mode === "map") {
-        if (UNSAFE_INTERNAL_SIGNATURE.test(key)) return REJECT
-        const walked = walkSchema(child, ancestors, depth + 1, "schema")
-        if (walked === REJECT) return REJECT
-        entries.push([key, walked])
-        continue
-      }
-      if (mode === "literal" || mode === "metadata") {
-        if (UNSAFE_INTERNAL_SIGNATURE.test(key)) return mode === "metadata" ? undefined : REJECT
-        const walked = walkSchema(child, ancestors, depth + 1, mode)
-        if (walked === REJECT) return REJECT
-        if (walked === undefined && mode === "metadata") return undefined
-        entries.push([key, walked])
-        continue
-      }
-      if (key === "$schema" && depth === 0) continue
-      if (DESCRIPTIVE_KEYS.has(key)) {
-        if ((key === "description" || key === "title" || key === "$comment") && typeof child === "string" &&
-            UNSAFE_INTERNAL_SIGNATURE.test(child)) {
-          const cleaned = stripUnsafeInternalLines(child)
-          if (cleaned) entries.push([key, cleaned])
-          continue
-        }
-        const walked = walkSchema(child, ancestors, depth + 1, "metadata")
-        if (walked === REJECT) return REJECT
-        if (walked !== undefined) entries.push([key, walked])
-        continue
-      }
-      if (UNSAFE_INTERNAL_SIGNATURE.test(key)) return REJECT
-      let nestedMode: WalkMode = "literal"
-      if (SCHEMA_MAP_KEYS.has(key)) nestedMode = isRecord(child) ? "map" : "literal"
-      else if (SCHEMA_ARRAY_KEYS.has(key) || (key === "items" && Array.isArray(child))) {
-        nestedMode = Array.isArray(child) ? "schema" : "literal"
-      } else if (SCHEMA_VALUE_KEYS.has(key)) nestedMode = "schema"
-      const walked = walkSchema(child, ancestors, depth + 1, nestedMode)
-      if (walked === REJECT) return REJECT
-      entries.push([key, walked])
-    }
-    return Object.fromEntries(entries)
-  } finally {
-    ancestors.delete(value)
-  }
-}
-
+// Guard against circular JS data, not recursive JSON Schema references.
+// A shared object is fine once its first traversal has finished.
 export function mcpSchemaSafe(input: unknown): boolean {
-  return walkSchema(input, new WeakSet(), 0, "schema") !== REJECT
+  const active = new Set<object>()
+  const done = new Set<object>()
+  const stack: { value: unknown; leave?: boolean }[] = [{ value: input }]
+  while (stack.length) {
+    const { value, leave } = stack.pop()!
+    if (typeof value !== "object" || !value || done.has(value)) continue
+    if (leave) {
+      active.delete(value)
+      done.add(value)
+      continue
+    }
+    if (active.has(value)) return false
+    active.add(value)
+    stack.push({ value, leave: true })
+    for (const key of Object.keys(value)) {
+      stack.push({ value: Object.getOwnPropertyDescriptor(value, key)?.value })
+    }
+  }
+  return true
 }
 
 type Shape = Record<string, any>
@@ -127,32 +61,13 @@ function combineTypes(parts: Shape[], alternatives: boolean): string[] | undefin
 // agy can list a root object union, then reject valid calls before permission
 // or HTTP. Advertise its field envelope only. The host still owns validation
 // against the *original* schema, including branch-specific required fields.
-function combine(parts: Shape[], alternatives: boolean, argumentRoot = false): Shape {
+function combine(parts: Shape[], alternatives: boolean): Shape {
   if (!parts.length) throw new UnsupportedToolSchema()
   if (parts.length === 1) return parts[0]
   const types = combineTypes(parts, alternatives)
-  // An untyped alternative leaves the union unconstrained, not scalar.
-  // At the MCP root even {} and maps without named fields admit objects.
-  const object = types?.includes("object") ??
-    (argumentRoot || parts.some(p => p.properties || p.required || p.patternProperties))
+  if (types && !types.includes("object")) throw new UnsupportedToolSchema()
   const out: Shape = alternatives ? {} : Object.fromEntries(parts.flatMap(p => Object.entries(p)))
-  if (types) out.type = types.length === 1 ? types[0] : types
-  if (alternatives && !object) {
-    if (parts.every(p => Array.isArray(p.enum))) {
-      out.enum = [...new Set(parts.flatMap(p => p.enum))]
-      return out
-    }
-    if (types && !types.includes("array")) {
-      // Only constraints shared by every variant can restrict the envelope.
-      const common = Object.entries(parts[0]).filter(([key, value]) =>
-        key !== "type" && parts.every(p => Object.hasOwn(p, key) && p[key] === value),
-      )
-      return { ...out, ...Object.fromEntries(common) }
-    }
-    // Unlike a tool's root union, scalar field alternatives work on agy.
-    return { anyOf: parts }
-  }
-  if (!object) return out
+  out.type = "object"
   const fields = new Map<string, Shape[]>()
   const required = new Set<string>()
   for (const part of parts) {
@@ -180,7 +95,7 @@ function combine(parts: Shape[], alternatives: boolean, argumentRoot = false): S
       const description = group.find(p => typeof p.description === "string")?.description
       return [key, description ? { description } : {}]
     }
-    return [key, combine(group, alternatives)]
+    return [key, group.length === 1 ? group[0] : { [alternatives ? "anyOf" : "allOf"]: group }]
   }))
   if (required.size) out.required = [...required]
   if (alternatives) {
@@ -192,22 +107,23 @@ function combine(parts: Shape[], alternatives: boolean, argumentRoot = false): S
 }
 
 export function normalizeMcpInputSchema(schema: unknown): Shape {
-  // Sanitize before projecting, including branches and definitions that will
-  // disappear. Never mutate the host snapshot or use the projection as a grant.
-  const root = walkSchema(schema, new WeakSet(), 0, "schema")
-  if (!isRecord(root)) throw new UnsupportedToolSchema()
-  let remaining = 8192 // bound expansion of even acyclic, multiply referenced definitions
-  let referencedBytes = 1024 * 1024
-  const project = (node: unknown, depth: number, argumentRoot = false): Shape => {
-    if (--remaining < 0 || depth > MAX_SCHEMA_DEPTH || !isRecord(node)) throw new UnsupportedToolSchema()
-    const next = (value: unknown) => project(value, depth + 1)
-    // References and combinators describe this same value. Properties and
-    // items describe a new value and must not inherit the root object hint.
-    const sameValue = (value: unknown) => project(value, depth + 1, argumentRoot)
+  // agy 1.6.4 accepts allOf, const, nullable fields, local references and
+  // nested unions. Only a union of the argument object needs an envelope.
+  const root = schema as Shape
+  if (!isRecord(root) || !["anyOf", "oneOf", "allOf", "$ref"].some(key => Object.hasOwn(root, key))) return root
+  const active = new Set<object>()
+  const memo = new Map<object, Shape>()
+  let rootUnion = false
+  const project = (node: unknown): Shape => {
+    if (!isRecord(node) || active.has(node)) throw new UnsupportedToolSchema()
+    const cached = memo.get(node)
+    if (cached) return cached
+    active.add(node)
+    // Only follow references and combinators describing the argument itself.
+    // Nested values, including their $refs, remain exactly as supplied.
     const parts: Shape[] = []
     const entries: [string, unknown][] = []
     for (const [key, value] of Object.entries(node)) {
-      if (key === "$defs" || key === "definitions") continue
       if (key === "$dynamicRef" || key === "$recursiveRef") throw new UnsupportedToolSchema()
       if (key === "$ref") {
         const path = typeof value === "string" && value.startsWith("#/") ? parseUriFragment(value) : undefined
@@ -217,30 +133,11 @@ export function normalizeMcpInputSchema(schema: unknown): Shape {
           if (!isRecord(target) || !Object.hasOwn(target, token)) throw new UnsupportedToolSchema()
           target = target[token]
         }
-        if (!isRecord(target)) throw new UnsupportedToolSchema()
-        referencedBytes -= Buffer.byteLength(JSON.stringify(target))
-        if (referencedBytes < 0) throw new UnsupportedToolSchema()
-        parts.push(sameValue(target))
+        parts.push(project(target))
       } else if (key === "oneOf" || key === "anyOf" || key === "allOf") {
-        if (!Array.isArray(value)) throw new UnsupportedToolSchema()
-        parts.push(combine(value.map(sameValue), key !== "allOf", argumentRoot))
-      } else if (SCHEMA_MAP_KEYS.has(key)) {
-        if (!isRecord(value)) throw new UnsupportedToolSchema()
-        entries.push([key, Object.fromEntries(Object.entries(value).map(([k, v]) => [k, next(v)]))])
-      } else if (key === "prefixItems" || (key === "items" && Array.isArray(value))) {
-        if (!Array.isArray(value)) throw new UnsupportedToolSchema()
-        entries.push([key, value.map(next)])
-      } else if (SCHEMA_VALUE_KEYS.has(key) && typeof value !== "boolean") {
-        entries.push([key, next(value)])
-      } else if (key === "const") {
-        entries.push(["enum", [value]])
-      } else if (key === "type") {
-        const types = Array.isArray(value) ? value : [value]
-        if (!types.length || !types.every(t => JSON_TYPES.includes(t))) {
-          throw new UnsupportedToolSchema()
-        }
-        // A nullable field is not equivalent to an optional non-null field.
-        entries.push(["type", types.length === 1 ? types[0] : value])
+        if (!Array.isArray(value) || !value.length) throw new UnsupportedToolSchema()
+        if (key !== "allOf") rootUnion = true
+        parts.push(combine([...new Set(value.map(project))], key !== "allOf"))
       } else {
         if (key === "required" && (!Array.isArray(value) || !value.every(k => typeof k === "string"))) {
           throw new UnsupportedToolSchema()
@@ -249,59 +146,19 @@ export function normalizeMcpInputSchema(schema: unknown): Shape {
       }
     }
     const own = Object.fromEntries(entries)
-    return combine([...parts, own], false)
+    const projected = combine([...parts, own], false)
+    active.delete(node)
+    memo.set(node, projected)
+    return projected
   }
-  const result = project(root, 0, true)
-  // MCP arguments themselves are always an object, unlike nested values.
-  if (Array.isArray(result.type) && result.type.includes("object")) result.type = "object"
-  if ((result.type && result.type !== "object") || result.anyOf || result.enum || !mcpSchemaSafe(result)) {
-    throw new UnsupportedToolSchema()
+  try {
+    const result = project(root)
+    return rootUnion && result.type === "object" && !result.enum ? result : root
+  } catch {
+    // Projection is compatibility only. Let agy decide whether it supports
+    // the original contract instead of marking the tool unavailable locally.
+    return root
   }
-  result.type = "object"
-  result.properties ??= {}
-  return result
-}
-
-function liveAgentEnum(inputSchema: unknown): string[] | undefined {
-  if (!isRecord(inputSchema) || !Object.hasOwn(inputSchema, "properties") ||
-      !isRecord(inputSchema.properties)) return undefined
-  if (inputSchema.type !== undefined && inputSchema.type !== "object") return undefined
-  for (const key of Object.keys(inputSchema)) if (!PLAIN_ROOT_KEYS.has(key)) return undefined
-  if (Object.hasOwn(inputSchema, "additionalProperties") && typeof inputSchema.additionalProperties !== "boolean") {
-    return undefined
-  }
-  if (Object.hasOwn(inputSchema, "required") &&
-      (!Array.isArray(inputSchema.required) || !inputSchema.required.every((v) => typeof v === "string"))) {
-    return undefined
-  }
-  const properties = inputSchema.properties
-  if (!Object.hasOwn(properties, "agent")) return undefined
-  const agent = properties.agent
-  if (!isRecord(agent) || agent.type !== "string") return undefined
-  for (const key of Object.keys(agent)) if (!PLAIN_AGENT_KEYS.has(key)) return undefined
-  const scanned = walkSchema(inputSchema, new WeakSet(), 0, "metadata")
-  if (scanned === REJECT || scanned === undefined || !isRecord(scanned)) return undefined
-  if (!Object.hasOwn(agent, "enum") || !Array.isArray(agent.enum)) return undefined
-  const values = agent.enum
-  if (values.length === 0 || values.length > 32) return undefined
-  for (const value of values) {
-    if (typeof value !== "string" || value.length === 0 || value.length > 80) return undefined
-    if (value !== value.trim() || /[\u0000-\u001f\u007f`]/.test(value)) return undefined
-  }
-  return values as string[]
-}
-
-export function subagentGuidance(inputSchema: unknown): string {
-  const roles = liveAgentEnum(inputSchema)
-  const roleGuidance = roles
-    ? `Use only the \`agent\` roles exposed by the live schema: ${roles.map((value) => `\`${value}\``).join(", ")}; never guess a role.`
-    : "The live schema does not enumerate available roles; inspect the live `subagent` tool description and schema for valid role values and never guess a role."
-  return [
-    "Use the OpenCode `subagent` tool as exposed in the live tools, following the live tool description and schema; never guess wrappers or alternate call forms.",
-    roleGuidance,
-    "Honor configured model pins by omitting `model` unless a model override is explicitly requested.",
-    "If the tool is unavailable or access is denied, report the blocker; never fall back to native agents, workflows, CLI tools, or other substitutes.",
-  ].join(" ")
 }
 
 export interface McpToolDescriptor {
@@ -311,9 +168,10 @@ export interface McpToolDescriptor {
 }
 
 export interface McpCallToolResult {
-  readonly content: ReadonlyArray<{ readonly type: "text"; readonly text: string }>
+  readonly content: ReadonlyArray<AcpContentBlock>
   readonly isError?: boolean
 }
+export type McpImage = { readonly type: "image"; readonly mimeType: string; readonly data: string }
 
 export interface McpRelayHandlers {
   // Fresh per provision, even when reusing the same OpenCode session ID.
@@ -477,7 +335,7 @@ export class McpRelayServer {
         clearTimeout(timer)
         resolve()
       }
-      const timer = setTimeout(finish, 1_500)
+      const timer = setTimeout(finish, 1_000)
       timer.unref?.()
       try {
         server.close(() => finish())
@@ -615,9 +473,6 @@ export class McpRelayServer {
           this.sendError(res, id, -32602, "Invalid params")
           return
         }
-        const tools = this.handlers.getTools(sessionID)
-          .filter((tool) => mcpSchemaSafe(tool.inputSchema))
-        const subagent = tools.find((tool) => tool.name === "subagent")
         result = {
           protocolVersion: protocolVersion ?? "2025-03-26",
           capabilities: { tools: { listChanged: !!this.handlers.catalogChanged } },
@@ -626,13 +481,6 @@ export class McpRelayServer {
             title: "OpenCode Code Mode & Tool Relay",
             version: "0.2.2",
           },
-          instructions: [
-            "OpenCode Code Mode & workspace tool relay.",
-            tools.some((tool) => tool.name === "execute")
-              ? EXECUTE_DISCOVERY_GUIDANCE
-              : "If a required tool is unavailable or access is denied, report the blocker; never bypass it.",
-            subagent ? subagentGuidance(subagent.inputSchema) : "",
-          ].filter(Boolean).join(" "),
         }
       } else if (method === "tools/list") {
         const catalog = this.handlers.getTools(sessionID)
@@ -642,7 +490,7 @@ export class McpRelayServer {
             .map((tool) =>
               Object.freeze({
                 name: tool.name,
-                description: stripUnsafeInternalLines(tool.description || "") || `Tool: ${tool.name}`,
+                description: tool.description,
                 inputSchema: normalizeMcpInputSchema(tool.inputSchema),
               }),
             ),

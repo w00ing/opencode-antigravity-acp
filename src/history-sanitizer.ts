@@ -3,48 +3,13 @@ import type {
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
 import type { AcpContentBlock } from "./acp-client.js"
+import { createHash } from "node:crypto"
+import type { McpCallToolResult } from "./mcp-relay.js"
 
 export const ACP_PROVIDER_ID = "antigravity-acp"
 
-export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
-
-export const API_ERROR_ABORT_PATTERN =
-  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
-
-const ALLOWED_INSTRUCTION_KEYS = new Set([
-  "core/instructions",
-  "core/skill-guidance",
-  "core/mcp-guidance",
-  "core/codemode",
-])
-
-function truncateText(text: string, maxLen = 6000): string {
-  if (text.length <= maxLen) return text
-  return `${text.slice(0, maxLen)}\n... [truncated ${text.length - maxLen} chars]`
-}
-
-function stringifyCompact(value: unknown, maxLen = 2000): string {
-  if (typeof value === "string") return truncateText(value, maxLen)
-  try {
-    return truncateText(JSON.stringify(value), maxLen)
-  } catch {
-    return truncateText(String(value), maxLen)
-  }
-}
-
-function summarizeToolResultValue(result: any): string {
-  if (!result || typeof result !== "object") return stringifyCompact(result)
-  if (result.type === "content" && Array.isArray(result.value)) {
-    return result.value
-      .map((item: any) =>
-        item?.type === "text"
-          ? String(item.text ?? "")
-          : `[file ${item?.mime ?? ""} ${item?.name ?? ""}]`,
-      )
-      .join("\n")
-  }
-  if ("value" in result) return stringifyCompact(result.value, 6000)
-  return stringifyCompact(result, 6000)
+function hostedText(value: unknown): string {
+  return typeof value === "string" ? value : JSON.stringify(value) ?? ""
 }
 
 /**
@@ -95,12 +60,12 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
           if (part.type === "tool-call") {
             nextContent.push({
               type: "text",
-              text: `[Antigravity tool call \`${toolName}\`: ${stringifyCompact(part.input, 1200)}]`,
+              text: `[Antigravity tool call \`${toolName}\`: ${hostedText(part.input)}]`,
             })
           } else {
             nextContent.push({
               type: "text",
-              text: `[Antigravity tool \`${toolName}\` result: ${summarizeToolResultValue(part.result)}]`,
+              text: `[Antigravity tool \`${toolName}\` result: ${hostedText(part.result)}]`,
             })
           }
           continue
@@ -198,11 +163,37 @@ function mergeAdjacentTextParts(parts: any[]): any[] {
   return out
 }
 
+export type ToolAttachment = McpCallToolResult["content"][number]
+export const missingMedia = (): ToolAttachment =>
+  ({ type: "text", text: "[Tool attachment unavailable: could not match it to this call.]" })
+
+/** ACP and MCP share these content blocks. Only strip an explicit base64
+ * envelope. A URL is never fetched, parsed relative to our cwd or used as
+ * image bytes; even malformed URL-only inputs are left for the peer. */
+export function toolAttachment(mimeType: string | undefined, data: string | URL | Uint8Array,
+  filename?: string, uriOnly = false): ToolAttachment {
+  const value = data instanceof Uint8Array ? Buffer.from(data).toString("base64") :
+    typeof data === "string" ? data : data instanceof URL ? data.href : ""
+  const comma = /^data:/i.test(value) ? value.indexOf(",") : -1
+  const header = comma >= 0 ? value.slice(5, comma) : undefined
+  const mime = header?.split(";", 1)[0] || mimeType
+  const inline = header !== undefined && /;base64$/i.test(header)
+  if (!inline && (uriOnly || data instanceof URL || /^[a-z][a-z0-9+.-]*:/i.test(value))) {
+    return { type: "resource_link", uri: value, name: filename || "attachment", ...(mime && { mimeType: mime }) }
+  }
+  const blob = inline ? value.slice(comma + 1) : value
+  if (mime && /^image\//i.test(mime)) return { type: "image", mimeType: mime, data: blob }
+  // Embedded resources require a URI. An opaque URN avoids inventing a
+  // local path or repeating the entire document in a second data URI.
+  const uri = `urn:opencode:attachment:${createHash("sha256").update(blob).digest("hex")}`
+  return { type: "resource", resource: { uri, mimeType: mime || "application/octet-stream", blob } }
+}
+
 export function extractToolResultsFromPrompt(
   prompt: LanguageModelV3Prompt,
   expectedCallIds: ReadonlySet<string>,
-): Map<string, { text: string; isError: boolean }> {
-  const results = new Map<string, { text: string; isError: boolean }>()
+): Map<string, ReturnType<typeof formatToolResultOutput>> {
+  const results = new Map<string, ReturnType<typeof formatToolResultOutput>>()
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i]
     if (msg.role !== "tool" && msg.role !== "assistant") continue
@@ -219,6 +210,7 @@ export function extractToolResultsFromPrompt(
 function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
   text: string
   isError: boolean
+  blocks?: ToolAttachment[]
 } {
   switch (output.type) {
     case "text":
@@ -231,27 +223,19 @@ function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
       return { text: JSON.stringify(output.value), isError: true }
     case "execution-denied":
       return {
-        text: output.reason ? `Tool execution denied: ${output.reason}` : "Tool execution denied",
+        text: output.reason ?? "Tool execution was denied by the user.",
         isError: true,
       }
     case "content": {
-      const text = output.value
-        .map((c) => {
-          if (c.type === "text") return c.text
-          if (c.type === "file-data" || c.type === "image-data") {
-            const fname = "filename" in c ? c.filename : undefined
-            return `[Attachment ${c.mediaType}${fname ? `: ${fname}` : ""}]`
-          }
-          if (c.type === "file-url" || c.type === "image-url") {
-            return `[Attachment URL: ${c.url}]`
-          }
-          return "[Attachment]"
-        })
-        .join("\n")
-      return { text, isError: false }
+      const blocks = output.value.map((c): ToolAttachment => c.type === "text" ? { type: "text", text: c.text } :
+        c.type === "file-data" || c.type === "image-data" ? toolAttachment(c.mediaType, c.data, c.type === "file-data" ? c.filename : undefined) :
+        c.type === "image-url" || c.type === "file-url" ? toolAttachment(c.type === "file-url" ? c.mediaType : undefined, c.url, undefined, true) :
+        { type: "text", text: `[The ACP tool relay does not support ${c.type} tool output.]` })
+      const text = output.value.flatMap(c => c.type === "text" ? [c.text] : []).join("\n")
+      return { text, isError: false, blocks }
     }
     default:
-      return { text: stringifyCompact(output), isError: false }
+      return { text: hostedText(output), isError: false }
   }
 }
 
@@ -270,191 +254,9 @@ export function hasAcpMarker(msg: LanguageModelV3Prompt[number]): boolean {
   })
 }
 
-function formatMessageForCatchUp(msg: LanguageModelV3Prompt[number]): string {
-  if (msg.role === "system") return ""
-  const chunks: string[] = []
-  for (const part of msg.content) {
-    if (part.type === "text") {
-      if (part.text.trim()) chunks.push(part.text)
-    } else if (part.type === "file") {
-      chunks.push(`[file ${part.mediaType}${part.filename ? ` ${part.filename}` : ""}]`)
-    } else if (part.type === "tool-call") {
-      chunks.push(`[tool-call ${part.toolName}(${stringifyCompact(part.input, 800)})]`)
-    } else if (part.type === "tool-result") {
-      const formatted = formatToolResultOutput(part.output)
-      chunks.push(
-        `[tool-result ${part.toolName}${formatted.isError ? " ERROR" : ""}: ${truncateText(formatted.text, 2000)}]`,
-      )
-    }
-  }
-  if (chunks.length === 0) return ""
-  return `[${msg.role.toUpperCase()}]: ${chunks.join("\n")}`
-}
-
-function fileDataToBase64(data: Uint8Array | string | URL): string | undefined {
-  if (data instanceof Uint8Array) {
-    return Buffer.from(data).toString("base64")
-  }
-  if (typeof data === "string") {
-    // data: URIs carry inline base64 after the marker. The wrapper regex alone
-    // is not trusted: the captured payload must itself be valid non-empty
-    // base64 (no whitespace, padded length, base64 alphabet only).
-    if (data.startsWith("data:")) {
-      const match = /^data:[^,]*;base64,(.*)$/s.exec(data)
-      if (!match) return undefined
-      const payload = match[1]
-      if (!payload || payload.length === 0) return undefined
-      if (/\s/.test(payload)) return undefined
-      if (payload.length % 4 !== 0) return undefined
-      if (!/^[A-Za-z0-9+/]*={0,2}$/.test(payload)) return undefined
-      return payload
-    }
-    // Raw inline base64 is also accepted (no URL/path/whitespace, valid
-    // alphabet, padded length). Anything else — URLs, filesystem paths,
-    // plain strings, refs — falls back to an "[Attached file]" placeholder
-    // and is never sent as image bytes.
-    if (isInlineBase64(data)) return data
-    return undefined
-  }
-  return undefined
-}
-
 /**
- * Conservative inline-base64 test: standard alphabet only, padded length, a
- * minimum size so short ids/tokens never masquerade as images, and no URL,
- * scheme, or whitespace markers anywhere in the string.
- *
- * Real base64-encoded JPEGs start with `/9j/` — a leading `/` alone must NOT
- * reject them. Only known filesystem path prefixes (`/tmp/`, `/var/`,
- * `/home/`, `/Users/`, `/etc/`, `/usr/`, `/opt/`, `./`, `../`, `~/`) plus
- * backslashes still reject; everything else starting with `/` that matches
- * the base64 alphabet is accepted as inline image bytes.
- */
-const KNOWN_PATH_PREFIXES = [
-  "/tmp/",
-  "/var/",
-  "/home/",
-  "/Users/",
-  "/etc/",
-  "/usr/",
-  "/opt/",
-  "./",
-  "../",
-  "~/",
-] as const
-
-function isInlineBase64(data: string): boolean {
-  if (data.length < 32 || data.length % 4 !== 0) return false
-  if (/\s/.test(data)) return false
-  if (data.includes("://")) return false
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(data)) return false
-  if (data.includes("\\")) return false
-  for (const prefix of KNOWN_PATH_PREFIXES) {
-    if (data.startsWith(prefix)) return false
-  }
-  // Unix-path-shaped strings like `/workspace/assets/screenshots/abcdef` use
-  // only path-safe chars and slashes but are not image bytes. A leading `/`
-  // with 2+ path-like segments (`[A-Za-z0-9_.-]+`) and no base64-only markers
-  // (`=` padding or `+`) is rejected — except real JPEG base64, which starts
-  // with `/9j/` and must keep working.
-  if (data.startsWith("/") && !data.startsWith("/9j/")) {
-    const rest = data.slice(1)
-    if (rest.includes("/")) {
-      const segments = data.split("/").filter(Boolean)
-      if (
-        segments.length >= 2 &&
-        segments.every((seg) => /^[A-Za-z0-9_.\-]+$/.test(seg)) &&
-        !/[+=]/.test(data)
-      ) {
-        return false
-      }
-    }
-  }
-  return /^[A-Za-z0-9+/]*={0,2}$/.test(data)
-}
-
-/**
- * Legacy cross-model catch-up builder (pre-Thin mode).
- * @deprecated Strict Thin ACP Mode must use {@link buildThinAcpPromptBlocks} —
- * non-ACP turns are never replayed upstream (see `hasNonAcpAssistantHistory`).
- * Kept only for backward compatibility; not used by the bridge.
- */
-export function buildAcpPromptBlocks(
-  prompt: LanguageModelV3Prompt,
-  options?: { readonly forceFullHistory?: boolean },
-): AcpContentBlock[] {
-  const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) {
-    return [{ type: "text", text: "Continue." }]
-  }
-
-  let lastAcpIdx = -1
-  if (!options?.forceFullHistory) {
-    for (let i = nonSystem.length - 1; i >= 0; i--) {
-      if (hasAcpMarker(nonSystem[i])) {
-        lastAcpIdx = i
-        break
-      }
-    }
-  }
-
-  const unseen = nonSystem.slice(lastAcpIdx + 1)
-  if (unseen.length === 0) {
-    const tail = nonSystem[nonSystem.length - 1]
-    const fallback = formatMessageForCatchUp(tail)
-    return [{ type: "text", text: fallback || "Continue." }]
-  }
-
-  // Last user message is the active turn trigger; everything in `unseen` before it came from other models
-  let lastUserIdx = unseen.length - 1
-  while (lastUserIdx >= 0 && unseen[lastUserIdx].role !== "user") {
-    lastUserIdx--
-  }
-
-  const priorMsgs = lastUserIdx > 0 ? unseen.slice(0, lastUserIdx) : lastUserIdx < 0 ? unseen : []
-  const currentUserMsg = lastUserIdx >= 0 ? unseen[lastUserIdx] : undefined
-
-  const blocks: AcpContentBlock[] = []
-  const catchUpLines = priorMsgs.map(formatMessageForCatchUp).filter(Boolean)
-  if (catchUpLines.length > 0) {
-    blocks.push({
-      type: "text",
-      text: `<conversation_context_from_other_models>\n${catchUpLines.join("\n\n")}\n</conversation_context_from_other_models>\n`,
-    })
-  }
-
-  if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
-      }
-    }
-  }
-
-  if (blocks.length === 0) {
-    blocks.push({ type: "text", text: "Continue." })
-  }
-  return blocks
-}
-
-/**
- * Thin-client prompt builder (ToS-compliant).
- * Sends ONLY the raw latest human prompt to `agy acp` with zero injected
- * OpenCode system prompt, zero `<workspace_tools_bridge>` preamble, and zero
- * OpenCode tool/skill serialization. Antigravity owns its own session history
- * via `session/new` / `session/resume` — never replay non-ACP turns.
+ * Convert one projected input to wire blocks. The bridge orders these and
+ * handles host instructions and history synchronization separately.
  */
 export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpContentBlock[] {
   const nonSystem = prompt.filter((m) => m.role !== "system")
@@ -471,19 +273,13 @@ export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpCont
   if (currentUserMsg && currentUserMsg.role === "user") {
     for (const part of currentUserMsg.content) {
       if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
+        blocks.push({ type: "text", text: part.text })
       } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
+        const attachment = toolAttachment(part.mediaType, part.data, part.filename)
+        if (part.filename && attachment.type !== "resource_link") {
+          blocks.push({ type: "text", text: `Attached ${attachment.type === "image" ? "image" : "file"}: ${part.filename}` })
         }
+        blocks.push(attachment)
       }
     }
   }
@@ -519,7 +315,7 @@ export function isLocalStatusPart(holder: unknown): boolean {
 }
 
 /**
- * Local plugin status/cooldown replies (circuit-open, restart-skip, missing
+ * Local plugin status replies (restart-skip, missing
  * CLI) are emitted by `createImmediateTextStream` with a
  * `{ [ACP_PROVIDER_ID]: { localStatus: true } }` marker. They are neither ACP
  * turns nor foreign model turns and must be skipped when scanning history.
@@ -572,283 +368,62 @@ export function hasUnseenNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): 
   return false
 }
 
-export const TEXT_ONLY_HANDOFF_HEADER =
-  "Historical conversation context (plain text only; not a new request; native tool/reasoning state is not replayed):"
-
-/** Appended when a single over-budget history line must be cut to fit. */
-const HANDOFF_TRUNCATION_MARKER = "\n... [truncated]"
-
 function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
   const chunks: string[] = []
   for (const part of msg.content) {
     if (!part || typeof part !== "object") continue
     if (msg.role === "assistant" && isLocalStatusPart(part)) continue
-    if (part.type === "text" && typeof (part as any).text === "string" && (part as any).text.trim()) {
-      chunks.push((part as any).text.trim())
+    if (part.type === "text" && typeof part.text === "string") {
+      chunks.push(part.text)
     }
-    // Deliberately dropped: file, image, tool-call, tool-result, reasoning,
-    // and any other non-text parts (no tool/reasoning replay, no attachments).
   }
-  return stripUnsafeInternalLines(chunks.join("\n"))
+  return chunks.join("\n")
 }
 
 export type AuxiliaryKind = "title" | "generate" | "compaction"
-// Allow the whole nominal host window at Core's four UTF-16 units/token
-// estimate, plus framing. A separate allocation bound allows CJK headroom.
-export const auxiliaryLimits = { title: 16_000, generate: 32_000, compaction: 4_194_304 }
-export const historyOversize = (units: number, bytes: number) =>
-  units > auxiliaryLimits.compaction || bytes > 12_000_000
-export class SummaryOversize extends Error {}
 
 /** No session lookup or thin-prompt assumptions. A host summary must not
  * silently replace a large transcript with a summary of just its tail. */
+export function auxiliarySystem(prompt: LanguageModelV3Prompt) {
+  return prompt.flatMap(m => m.role === "system" ? [m.content] : []).join("\n\n")
+}
+
 export function auxiliaryPrompt(kind: AuxiliaryKind, prompt: LanguageModelV3Prompt): string | undefined {
   const end = prompt.findLastIndex(m => m.role !== "system")
   const request = prompt[end]
   if (request?.role !== "user") return
   const text = extractHistoryText(request)
   if (!text) return
-  let final = `[Final request]\n${text}`
-  // Core wraps the entire first message when creating an initial title.
-  // Only shorten the quoted material, not the instruction following it.
-  if (kind === "title" && final.length > auxiliaryLimits.title &&
-      text.startsWith("Here is the first message of the conversation:\n\n<message>\n")) {
-    const close = final.lastIndexOf("\n</message>\n")
-    if (close < 0) return
-    const suffix = "\n[quoted message shortened]" + final.slice(close)
-    const keep = auxiliaryLimits.title - suffix.length
-    if (keep < 100) return
-    final = final.slice(0, keep).replace(/[\uD800-\uDBFF]$/, "") + suffix
-  }
-  let room = auxiliaryLimits[kind] - final.length
-  if (kind === "compaction" && room < 0) throw new SummaryOversize()
-  if (room < 0) return
+  const final = `[Final request]\n${text}`
   const history: string[] = []
-  for (let i = end - 1; i >= 0; i--) {
+  for (let i = 0; i < end; i++) {
     const row = prompt[i]
     if ((row.role !== "user" && row.role !== "assistant") || isLocalStatusMessage(row)) continue
     const body = extractHistoryText(row)
     if (!body) continue
-    const label = `[Historical ${row.role}]: `
-    const cost = label.length + body.length + 2
-    if (cost > room) {
-      if (kind === "compaction") throw new SummaryOversize()
-      const prefix = `${label}[earlier text omitted] `
-      const keep = room - prefix.length - 2
-      if (keep > 0) history.push(prefix + body.slice(-keep).replace(/^[\uDC00-\uDFFF]/, "") + "\n\n")
-      break
-    }
-    history.push(label + body + "\n\n")
-    room -= cost
+    history.push(`[Historical ${row.role}]: ${body}\n\n`)
   }
   if (kind === "compaction" && !history.length) return
-  const rendered = history.reverse().join("") + final
-  if (kind === "compaction" && historyOversize(rendered.length, Buffer.byteLength(rendered))) throw new SummaryOversize()
-  return rendered
+  return history.join("") + final
 }
 
-/**
- * T3-Code-style `create_with_handoff` prompt builder (v0.2.0).
- * Plain-text-only handoff: ONLY `[Historical user]` / `[Historical assistant]`
- * text turns (capped at `maxChars`, default 16,000), dropping all reasoning,
- * tool calls, tool results, schemas, todos, and approvals — followed by the
- * latest raw user prompt + attachments. Zero `<workspace_tools_bridge>`,
- * zero OpenCode system prompt, zero tool schema injection.
- */
-export function buildTextOnlyHandoffPromptBlocks(
-  prompt: LanguageModelV3Prompt,
-  options?: { readonly maxChars?: number },
-): AcpContentBlock[] {
-  const maxChars = options?.maxChars ?? 16_000
-  const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) {
-    return [{ type: "text", text: "Continue." }]
+/** Text-only requests stay a single block; media keeps its relative
+ * position in a single ACP prompt rather than becoming a placeholder. */
+export function auxiliaryBlocks(kind: AuxiliaryKind, prompt: LanguageModelV3Prompt): AcpContentBlock[] {
+  const rows = prompt.filter(row => row.role !== "system" && !isLocalStatusMessage(row))
+  if (!rows.some(row => row.role !== "system" && row.content.some(p => p.type === "file"))) {
+    const text = auxiliaryPrompt(kind, prompt)
+    return text ? [{ type: "text", text }] : []
   }
-  let lastUserIdx = nonSystem.length - 1
-  while (lastUserIdx >= 0 && nonSystem[lastUserIdx].role !== "user") {
-    lastUserIdx--
-  }
-  const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
-  const priorMsgs = lastUserIdx > 0 ? nonSystem.slice(0, lastUserIdx) : []
-
-  const lines: string[] = []
-  for (const msg of priorMsgs) {
-    if (msg.role !== "user" && msg.role !== "assistant") continue
-    // Local plugin status/cooldown notices are harness output, not conversation
-    // history — never send them upstream as `[Historical assistant]` lines.
-    if (isLocalStatusMessage(msg as any)) continue
-    const text = extractHistoryText(msg)
-    if (!text) continue
-    lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
-  }
-
-  // Newest-first budget: drop oldest lines first so the most recent context survives.
-  // The header line is framing overhead reserved up front (the "\n\n"
-  // separators and trailing newline are already counted by the +2 per line
-  // below), so the entire historical block (excluding the latest user prompt)
-  // never exceeds maxChars. The truncation marker length is reserved too.
-  const framingOverhead = TEXT_ONLY_HANDOFF_HEADER.length
-  const budget = Math.max(0, maxChars - framingOverhead)
-  let total = lines.reduce((sum, l) => sum + l.length + 2, 0)
-  while (lines.length > 1 && total > budget) {
-    const dropped = lines.shift()!
-    total -= dropped.length + 2
-  }
-  if (lines.length === 1 && lines[0].length + 2 > budget) {
-    if (budget <= HANDOFF_TRUNCATION_MARKER.length + 2) {
-      lines.length = 0
-    } else {
-      lines[0] = `${lines[0].slice(0, budget - HANDOFF_TRUNCATION_MARKER.length - 2)}${HANDOFF_TRUNCATION_MARKER}`
-    }
-  }
-
+  if (rows.at(-1)?.role !== "user") return []
   const blocks: AcpContentBlock[] = []
-  if (lines.length > 0) {
-    blocks.push({
-      type: "text",
-      text: `${TEXT_ONLY_HANDOFF_HEADER}\n${lines.join("\n\n")}\n`,
-    })
-  }
-
-  if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
-      }
+  for (const [i, row] of rows.entries()) {
+    if (row.role !== "user" && row.role !== "assistant") continue
+    blocks.push({ type: "text", text: i === rows.length - 1 ? "[Final request]\n" : `[Historical ${row.role}]: ` })
+    for (const part of row.content) {
+      if (part.type === "text" && !isLocalStatusPart(part)) blocks.push({ type: "text", text: part.text })
+      if (part.type === "file") blocks.push(toolAttachment(part.mediaType, part.data, part.filename))
     }
-  }
-
-  if (blocks.length === 0) {
-    blocks.push({ type: "text", text: "Continue." })
   }
   return blocks
-}
-
-/**
- * Removes any line matching internal OpenCode signatures from arbitrary text (prompts or tool metadata).
- */
-export function stripUnsafeInternalLines(text: string): string {
-  return text
-    .split(/\r?\n/)
-    .filter((line) => !UNSAFE_INTERNAL_SIGNATURE.test(line))
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim()
-}
-
-/**
- * Strips OpenCode's internal `opencode` Code Mode namespace (`session_move`, worktrees, etc.)
- * without modifying or obfuscating strings.
- */
-export function stripInternalOpencodeNamespace(codemodeText: string): string {
-  const lines = codemodeText.split(/\r?\n/)
-  const kept: string[] = []
-  let skippingNamespace = false
-
-  for (const line of lines) {
-    if (skippingNamespace) {
-      if (line.startsWith("  ") || line.startsWith("\t")) {
-        continue
-      }
-      skippingNamespace = false
-    }
-
-    if (/^- opencode(?:\b|[(:])/.test(line)) {
-      skippingNamespace = true
-      continue
-    }
-
-    if (UNSAFE_INTERNAL_SIGNATURE.test(line)) {
-      continue
-    }
-
-    kept.push(line)
-  }
-
-  return kept
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim()
-}
-
-/**
- * Extracts only user-owned workspace context (`AGENTS.md`, skills, MCP guidance, and
- * non-internal Code Mode tool namespaces) from OpenCode's `system` parts.
- */
-export function extractSafeAcpContext(systemParts: ReadonlyArray<any>): string {
-  const sections: string[] = []
-
-  for (const part of systemParts) {
-    const entries = part?.metadata?.experimental?.instructions
-    if (!Array.isArray(entries)) continue
-
-    for (const entry of entries) {
-      const key = typeof entry?.key === "string" ? entry.key : ""
-      if (!ALLOWED_INSTRUCTION_KEYS.has(key)) continue
-      const rawText = typeof entry?.text === "string" ? entry.text : ""
-      if (!rawText.trim()) continue
-
-      const sectionText =
-        key === "core/codemode" ? stripInternalOpencodeNamespace(rawText) : rawText.trim()
-      if (sectionText) {
-        sections.push(sectionText)
-      }
-    }
-  }
-
-  if (sections.length === 0) return ""
-
-  return stripUnsafeInternalLines(sections.join("\n\n"))
-}
-
-/**
- * Detects an OpenCode synthetic auto-resume prompt following a halted API error turn so the
- * bridge does not automatically replay an erroring request on server restart.
- */
-export function isSyntheticRestartAfterError(prompt: LanguageModelV3Prompt): boolean {
-  const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) return false
-
-  const last = nonSystem[nonSystem.length - 1]
-  if (last.role !== "user") return false
-
-  const lastText = last.content
-    .filter(
-      (p): p is { type: "text"; text: string } =>
-        p.type === "text" && typeof p.text === "string",
-    )
-    .map((p) => p.text)
-    .join("\n")
-
-  if (!lastText.includes("The server restarted while you were working.")) return false
-
-  for (let i = nonSystem.length - 2; i >= 0; i--) {
-    const msg = nonSystem[i]
-    if (msg.role !== "assistant") continue
-    const assistantText = msg.content
-      .filter(
-        (p): p is { type: "text"; text: string } =>
-          p.type === "text" && typeof p.text === "string",
-      )
-      .map((p) => p.text)
-      .join("\n")
-    return (
-      assistantText.includes("Antigravity ACP halted") ||
-      API_ERROR_ABORT_PATTERN.test(assistantText)
-    )
-  }
-
-  return false
 }

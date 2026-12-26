@@ -21,15 +21,14 @@ import {
 import { AcpRpc, type AcpMode, type AcpSessionState } from "./rpc.js"
 
 const ACP_PROVIDER_ID = "antigravity-acp"
-const CHECK_DELAYS_MS = [1000, 3000, 6000, 10_000, 20_000, 40_000, 60_000]
-const RESET_DETAIL = "The next prompt starts a fresh ACP session from OpenCode history and current supported attachments. Reattach old media if needed. Run /compact first for long histories."
+const RESET_DETAIL = "The next prompt starts a fresh ACP session from OpenCode history, including visible tool results and attachments. The transcript stays intact. Historical calls are not executed again. Private reasoning is excluded."
 const RESET_HELP = `Use /agy-reset after the turn finishes, or stop it first. ${RESET_DETAIL}`
 
 function activity(state?: AcpSessionState) {
   if (state?.phase === "preparing") return "Preparing"
   if (state?.phase === "waiting") {
     if (state.waitMs == null) return "Waiting"
-    return `${state.waitMs >= 20_000 ? "Slow start" : "Waiting"} · ${Math.floor(state.waitMs / 1000)}s+`
+    return `Waiting · ${Math.floor(state.waitMs / 1000)}s+`
   }
   if (state?.phase === "started" || state?.busy) return "Running"
   if (state?.starting) return "Starting…"
@@ -113,7 +112,6 @@ const css = `
   background: var(--v2-state-fg-info, #60a5fa);
   animation: agy-pulse 1.5s ease-in-out infinite;
 }
-.agy-dot[data-state="cooldown"] { background: var(--v2-state-fg-warning, #f59e0b); }
 .agy-dot[data-state="error"] { background: var(--v2-state-fg-danger, #f87171); }
 
 @keyframes agy-pulse {
@@ -129,9 +127,7 @@ const css = `
   font-size: 12.5px;
   font-weight: 530;
   color: var(--v2-text-text-base, #fafafa);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .agy-meta-chips {
@@ -178,10 +174,7 @@ const css = `
 }
 .agy-alert-body {
   min-width: 0;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .agy-sec {
@@ -259,54 +252,6 @@ const css = `
   cursor: default;
 }
 
-.agy-bridge-seg {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 3px;
-  padding: 3px;
-  border-radius: 7px;
-  background: var(--v2-background-bg-base, #161616);
-  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
-}
-
-.agy-bridge-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-block-size: 28px;
-  padding: 4px 8px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--v2-text-text-muted, #aeaeae);
-  font-family: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  line-height: 16px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease;
-}
-.agy-bridge-btn:hover:not(:disabled, [aria-pressed="true"]) {
-  background: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.06));
-  color: var(--v2-text-text-base, #fafafa);
-}
-.agy-bridge-btn[aria-pressed="true"] {
-  background: var(--v2-background-bg-layer-02, #2e2e2e);
-  color: var(--v2-text-text-base, #fafafa);
-  box-shadow: var(--v2-elevation-elements, inset 0 0 0 0.5px rgba(255, 255, 255, 0.14));
-  font-weight: 540;
-}
-.agy-bridge-btn:focus-visible {
-  outline: 2px solid var(--v2-border-border-focus, #3b82f6);
-  outline-offset: 1px;
-}
-.agy-bridge-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
 .agy-hint {
   margin: 0;
   font-size: 11.5px;
@@ -346,13 +291,6 @@ interface AcpRpcClient {
     input: { readonly sessionID: string; readonly mode: AcpMode },
     options?: RpcCallOptions,
   ): Promise<AcpSessionState>
-  setCodeMode(
-    input: {
-      readonly sessionID: string
-      readonly codeModeEnabled: boolean
-    },
-    options?: RpcCallOptions,
-  ): Promise<AcpSessionState>
   resetSession(input: { readonly sessionID: string }, options?: RpcCallOptions): Promise<AcpSessionState>
   warmSession(input: { readonly sessionID?: string }, options?: RpcCallOptions): Promise<AcpSessionState>
   reloadModels(
@@ -374,9 +312,7 @@ export default Plugin.define({
       refs: number
       dirty: boolean
       reading: boolean
-      attempt: number
-      thresholdChecked: boolean
-      lastRead: number
+      fallback: boolean
       controller: AbortController
       timer?: ReturnType<typeof setTimeout>
       off?: () => void
@@ -421,8 +357,7 @@ export default Plugin.define({
     const fetchState = (sessionID: string, directory?: string) => {
       const watch = watches.get(sessionID)
       if (!watch || watch.directory !== directory || ctx.signal.aborted || watch.dirty) return
-      watch.attempt = 0
-      watch.thresholdChecked = false
+      watch.fallback = true
       watch.dirty = true
       clearTimeout(watch.timer)
       if (!watch.reading) queueMicrotask(() => read(sessionID, watch))
@@ -433,7 +368,6 @@ export default Plugin.define({
       watch.dirty = false
       watch.reading = true
       watch.timer = undefined
-      watch.lastRead = performance.now()
       const gen = nextGen(sessionID)
       try {
         const next = await getRpc().getState({ sessionID }, {
@@ -450,18 +384,9 @@ export default Plugin.define({
         if (watches.get(sessionID) !== watch || ctx.signal.aborted) return
         const state = untrack(getSessionSignal(sessionID)[0])
         if (watch.dirty) watch.timer = setTimeout(() => read(sessionID, watch), 100)
-        else if ((!state || watch.running || activity(state)) && watch.attempt < CHECK_DELAYS_MS.length) {
-          // A missed event gets a finite recovery window. The threshold check
-          // uses one of those reads; only a server snapshot can confirm a slow start.
-          let delay = CHECK_DELAYS_MS[watch.attempt++]
-          if (!watch.thresholdChecked && state?.phase === "waiting" && state.waitMs != null && state.waitMs < 20_000) {
-            const remaining = 20_000 - state.waitMs
-            if (remaining <= delay) {
-              delay = Math.max(250, remaining)
-              watch.thresholdChecked = true
-            }
-          }
-          watch.timer = setTimeout(() => read(sessionID, watch), delay)
+        else if ((!state || watch.running || activity(state)) && watch.fallback) {
+          watch.fallback = false
+          watch.timer = setTimeout(() => read(sessionID, watch), 5_000)
         }
       }
     }
@@ -486,7 +411,7 @@ export default Plugin.define({
         if (watch) release(sessionID, watch)
         watch = {
           directory, client, running, refs: 0, reading: false, dirty: false,
-          attempt: 0, thresholdChecked: false, lastRead: performance.now(), controller: new AbortController(),
+          fallback: true, controller: new AbortController(),
         }
         watches.set(sessionID, watch)
         const rpc = getRpc()
@@ -506,10 +431,6 @@ export default Plugin.define({
       } else if (watch.running !== running) {
         watch.running = running
         fetchState(sessionID, directory)
-      } else if (!status && !watch.off && !watch.reading && !watch.timer &&
-          watch.attempt < CHECK_DELAYS_MS.length && performance.now() - watch.lastRead >= 2000) {
-        // A later show() can refresh old hosts, but never restart exhausted checks.
-        fetchState(sessionID, directory)
       }
       // Solid cleans up before rerunning show(). A synchronous rerender
       // retains the subscription without another RPC.
@@ -526,16 +447,14 @@ export default Plugin.define({
     function AcpControlsPopover(input: ComposerPillMenuProps) {
       const uid = createUniqueId()
       const [modeSaving, setModeSaving] = createSignal<AcpMode | null>(null)
-      const [codeModeSaving, setCodeModeSaving] = createSignal(false)
       const [reloading, setReloading] = createSignal(false)
       const [actionError, setActionError] = createSignal<string | null>(null)
-      const [now, setNow] = createSignal(Date.now())
 
       const sessionID = () => input.session.id
       const directory = () => input.session.directory
       const state = () => getSessionSignal(sessionID())[0]()
       const modeChangeDisabled = () =>
-        !state() || !!activity(state()) || modeSaving() !== null || codeModeSaving() ||
+        !state() || !!activity(state()) || modeSaving() !== null ||
         input.session.server?.data?.session?.status?.(sessionID()) === "running"
 
       // Refresh live status each time the popover opens or navigates to another session
@@ -545,34 +464,12 @@ export default Plugin.define({
         untrack(() => fetchState(sid, dir))
       })
 
-      // Live countdown ticker only while popover is open AND cooldown is active
-      createEffect(() => {
-        const until = state()?.cooldownUntil
-        if (!until || until <= Date.now()) return
-        setNow(Date.now())
-        const id = setInterval(() => {
-          const t = Date.now()
-          setNow(t)
-          if (t >= until) clearInterval(id)
-        }, 1000)
-        onCleanup(() => clearInterval(id))
-      })
-
       const activeMode = (): AcpMode => state()?.mode ?? "auto"
-      const codeModeEnabled = () => state()?.codeModeEnabled ?? true
       const activeModeMeta = () => MODE_OPTIONS.find((m) => m.id === activeMode()) ?? MODE_OPTIONS[0]
-
-      const cooldownSeconds = () => {
-        const until = state()?.cooldownUntil
-        if (!until) return 0
-        const rem = until - now()
-        return rem > 0 ? Math.ceil(rem / 1000) : 0
-      }
 
       const dotState = () => {
         const st = state()
         if (activity(st)) return "busy"
-        if (cooldownSeconds() > 0) return "cooldown"
         if (st?.lastError) return "error"
         if (st?.connected) return "connected"
         return "idle"
@@ -582,8 +479,6 @@ export default Plugin.define({
         const st = state()
         const active = activity(st)
         if (active) return active
-        const secs = cooldownSeconds()
-        if (secs > 0) return `Cooldown · ${secs}s`
         if (st?.lastError) return "Error"
         if (st?.connected) return "Connected"
         return "Standby"
@@ -592,25 +487,14 @@ export default Plugin.define({
       const alertInfo = (): { readonly tone: "warning" | "danger"; readonly text: string } | undefined => {
         const localErr = actionError()
         if (localErr) return { tone: "danger", text: localErr }
-        const secs = cooldownSeconds()
         const st = state()
-        if (secs > 0) {
-          return {
-            tone: "warning",
-            text: `Circuit breaker paused requests for ${secs}s after upstream API error${st?.lastError ? `: ${st.lastError}` : "."}`,
-          }
-        }
         if (st?.lastError) return { tone: "danger", text: st.lastError }
         return undefined
       }
 
       const bridgeBadgeText = () => {
-        const st = state()
-        if (!st) return "Code Mode"
-        if (st.codeModeEnabled) {
-          return st.relayedToolCount > 0 ? `Code Mode (${st.relayedToolCount})` : "Code Mode"
-        }
-        return "Pure ACP"
+        const count = state()?.relayedToolCount
+        return count ? `Code Mode (${count})` : "Code Mode"
       }
 
       const selectMode = async (mode: AcpMode) => {
@@ -627,33 +511,6 @@ export default Plugin.define({
           setActionError(fmtErr(err))
         } finally {
           setModeSaving(null)
-        }
-      }
-
-      const selectCodeMode = async (nextCodeMode: boolean) => {
-        if (modeChangeDisabled() || codeModeEnabled() === nextCodeMode) return
-        const sid = sessionID()
-        const dir = directory()
-        setActionError(null)
-        setCodeModeSaving(true)
-        const gen = nextGen(sid)
-        try {
-          const next = await getRpc().setCodeMode(
-            { sessionID: sid, codeModeEnabled: nextCodeMode },
-            buildOpts(dir),
-          )
-          updateSessionState(sid, next, gen)
-          ctx.toast.show({
-            title: "ACP mode updated",
-            description: nextCodeMode
-              ? "Code Mode MCP attached (single 'oc' server, switching reconnects with a plain-text handoff of conversation context)"
-              : "Pure ACP — 100% native agy acp, zero bridged MCPs (switching reconnects with a plain-text handoff of conversation context)",
-            variant: "success",
-          })
-        } catch (err) {
-          setActionError(fmtErr(err))
-        } finally {
-          setCodeModeSaving(false)
         }
       }
 
@@ -680,8 +537,6 @@ export default Plugin.define({
 
       const modeHeadingId = `${uid}-mode`
       const modeHintId = `${uid}-mode-hint`
-      const bridgeHeadingId = `${uid}-bridge`
-      const bridgeHintId = `${uid}-bridge-hint`
 
       return (
         <div class="agy-pop">
@@ -756,48 +611,6 @@ export default Plugin.define({
             </p>
           </div>
 
-          <div class="agy-sec">
-            <div class="agy-sec-head">
-              <span id={bridgeHeadingId} class="agy-sec-title">
-                ACP mode
-              </span>
-              <span class="agy-sec-badge">{bridgeBadgeText()}</span>
-            </div>
-            <div role="group" aria-labelledby={bridgeHeadingId} class="agy-bridge-seg">
-              <button
-                type="button"
-                class="agy-bridge-btn"
-                aria-pressed={!codeModeEnabled()}
-                aria-describedby={bridgeHintId}
-                disabled={modeChangeDisabled()}
-                onClick={() => void selectCodeMode(false)}
-              >
-                <Show when={codeModeSaving() && codeModeEnabled()}>
-                  <ctx.ui.Loader size="small" />
-                </Show>
-                <span>Pure ACP</span>
-              </button>
-              <button
-                type="button"
-                class="agy-bridge-btn"
-                aria-pressed={codeModeEnabled()}
-                aria-describedby={bridgeHintId}
-                disabled={modeChangeDisabled()}
-                onClick={() => void selectCodeMode(true)}
-              >
-                <Show when={codeModeSaving() && !codeModeEnabled()}>
-                  <ctx.ui.Loader size="small" />
-                </Show>
-                <span>+ Code Mode</span>
-              </button>
-            </div>
-            <p id={bridgeHintId} class="agy-hint">
-              {codeModeEnabled()
-                ? "Code Mode default: attaches only the single 'oc' Code Mode MCP server (zero prompt injection; switching reconnects with a plain-text handoff of conversation context)."
-                : "Pure ACP opt-out: mcpServers [], zero bridged MCPs, 100% native agy acp (switching reconnects with a plain-text handoff of conversation context)."}
-            </p>
-          </div>
-
           <div class="agy-actions">
             <ctx.ui.Button
               size="small"
@@ -833,17 +646,12 @@ export default Plugin.define({
 
         const state = readState()
         const activeMode: AcpMode = state?.mode ?? "auto"
-        const cooldownActive = Boolean(state?.cooldownUntil && state.cooldownUntil > Date.now())
 
         let label = `ACP · ${MODE_LABELS[activeMode]}`
         let tone: ComposerPillTone | undefined
         const active = activity(state)
         if (active) {
           label = `ACP · ${active}`
-          if (state?.phase === "waiting" && (state.waitMs ?? 0) >= 20_000) tone = "warning"
-        } else if (cooldownActive) {
-          label = "ACP · Cooldown"
-          tone = "warning"
         } else if (state?.lastError) {
           label = `ACP · ${MODE_LABELS[activeMode]} · Error`
           tone = "danger"
@@ -888,7 +696,7 @@ export default Plugin.define({
           }
           // Capture the generation BEFORE the reset RPC: only this reset may
           // install its result, so a late reset response cannot overwrite a
-          // newer setCodeMode update that landed mid-flight.
+          // newer mode update that landed mid-flight.
           const gen = nextGen(target.sessionID)
           try {
             const next = await getRpc().resetSession(

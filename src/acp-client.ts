@@ -3,9 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { performance as monotonicPerformance } from "node:perf_hooks"
-import { StringDecoder } from "node:string_decoder"
 import { findConfigOption, markConfigReceipt, selectValues } from "./acp-config.js"
-import { fingerprint, type Boundary } from "./history-sync.js"
 import { AUXILIARY_PROFILE_ID, HARNESS_PROFILE_ID, leaseAuxiliaryProfile, leaseHarnessProfile } from "./harness-profile.js"
 
 const protocolMessages = {
@@ -43,9 +41,6 @@ function safeRpcMessage(code: number, message: string, data: ReturnType<typeof b
   // Echoed text must not turn a structured pool failure into a global one.
   if (data?.code === 403 || data?.status === "PERMISSION_DENIED") return "ACP permission denied (code 403)"
   if (data?.code === 429 || data?.status === "RESOURCE_EXHAUSTED") return "ACP quota exhausted (code 429)"
-  if (/\(code 403\)|PERMISSION_DENIED/i.test(message)) return "ACP permission denied (code 403)"
-  if (/RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)/i.test(message)) return "ACP quota exhausted (code 429)"
-  if (/API error \(attempt \d+\)/i.test(message)) return "ACP API error (attempt 1)"
   // Keep refusals ineligible for generic approval-mode reconciliation.
   if (code === -32603 && /auth|denied|denial|forbidden|permission|quota|rate.?limit|cancel|refus|user.*reject|reject.*user|401|403|429/i.test(message)) {
     return "ACP request refused"
@@ -60,12 +55,16 @@ function safeRpcMessage(code: number, message: string, data: ReturnType<typeof b
 }
 
 function breakerData(data: unknown, code: number) {
-  const result: { status?: string; code?: number } = {}
+  const result: { status?: string; code?: number; retryAfterMs?: number } = {}
   if (code === 429 || code === 403) result.code = code
   if (!record(data)) return result.code ? result : undefined
   if (data.status === "RESOURCE_EXHAUSTED" || data.status === "PERMISSION_DENIED") result.status = data.status
   if (data.code === 403 || (data.code === 429 && code !== 403)) result.code = data.code
-  return result
+  if ((result.code || result.status) && typeof data.retryAfterMs === "number" &&
+      Number.isSafeInteger(data.retryAfterMs) && data.retryAfterMs > 0) {
+    result.retryAfterMs = data.retryAfterMs
+  }
+  return result.code || result.status ? result : undefined
 }
 
 export class AgyNotFoundError extends Error {
@@ -211,6 +210,8 @@ export type AcpPermissionOutcome =
 export type AcpContentBlock =
   | { readonly type: "text"; readonly text: string }
   | { readonly type: "image"; readonly data: string; readonly mimeType: string }
+  | { readonly type: "resource_link"; readonly uri: string; readonly name: string; readonly mimeType?: string }
+  | { readonly type: "resource"; readonly resource: { readonly uri: string; readonly mimeType: string; readonly blob: string } }
 
 export interface AcpSessionUpdate {
   readonly sessionUpdate: string
@@ -475,7 +476,10 @@ export function resolveAcpModelTarget(
 
 export interface AcpProcessOptions {
   readonly cwd: string
+  /** Supply the original budget if setup needs a replacement process. */
+  readonly startupBudget?: AcpStartupBudget
   readonly auxiliary?: boolean
+  readonly auxiliaryContext?: string
   readonly harness?: boolean
   readonly harnessContext?: string
   readonly binaryPath?: string
@@ -493,6 +497,7 @@ export interface AcpProcessOptions {
 
 interface PendingRpc {
   readonly method: string
+  readonly budget?: AcpStartupBudget
   readonly sessionId?: string
   cancelled?: boolean
   readonly resolve: (value: any) => void
@@ -582,9 +587,6 @@ function rejectBeforeWrite(err: unknown, onWrite?: (written: Promise<void>) => v
   return Promise.reject(err)
 }
 
-const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024
-
-const MAX_STDERR_LINES = 200
 
 export type AcpAuthMethodId =
   | "oauth-personal"
@@ -686,6 +688,33 @@ type PromptTimingIntent = { readonly sessionId: string; id?: number }
 
 const monotonicNow = (): number => monotonicPerformance.now()
 
+const DEFAULT_STARTUP_MS = 60_000
+
+/** One monotonic deadline, including time between RPCs and any fallback. */
+export class AcpStartupBudget {
+  private deadline: number
+  constructor(ms = Number(process.env.ANTIGRAVITY_ACP_STARTUP_TIMEOUT_MS)) {
+    this.deadline = monotonicNow() + (
+      Number.isInteger(ms) && ms > 0 && ms <= 2_147_483_647 ? ms : DEFAULT_STARTUP_MS
+    )
+  }
+
+  remainingMs(): number {
+    return Math.max(0, Math.ceil(this.deadline - monotonicNow()))
+  }
+
+  /** Forking history is not process startup. Resume the same allowance afterwards. */
+  async duringFork<T>(fork: () => Promise<T>): Promise<T> {
+    const start = monotonicNow()
+    try { return await fork() }
+    finally { this.deadline += monotonicNow() - start }
+  }
+}
+
+function startupTimeout(method: string): Error {
+  return Object.assign(new Error(`ACP startup timed out during ${method}`), { acpTimeout: true })
+}
+
 function oneShotPermissionIds(params: any): Set<string> | undefined {
   if (!record(params?.toolCall) || !nonblank(params.toolCall.toolCallId) ||
       !Array.isArray(params.options) || !params.options.length) return
@@ -770,9 +799,8 @@ export class AcpProcess {
   private interactions = new Map<string | number, { sessionId: string; cancel: () => void }>()
   private capabilities?: { http: boolean; images: boolean; resume: boolean; close: boolean; fork: boolean }
   private authMethodIds?: Set<string>
-  private replay?: { id: string; observe: (update: AcpSessionUpdate) => void }
-  get supportsVerifiedFork(): boolean {
-    return !this.options.auxiliary && this.capabilities?.fork === true && this.supportsClose
+  get supportsFork(): boolean {
+    return !this.options.auxiliary && this.capabilities?.fork === true
   }
   private sentPrivateParams: boolean
 
@@ -780,10 +808,10 @@ export class AcpProcess {
   get supportsImages(): boolean { return this.capabilities?.images === true }
   get supportsResume(): boolean { return this.capabilities?.resume === true }
   get supportsClose(): boolean { return this.capabilities?.close === true }
-  private buffer = ""
-  private decoder = new StringDecoder("utf8")
-  private stderrDecoder = new StringDecoder("utf8")
-  private stderrLines: string[] = []
+  private frame = Buffer.alloc(0)
+  private frameBytes = 0
+  private startup?: AcpStartupBudget
+  private forking = false
   private closeError?: Error
   private exited = false
   private exitNotified = false
@@ -808,7 +836,7 @@ export class AcpProcess {
       if (options.harness || options.harnessContext || options.extraDirs?.length || options.dangerouslySkipPermissions) {
         throw new AcpProtocolError()
       }
-      this.harness = leaseAuxiliaryProfile(options.cwd)
+      this.harness = leaseAuxiliaryProfile(options.cwd, options.auxiliaryContext)
       args.push("--agent", AUXILIARY_PROFILE_ID, "--add-dir", this.harness.directory)
     } else if (options.harness === true) {
       this.harness = leaseHarnessProfile(options.cwd, options.harnessContext)
@@ -820,6 +848,7 @@ export class AcpProcess {
       }
     }
 
+    this.startup = options.startupBudget ?? new AcpStartupBudget()
     try {
       this.proc = child ?? (spawn(binary, args, buildAgySpawnOptions(options)) as ChildProcessWithoutNullStreams)
     } catch (err) {
@@ -835,35 +864,11 @@ export class AcpProcess {
     this.proc.stdout.on("close", () => this.transportLost("stdout_close"))
     this.proc.stderr.on("error", () => {})
 
-    this.proc.stdout.on("data", (chunk: Buffer) => {
-      if (this.closeError) return
-      this.buffer += this.decoder.write(chunk)
-      if (this.buffer.length > MAX_STDOUT_BUFFER_BYTES) {
-        this.buffer = ""
-        void this.retire(
-          new Error(
-            `ACP stdout buffer overflow: exceeded ${MAX_STDOUT_BUFFER_BYTES} bytes; agy output too large, killing process`,
-          ),
-        )
-        return
-      }
-      let nl: number
-      while (!this.closeError && (nl = this.buffer.indexOf("\n")) !== -1) {
-        const line = this.buffer.slice(0, nl).trim()
-        this.buffer = this.buffer.slice(nl + 1)
-        if (line.length > 0) this.handleLine(line)
-      }
-    })
+    this.proc.stdout.on("data", (chunk: Buffer) => this.readFrames(chunk))
 
-    this.proc.stderr.on("data", (chunk: Buffer) => {
-      if (options.auxiliary || (this.harness && options.harnessContext)) return
-      const text = this.stderrDecoder.write(chunk)
-      for (const line of text.split(/\r?\n/)) {
-        if (!line.trim()) continue
-        this.stderrLines.push(line)
-        if (this.stderrLines.length > MAX_STDERR_LINES) this.stderrLines.shift()
-      }
-    })
+    // Stderr is private, unstructured and potentially unbounded. Drain it
+    // without retaining a second transcript or classifying model prose.
+    this.proc.stderr.resume()
 
     this.proc.on("error", (err) => {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
@@ -900,8 +905,7 @@ export class AcpProcess {
       this.close(new AcpTransportClosedError("process_exit"))
       this.destroyStreams()
     }
-    const tail = this.stderrLines.join("\n")
-    queueMicrotask(() => this.options.onExit?.(code, signal, tail))
+    queueMicrotask(() => this.options.onExit?.(code, signal, ""))
   }
 
   private transportLost(reason: AcpTransportClosedError["reason"]): void {
@@ -964,17 +968,47 @@ export class AcpProcess {
     }
   }
 
+  private readFrames(chunk: Buffer): void {
+    // LF cannot occur inside a UTF-8 code point. Decode only completed records,
+    // and copy fragments so a short tail never pins a large input chunk.
+    for (let start = 0; !this.closeError && start < chunk.length;) {
+      const nl = chunk.indexOf(10, start)
+      const end = nl < 0 ? chunk.length : nl
+      const size = this.frameBytes + end - start
+      let line: string
+      if (nl >= 0 && !this.frameBytes) {
+        line = chunk.toString("utf8", start, end)
+      } else {
+        if (size > this.frame.length) {
+          const capacity = Math.max(size, 4096, this.frame.length * 2)
+          const next = Buffer.allocUnsafe(capacity)
+          this.frame.copy(next, 0, 0, this.frameBytes)
+          this.frame = next
+        }
+        chunk.copy(this.frame, this.frameBytes, start, end)
+        this.frameBytes = size
+        if (nl < 0) return
+        line = this.frame.toString("utf8", 0, size)
+        this.frameBytes = 0
+        if (this.frame.length > 64 * 1024) this.frame = Buffer.alloc(0)
+      }
+      start = nl + 1
+      if (line.trim()) this.handleLine(line)
+    }
+  }
+
   private close(err: Error): void {
     if (this.closeError) return
     this.closeError = err
     this.harness?.release()
     // A complete final JSON reply or session/update may be missing only the newline.
-    if (err instanceof AcpTransportClosedError && this.buffer.trim()) {
+    if (err instanceof AcpTransportClosedError && this.frameBytes) {
       try {
-        this.handleLine(this.buffer, true)
+        this.handleLine(this.frame.toString("utf8", 0, this.frameBytes), true)
       } catch {}
     }
-    this.buffer = ""
+    this.frameBytes = 0
+    this.frame = Buffer.alloc(0)
     this.interactions.clear()
     for (const [id, entry] of this.pending) {
       if (entry.timer) clearTimeout(entry.timer)
@@ -1011,6 +1045,12 @@ export class AcpProcess {
         } catch {}
       }
       this.finishRequest(msg.id, entry)
+      // A busy event loop may dispatch a late reply before the timer, even
+      // a resume "not found" that would otherwise authorize a fresh session.
+      if (entry.budget?.remainingMs() === 0) {
+        entry.reject(startupTimeout(entry.method))
+        return
+      }
       const invalid = msg.jsonrpc !== "2.0" || "method" in msg || "params" in msg ||
         ("result" in msg) === ("error" in msg) ||
         ("error" in msg && (!record(msg.error) || !Number.isSafeInteger(msg.error.code) ||
@@ -1034,7 +1074,9 @@ export class AcpProcess {
             ? new AcpProtocolError("auth") : new Error("Unsupported ACP method")
           entry.reject(Object.assign(err, details))
         } else {
-          const summary = this.sentPrivateParams || entry.method === "session/resume"
+          const summary = code === -32602 && entry.method === "session/prompt"
+            ? "agy rejected the ACP prompt or its attachments: invalid parameters"
+            : this.sentPrivateParams || entry.method === "session/resume"
             ? safeRpcMessage(code, message, details.acpData) : message
           const suffix = acpCode === undefined ? "" : ` (ACP code ${acpCode})`
           entry.reject(Object.assign(new Error(summary + suffix), details))
@@ -1058,7 +1100,6 @@ export class AcpProcess {
         record(msg.params.update) && nonblank(msg.params.update.sessionUpdate)) {
       const sid = msg.params.sessionId
       const update = msg.params.update as AcpSessionUpdate
-      if (this.replay?.id === sid) return this.replay.observe(update)
       if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
         markConfigReceipt(update.configOptions)
       }
@@ -1085,7 +1126,7 @@ export class AcpProcess {
         images: caps?.promptCapabilities?.image === true,
         resume: record(caps?.sessionCapabilities?.resume),
         close: record(caps?.sessionCapabilities?.close),
-        fork: caps?.loadSession === true && record(caps?.sessionCapabilities?.fork),
+        fork: record(caps?.sessionCapabilities?.fork),
       }
     } else if (entry.method === "authenticate") {
       if (!record(result)) return new AcpProtocolError("auth")
@@ -1301,6 +1342,7 @@ export class AcpProcess {
     timeoutMs?: number,
     signal?: AbortSignal,
     onWrite?: (written: Promise<void>) => void,
+    budget?: AcpStartupBudget,
   ): Promise<T> {
     if (this.isClosed) {
       return rejectBeforeWrite(this.closeError ?? new AcpTransportClosedError("process_exit"), onWrite)
@@ -1357,7 +1399,7 @@ export class AcpProcess {
               reject(err)
             }, timeoutMs)
           : undefined
-      const entry = { method, sessionId, resolve, reject, timer, signal, onAbort }
+      const entry = { method, sessionId, resolve, reject, timer, signal, onAbort, budget }
       this.pending.set(id, entry)
       if (signal) {
         try {
@@ -1386,9 +1428,24 @@ export class AcpProcess {
     this.write({ jsonrpc: "2.0", method, params })
   }
 
+  /** Warm sessions can sit idle indefinitely before their first prompt. */
+  finishStartup(): void {
+    this.startup = undefined
+  }
+
+  private setupRequest<T = any>(method: string, params: unknown, safetyMs = DEFAULT_STARTUP_MS): Promise<T> {
+    const budget = this.startup
+    if (!budget || this.isClosed) return this.request<T>(method, params, safetyMs)
+    const remaining = budget.remainingMs()
+    // Never pass zero (unlimited), or wrap the original RPC promise: its
+    // reactions must run before onExit when a child replies then exits.
+    if (!remaining) return Promise.reject(startupTimeout(method))
+    return this.request<T>(method, params, remaining, undefined, undefined, budget)
+  }
+
   initialize(): Promise<any> {
     const startedAt = this.timingEnabled ? monotonicNow() : 0
-    const pending = this.request(
+    const pending = this.setupRequest(
       "initialize",
       {
         protocolVersion: 1,
@@ -1397,7 +1454,6 @@ export class AcpProcess {
         clientCapabilities: this.options.auxiliary ? {} : { elicitation: { form: {} } },
         clientInfo: { name: "acp-bridge", version: "0.2.2" },
       },
-      15_000,
     )
     return this.observe(pending, () => this.reportTiming("initialize", startedAt))
   }
@@ -1430,63 +1486,22 @@ export class AcpProcess {
     const payload = this.sessionPayload(params.cwd, params.mcpServers)
     if (!payload) return Promise.reject(new AcpProtocolError())
     const startedAt = this.timingEnabled ? monotonicNow() : 0
-    const pending = this.request("session/new", payload, 30_000)
+    const pending = this.setupRequest("session/new", payload)
     return this.observe(pending, () => this.reportTiming("session/new", startedAt))
   }
 
-  /** A fork is immediately active but doesn't replay. Reopen it with
-   * session/load, suppressing all replay from the live output path, and
-   * verify the entire copied text prefix before accepting the new ID.
-   * Never trust the point hint alone: older peers can copy the full tail. */
-  async verifiedFork(source: string, cwd: string, servers: readonly AcpMcpServerHttp[], proof: readonly Boundary[]) {
+  /** The fork reply is the new active session. Attach oc on that RPC, not
+   * by closing and loading the branch a second time to inspect its text. */
+  async forkSession(source: string, cwd: string, servers: readonly AcpMcpServerHttp[], messageId: string, signal?: AbortSignal) {
     const session = this.sessionPayload(cwd, servers)
-    const messageId = proof.at(-1)?.messageId
-    if (!session || !this.supportsVerifiedFork || !messageId || this.replay) return
-    const fork = await this.request<{ sessionId: string }>("session/fork", {
-      sessionId: source, cwd, mcpServers: [], _meta: { jetbrains: { air: { fork: { messageId } } } },
-    }, 20_000)
-    const id = fork.sessionId
-    if (!nonblank(id) || id === source) throw new AcpProtocolError()
-    const turns: Boundary[] = []
-    let input = "", output = "", last = "", invalid = false
-    const flush = () => {
-      if (!input && !output) return
-      if (!input || !output || !last) invalid = true
-      turns.push({ input: fingerprint(input), output: fingerprint(output), messageId: last })
-      input = output = last = ""
-    }
-    const observe = (update: AcpSessionUpdate) => {
-      if (invalid) return
-      const kind = update.sessionUpdate
-      if (kind === "user_message_chunk" || kind === "agent_message_chunk") {
-        const part: unknown = update.content
-        if (!record(part) || part.type !== "text" || typeof part.text !== "string") return void (invalid = true)
-        if (kind === "user_message_chunk") {
-          if (output) flush()
-          input += part.text
-        } else {
-          output += part.text
-          if (nonblank(update.messageId)) last = update.messageId
-        }
-        if (input.length + output.length > 1_000_000 || turns.length >= proof.length) invalid = true
-      } else if (!["agent_thought_chunk", "usage_update", "available_commands_update", "session_info_update",
-        "current_mode_update", "config_option_update"].includes(kind)) invalid = true
-    }
-    let adopted = false
-    try {
-      await this.closeSession(id)
-      this.replay = { id, observe }
-      const loaded = await this.request<Record<string, unknown>>("session/load", { ...session, sessionId: id }, 30_000)
-      flush()
-      if (!invalid && turns.length === proof.length &&
-          turns.every((t, i) => t.input === proof[i].input && t.output === proof[i].output)) {
-        adopted = true
-        return { session: { ...loaded, sessionId: id }, turns }
-      }
-    } finally {
-      this.replay = undefined
-      if (!adopted) await this.closeSession(id).catch(() => {})
-    }
+    if (!session || !this.supportsFork || !messageId || this.forking) return
+    const fork = () => this.request<{ sessionId: string }>("session/fork", {
+      ...session, sessionId: source,
+      _meta: { ...session._meta, jetbrains: { air: { fork: { messageId } } } },
+    }, undefined, signal)
+    this.forking = true
+    try { return await (this.startup ? this.startup.duringFork(fork) : fork()) }
+    finally { this.forking = false }
   }
 
   resumeSession(params: {
@@ -1501,23 +1516,23 @@ export class AcpProcess {
     if (!session) return Promise.reject(new AcpProtocolError())
     const payload = { sessionId: params.sessionId, ...session }
     const startedAt = this.timingEnabled ? monotonicNow() : 0
-    const pending = this.request("session/resume", payload, 20_000)
+    const pending = this.setupRequest("session/resume", payload)
     return this.observe(pending, () => this.reportTiming("session/resume", startedAt))
   }
 
   setModel(sessionId: string, modelId: string): Promise<any> {
     if (!nonblank(sessionId)) return Promise.reject(new AcpProtocolError())
-    return this.request("session/set_model", { sessionId, modelId }, 10_000)
+    return this.setupRequest("session/set_model", { sessionId, modelId })
   }
 
   setMode(sessionId: string, modeId: string): Promise<any> {
     if (!nonblank(sessionId)) return Promise.reject(new AcpProtocolError())
-    return this.request("session/set_mode", { sessionId, modeId }, 10_000)
+    return this.setupRequest("session/set_mode", { sessionId, modeId })
   }
 
   setConfigOption(sessionId: string, configId: string, value: string): Promise<any> {
     if (!nonblank(sessionId)) return Promise.reject(new AcpProtocolError())
-    return this.request("session/set_config_option", { sessionId, configId, value }, 10_000)
+    return this.setupRequest("session/set_config_option", { sessionId, configId, value })
   }
 
   /**
@@ -1547,7 +1562,7 @@ export class AcpProcess {
       payload._meta = { apiKey: params.apiKey }
     }
     const startedAt = this.timingEnabled ? monotonicNow() : 0
-    const pending = this.request("authenticate", payload, 10_000)
+    const pending = this.setupRequest("authenticate", payload)
     return this.observe(pending, () => this.reportTiming("authenticate", startedAt))
   }
 
@@ -1562,10 +1577,10 @@ export class AcpProcess {
   ): Promise<AcpPromptResult> {
     const onWrite = options?.onWrite
     if (!nonblank(sessionId) || !Array.isArray(prompt)) return rejectBeforeWrite(new AcpProtocolError(), onWrite)
-    if (this.options.auxiliary && prompt.some(block => block.type !== "text")) return rejectBeforeWrite(new AcpProtocolError(), onWrite)
     if (!this.supportsImages && prompt.some((block) => block?.type === "image")) {
       return rejectBeforeWrite(new AcpProtocolError("image"), onWrite)
     }
+    this.finishStartup()
     const params = { sessionId, prompt }
     const intent: PromptTimingIntent | undefined = this.timingEnabled ? { sessionId } : undefined
     if (intent) this.promptTimingIntents.set(params, intent)
@@ -1636,7 +1651,7 @@ export class AcpProcess {
       const timer = setTimeout(() => {
         this.signalProcess("SIGKILL")
         done()
-      }, graceful ? 1_500 : 500)
+      }, 1_000)
       timer.unref?.()
       this.proc.once("exit", done)
       this.proc.once("close", done)
@@ -1654,7 +1669,7 @@ export async function discoverAcpModels(
   cwd: string,
   options?: { readonly binaryPath?: string },
 ): Promise<readonly AcpDiscoveredModel[]> {
-  const proc = new AcpProcess({ cwd, binaryPath: options?.binaryPath })
+  const proc = new AcpProcess({ cwd, binaryPath: options?.binaryPath, startupBudget: new AcpStartupBudget(30_000) })
   try {
     await proc.initialize()
     const sess = await proc.newSession({ cwd, mcpServers: [] })

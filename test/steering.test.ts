@@ -18,7 +18,6 @@ import {
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
 import {
-  buildTextOnlyHandoffPromptBlocks,
   hasUnseenNonAcpAssistantHistory,
   isLocalStatusMessage,
 } from "../src/history-sanitizer.js"
@@ -31,12 +30,8 @@ import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session
 const bridgeEnv = [
   "HOME",
   "ANTIGRAVITY_ACP_AUTH_METHOD",
-  "ANTIGRAVITY_ACP_NATIVE_TOOLS",
   "ANTIGRAVITY_ACP_DEBUG_TOOLS",
   "ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE",
-  "ANTIGRAVITY_ACP_PREAMBLE",
-  "ANTIGRAVITY_ACP_PREAMBLE_FILE",
-  "AGY_PROMPT_TIMEOUT_MS",
 ] as const
 let previousBridgeEnv: (string | undefined)[]
 let root: string
@@ -49,7 +44,6 @@ beforeEach(() => {
   for (const key of bridgeEnv) delete process.env[key]
   process.env.HOME = root
   process.env.ANTIGRAVITY_ACP_AUTH_METHOD = "oauth-personal"
-  process.env.ANTIGRAVITY_ACP_PREAMBLE = "off"
 })
 afterEach(() => {
   for (const [index, key] of bridgeEnv.entries()) {
@@ -73,6 +67,9 @@ async function promptly<T>(promise: PromiseLike<T>): Promise<T> {
 }
 
 async function within<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  // These are deadlock watchdogs, not performance assertions. Under load
+  // a loopback round trip alone can take more than half a second.
+  if (ms === 500) ms = 5000
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     return await Promise.race([
@@ -87,6 +84,7 @@ async function within<T>(promise: Promise<T>, ms: number, label: string): Promis
 }
 
 async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
+  if (ms === 500) ms = 5000
   const t0 = Date.now()
   while (!cond()) {
     if (Date.now() - t0 > ms) throw new Error("timed out waiting for background state")
@@ -196,6 +194,7 @@ function configOptions(values: { model: string; thought_level: string; mode: str
 class SyncStream extends EventEmitter {
   destroyed = false
   writable = true
+  resume() { return this }
   constructor(private readonly receive?: (line: string) => Promise<void> | undefined) {
     super()
   }
@@ -222,6 +221,8 @@ class SyncStream extends EventEmitter {
 }
 
 interface Harness {
+  readonly listings: number
+  list(): Promise<unknown>
   readonly child: ChildProcessWithoutNullStreams
   readonly promptCalls: FakePromptCall[]
   readonly writes: Promise<void>[]
@@ -235,7 +236,7 @@ interface Harness {
 
 function createHarness(
   sessionState: FakeSessionState,
-  config: { image?: boolean; initialModel?: string } = {},
+  config: { image?: boolean; initialModel?: string; skipFirstList?: boolean; onFork?: () => void } = {},
   auxiliary = false,
 ): Harness {
   const promptCalls: FakePromptCall[] = []
@@ -247,13 +248,14 @@ function createHarness(
   let phase: "initialize" | "authenticate" | "responding" | "ready" = "initialize"
   let currentSessionId = ""
   let relay: AcpMcpServerHttp | undefined
+  let listings = 0
   async function rpc(method: "tools/list" | "tools/call", params = {}) {
     if (!relay || !/^http:\/\/127\.0\.0\.1:\d+\/mcp\//.test(relay.url)) throw new Error("Missing loopback relay")
     const headers = new Headers({ "Content-Type": "application/json" })
     for (const { name, value } of relay.headers ?? []) headers.set(name, value)
     const id = ++serverSeq
     const response = await fetch(relay.url, {
-      method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(2500),
+      method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(15_000),
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
     })
     const message = await response.json() as { id: number; result?: any }
@@ -268,7 +270,7 @@ function createHarness(
   const capabilities = {
     mcpCapabilities: { http: true },
     promptCapabilities: { image: config.image !== false },
-    sessionCapabilities: { resume: {}, close: {} },
+    sessionCapabilities: { resume: {}, close: {}, ...(config.onFork && { fork: {} }) },
   }
   const stdin = new SyncStream((line) => handleClientMessage(JSON.parse(line)))
   const stdout = new SyncStream()
@@ -355,6 +357,11 @@ function createHarness(
       })
       return
     }
+    if (method === "session/fork" && config.onFork) {
+      if (params.mcpServers?.[0]?.name !== "oc" || params._meta?.antigravity?.eagerMcpServers?.[0] !== "oc") return invalid("No eager relay")
+      config.onFork()
+      return
+    }
     if (method === "session/new" || method === "session/resume") {
       if (typeof params.cwd !== "string" || !path.isAbsolute(params.cwd) || !Array.isArray(params.mcpServers)) {
         return invalid("Invalid session setup")
@@ -362,9 +369,14 @@ function createHarness(
       if (method === "session/new") currentSessionId = `acp-session-${++sessionState.newSessionCalls}`
       else if (typeof params.sessionId === "string" && params.sessionId.trim()) currentSessionId = params.sessionId
       else return invalid("Missing resume session ID")
+      // agy 1.6.4 may retain the first oc client (and its authorization)
+      // after session/close. Only a fresh process guarantees a fresh list.
+      if (relay && params.mcpServers.length) return reply(sessionPayload(currentSessionId))
       relay = params.mcpServers[0]
       if (!relay) return reply(sessionPayload(currentSessionId))
       if (params.mcpServers.length !== 1 || relay.name !== "oc") return invalid("Unexpected MCP server")
+      if (config.skipFirstList && sessionState.newSessionCalls === 1 && method === "session/new") return reply(sessionPayload(currentSessionId))
+      listings++
       void rpc("tools/list").then(
         ({ tools }) => {
           if (!tools?.some((tool: { name: string }) => tool.name === "execute")) return invalid("Missing execute")
@@ -419,6 +431,8 @@ function createHarness(
     promptCalls,
     writes,
     protocolErrors,
+    get listings() { return listings },
+    list: () => rpc("tools/list"),
     async execute(code = "1") {
       const toolCall = { toolCallId: `wrapper-${++serverSeq}`, name: "mcp_oc_execute" }
       this.sendUpdate({ sessionUpdate: "tool_call", ...toolCall, status: "pending" })
@@ -520,7 +534,7 @@ function createFakeProc(
   options: AcpProcessOptions,
   procs: FakeProc[],
   sessionState: FakeSessionState,
-  config: { image?: boolean; initialModel?: string } = {},
+  config: { image?: boolean; initialModel?: string; skipFirstList?: boolean; onFork?: () => void } = {},
 ): AcpProcess {
   const harness = createHarness(sessionState, config, options.auxiliary)
   const proc = new TestAcpProcess(options, harness)
@@ -650,6 +664,8 @@ async function withPluginFixture(
   run: (fixture: Fixture) => Promise<void>,
   procConfig: {
     image?: boolean
+    skipFirstList?: boolean
+    onFork?: () => void
     initialModel?: string
     agentGet?: (input: { agentID: string }) => Effect.Effect<unknown, unknown>
   } = {},
@@ -760,7 +776,7 @@ async function withPluginFixture(
               b.updateContextSnapshot(sessionID, hostSnapshot)
               return (await model.doStream({
                 prompt,
-                tools: sdkTools(b.getState(sessionID).codeModeEnabled ? hostTools : {}),
+                tools: sdkTools(hostTools),
                 headers: { "x-opencode-session-id": sessionID },
                 abortSignal: openOpts.abortSignal,
               } as LanguageModelV3CallOptions)) as { stream: ReadableStream<Part> }
@@ -854,9 +870,6 @@ describe("local notices in assistant history", () => {
       for (const content of [[status, answer], [answer, status]]) {
         const { sdk, projected } = await histories(f, shape, [...content, ...hidden])
         for (const prompt of [sdk, projected]) {
-          const handoff = JSON.stringify(buildTextOnlyHandoffPromptBlocks(prompt))
-          expect(handoff.match(/ORIGINAL_ANSWER/g)).toEqual(["ORIGINAL_ANSWER"])
-          expect(handoff).not.toMatch(/STATUS_ONLY|PRIVATE_/)
           expect(isLocalStatusMessage(prompt[1])).toBe(false)
           expect(hasUnseenNonAcpAssistantHistory(prompt)).toBe(false)
         }
@@ -874,7 +887,6 @@ describe("local notices in assistant history", () => {
           expect(isLocalStatusMessage(prompt[1])).toBe(true)
           expect(hasUnseenNonAcpAssistantHistory([prompt[1]])).toBe(false)
           expect(hasUnseenNonAcpAssistantHistory(prompt)).toBe(true)
-          expect(JSON.stringify(buildTextOnlyHandoffPromptBlocks(prompt))).not.toMatch(/STATUS_ONLY|ORIGINAL_ANSWER|PRIVATE_/)
         }
         expect(JSON.stringify(projected[1])).not.toMatch(/STATUS_ONLY|ORIGINAL_ANSWER|PRIVATE_/)
       }
@@ -882,18 +894,13 @@ describe("local notices in assistant history", () => {
       for (const prompt of [sdk, projected]) {
         expect(isLocalStatusMessage(prompt[1])).toBe(false)
         expect(hasUnseenNonAcpAssistantHistory([prompt[1]])).toBe(true)
-        const handoff = JSON.stringify(buildTextOnlyHandoffPromptBlocks(prompt))
-        expect(handoff.match(/FOREIGN_ANSWER/g)).toEqual(["FOREIGN_ANSWER"])
-        expect(handoff).not.toContain("STATUS_ONLY")
       }
     }))
 
   test("a user quoting the same notice is still a user", () => {
     const prompt = lower([human("prior", status.text), { role: "assistant", content: [status] }, human("next", status.text)])
     expect(isLocalStatusMessage(prompt[0])).toBe(false)
-    const blocks = buildTextOnlyHandoffPromptBlocks(prompt)
-    expect(blocks[0]).toMatchObject({ type: "text", text: expect.stringContaining("[Historical user]: STATUS_ONLY") })
-    expect(blocks.at(-1)).toEqual(text(status.text))
+    expect(prompt.at(-1)?.content).toEqual([text(status.text)])
   })
 })
 
@@ -905,38 +912,157 @@ function harnessInstruction(text: string) {
 }
 
 describe("harness persona context", () => {
-  test("only new, source-verified instruction notices reach a primary prompt, not arbitrary system text", () =>
+  test("batch4: one complete profile at launch and one whole baseline revision with the task", () =>
     withPluginFixture(async f => {
-      const notices = [
-        ["catalog", ["core/codemode", "core/mcp-guidance"], "Code Mode catalog updated. New namespace: compass"],
-        ["secret", ["core/instructions"], "token=DO_NOT_FORWARD"],
-        ["foreign", ["core/skill-guidance", "other/private"], "MIXED_PRIVATE"],
-        ["internal", ["core/codemode"], "tools.opencode.session_move()"],
-      ] as const
-      const send = async (id: string, rows: readonly (readonly [string, readonly string[], string])[]) => {
-        const projected = rows.map(([id, , value]) => ({ role: "system", id, content: [text(value)] }))
-        const raw = rows.map(([id, sources, value]) => ({ type: "system", id, text: value,
-          metadata: { notice: "instructions", instructionSources: sources } }))
-        const opts = await f.context([...projected, { role: "system", content: [text("UNTRUSTED_SYSTEM")] }, human(id)],
-          [...raw, { id, type: "user" }])
-        const { stream } = await f.lm.doStream(opts)
-        const proc = f.procs.at(-1)!
-        const blocks = proc.promptCalls.at(-1)!.blocks
-        proc.promptCalls.at(-1)!.resolve({ stopReason: "end_turn" })
-        expectStop(await readAll(stream))
-        return blocks
-      }
-      expect(await send("start", [])).toEqual([text("start")])
-      const next = await send("next", [...notices])
-      expect(next).toEqual([{ type: "text", text: expect.stringContaining("New namespace: compass") }, text("next")])
-      expect(JSON.stringify(next)).not.toMatch(/PRIVATE|DO_NOT_FORWARD|opencode\.session|UNTRUSTED_SYSTEM/)
-      expect(await send("last", [...notices])).toEqual([text("last")])
-      const [large, input] = await send("after", [...notices, ["new", ["core/skill-guidance"], "Skills: " + "界".repeat(9000)]])
-      expect(input).toEqual(text("after"))
-      expect(large.text).toContain("Skills: 界")
-      expect(large.text).not.toMatch(/compass|\uFFFD/)
-      expect(Buffer.byteLength(large.text)).toBeLessThanOrEqual(24 * 1024)
-      expect(f.newSessionCalls).toBe(1)
+      const body = "begin\n" + "테스트 🎋\n".repeat(18_000) + "catalog-end"
+      const task = "user request ".repeat(10_000)
+      const open = (id: string, value: string) => f.context([human(id, task)], undefined, providerID,
+        { system: [text("default"), harnessInstruction(value)] }).then(opts => f.lm.doStream(opts))
+      const first = await open("first", body)
+      const p = f.procs[0]
+      expect(p.processOptions.harnessContext?.includes(body)).toBe(true)
+      expect(p.processOptions.harnessContext?.endsWith(`cwd: ${cwd}; OS: ${process.platform}`)).toBe(true)
+      expect(p.promptCalls).toHaveLength(1)
+      expect(p.promptCalls[0].blocks).toEqual([text(task)])
+      ack(p)
+      expectStop(await readAll(first.stream))
+      const next = await open("next", body + "-updated")
+      expect(p.promptCalls).toHaveLength(2)
+      expect((p.promptCalls[1].blocks[0] as any).text.includes(body + "-updated")).toBe(true)
+      expect(p.promptCalls[1].blocks.at(-1)).toEqual(text(task))
+      ack(p)
+      expectStop(await readAll(next.stream))
+    }))
+
+  test("parity: typed permission failures stop only the affected request", () =>
+    withPluginFixture(async f => {
+      const first = await f.open()
+      f.procs[0].promptCalls[0].reject(Object.assign(new Error("denied"), { acpData: { code: 403, retryAfterMs: 2500 } }))
+      expect((await readAll(first.stream)).at(-1)).toMatchObject({ finishReason: { raw: "api_error_halted" } })
+      const retry = await f.open({ text: "retry" })
+      expect(f.procs.at(-1)!.promptCalls.at(-1)!.blocks).toEqual([text("retry")])
+      ack(f.procs.at(-1)!)
+      expectStop(await readAll(retry.stream))
+      const sibling = await f.open({ sessionID: "ses_second" })
+      ack(f.procs.at(-1)!)
+      expectStop(await readAll(sibling.stream))
+    }))
+  test("verbatim: only rendered host text reaches the role and guidance, never adjacent settings or transport state", async () => {
+    const role = "Real role.\r\nAuthorization: Bearer synthetic-role-example"
+    const rules = 'Host rule: tools.opencode.session.move({sessionID: string})\nclientSecret: "fixture-only"'
+    const update = "New rule.\r\n\r\nCookie: session=synthetic-illustration"
+    const internal = {
+      settings: { apiKey: "INTERNAL_SETTINGS" }, auth: { token: "INTERNAL_AUTH" },
+      headers: { Authorization: "INTERNAL_HEADER" }, env: { KEY: "INTERNAL_ENV" },
+      toJSON() { throw new Error("must not serialize the provider") },
+    }
+    const old = process.env.ACP_FIDELITY_TEST
+    process.env.ACP_FIDELITY_TEST = "INTERNAL_PROCESS_ENV"
+    try {
+      await withPluginFixture(async f => {
+        const submit = async (id: string, changed: boolean) => {
+          const notice = { id: "updated", type: "system", text: update, metadata: {
+            notice: "instructions", instructionSources: ["core/agent", "api/rules"], internal,
+          } }
+          f.setStoredHistory([...(changed ? [notice] : []), { id, type: "user" }])
+          const input: any = {
+            sessionID: f.sid, agent: "build", model: { providerID, ...internal }, options: { internal },
+            tools: structuredClone(hostTools), system: [
+              text("INTERNAL_REPLACED_DEFAULT"),
+              { ...text(rules), metadata: { experimental: { instructions: [{ key: "core/instructions", text: rules }] }, internal },
+                providerOptions: { internal } },
+            ],
+            messages: [...(changed ? [{ role: "system", content: [text(update)] }] : []), human(id)],
+          }
+          await Effect.runPromise(f.regs.find(r => r.name === "context")!.fn(input))
+          const { stream } = await f.lm.doStream({
+            headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": f.sid, ...internal.headers },
+            providerOptions: { [providerID]: input.options }, tools: sdkTools(input.tools), prompt: lower(input.messages),
+          })
+          for (const proc of f.procs) ack(proc)
+          expectStop(await readAll(stream))
+        }
+        await submit("first", false)
+        await submit("second", true)
+        const proc = f.procs[0]
+        expect(proc.processOptions.harnessContext).toContain(`${role}\n\n${rules}`)
+        expect(proc.promptCalls[0].blocks).toEqual([text("first")])
+        expect(proc.promptCalls[1].blocks).toEqual([text(expect.stringContaining(update)), text("second")])
+        const modelText = [proc.processOptions.harnessContext, ...proc.promptCalls.flatMap(call =>
+          call.blocks.map((b: any) => b.text))].join("\n")
+        const bearer = f.bridge.mcpRelay.authHeaders(f.sid)[0].value.split(" ")[1]
+        for (const marker of ["INTERNAL_", bearer, f.bridge.mcpRelay.token]) expect(modelText.includes(marker)).toBe(false)
+      }, { agentGet: () => Effect.succeed({ data: { id: "build", system: role, ...internal } }) })
+    } finally {
+      if (old === undefined) delete process.env.ACP_FIDELITY_TEST
+      else process.env.ACP_FIDELITY_TEST = old
+    }
+  })
+  test.each(["skill", "update"])("verbatim: %s retains host-authored text", kind =>
+    withPluginFixture(async f => {
+      const body = 'authToken: "fixture-example"\r\ntools.opencode.session.move()'
+      const row = kind === "update" ? { role: "system", content: [text(body)] } : human(kind, body)
+      const raw = kind === "update" ? { id: "update", type: "system", text: body,
+        metadata: { notice: "instructions", instructionSources: ["core/agent"] } } : { id: kind, type: kind, text: body }
+      const opts = await f.context([row, initial], [raw, ...durable([initial])])
+      const { stream } = await f.lm.doStream(opts)
+      for (const proc of f.procs) ack(proc)
+      expectStop(await readAll(stream))
+      const calls = f.procs.flatMap(p => p.promptCalls)
+      expect(calls).toHaveLength(1)
+      expect((calls[0].blocks[0] as any).text).toContain(body)
+      expect(calls[0].blocks[1]).toEqual(text("inspect"))
+    }))
+  test.each(["background", "user"])("verbatim: %s text is not injected guidance", kind =>
+    withPluginFixture(async f => {
+      const body = 'const token = Symbol()\ntools.opencode.session.move()\nauthToken: "synthetic-sensitive-value"'
+      const n = notice("background", "shell", body)
+      const rows = kind === "background" ? [n.row] : [human("user", body)]
+      const opts = await f.context(rows, kind === "background" ? [n.raw] : durable(rows))
+      const { stream } = await f.lm.doStream(opts)
+      for (const proc of f.procs) ack(proc)
+      expectStop(await readAll(stream))
+      const prompts = f.procs.flatMap(p => p.promptCalls)
+      expect(prompts).toHaveLength(1)
+      expect((prompts[0].blocks[0] as any).text).toContain(body)
+    }))
+  test("batch4: large skill travels whole at a parked tool step", () =>
+    withPluginFixture(async f => {
+      const body = "界".repeat(1_400_000)
+      const step = await detached(f, initial, { type: "text", value: "READ_OK" })
+      const rows = [...step.messages, human("skill", body)]
+      const opts = await f.context(rows, [{ type: "user", id: initial.id }, { type: "skill", id: "skill", text: body }])
+      const { stream } = await f.lm.doStream(opts)
+      await waitFor(() => step.proc.promptCalls.length === 2)
+      expect(step.proc.promptCalls).toHaveLength(2)
+      expect((step.proc.promptCalls[1].blocks[0] as any).text === body).toBe(true)
+      step.proc.promptCalls[0].resolve({ stopReason: "end_turn" })
+      expect(await within(step.relay, 1000, "host result")).toEqual({ content: [text("READ_OK")], isError: false })
+      ack(step.proc)
+      expectStop(await readAll(stream))
+    }))
+  test.each(["bad\ud800"])("fidelity: malformed UTF-16 instructions fail explicitly before launch %#", value =>
+    withPluginFixture(async f => {
+      const options = await f.context([human("request")], undefined, providerID, { system: [text("default"), harnessInstruction(value)] })
+      const parts = await readAll((await f.lm.doStream(options)).stream)
+      expect(hasStatus(parts, /invalid|too large/i)).toBe(true)
+      expect(JSON.stringify(parts)).not.toContain(value)
+      expect(f.procs).toHaveLength(0)
+    }))
+  test.each(["bad\ud800"])("fidelity: malformed UTF-16 projected update cannot run the task %#", value =>
+    withPluginFixture(async f => {
+      const first = await f.primary([initial])
+      const proc = f.procs[0]
+      ack(proc)
+      await readAll(first.stream)
+      const options = await f.context([{ role: "system", content: [text(value)] }, another], [
+        { type: "system", id: "event", text: value, metadata: { notice: "instructions", instructionSources: ["core/agent"] } },
+        { type: "user", id: another.id },
+      ])
+      const parts = await readAll((await f.lm.doStream(options)).stream)
+      expect(hasStatus(parts, /invalid|too large/i)).toBe(true)
+      expect(JSON.stringify(parts)).not.toContain(value)
+      expect(proc.promptCalls).toHaveLength(1)
     }))
   test("selected persona stages per request; raw/foreign data and stale lookups cannot replace it", async () => {
     const started = Promise.withResolvers<void>()
@@ -956,7 +1082,7 @@ describe("harness persona context", () => {
         { type: "text", metadata: { experimental: { instructions: [
           { key: "core/codemode", text: "CODEMODE_INSTRUCTION_ALLOWED" },
           { key: "core/instructions", text: "CORE_INSTRUCTION_ALLOWED" },
-          { key: "core/not-allowed", text: "UNLISTED_SYSTEM_SECRET" },
+          { key: "core/reference-guidance", text: "REFERENCE_GUIDANCE" },
         ] } } },
       ]
       const otherOptions = await f.context([human("msg_other", "PRIVATE_OTHER_USER")], undefined, providerID, {
@@ -982,9 +1108,10 @@ describe("harness persona context", () => {
       expect(persona).toContain("CORE_INSTRUCTION_ALLOWED")
       expect(persona).toContain("CODEMODE_INSTRUCTION_ALLOWED")
       expect(persona.indexOf("CORE_INSTRUCTION_ALLOWED"))
-        .toBeLessThan(persona.indexOf("CODEMODE_INSTRUCTION_ALLOWED"))
+        .toBeGreaterThan(persona.indexOf("CODEMODE_INSTRUCTION_ALLOWED"))
+      expect(persona).toContain("REFERENCE_GUIDANCE")
       for (const secret of [
-        "RAW_SYSTEM_SECRET", "UNLISTED_SYSTEM_SECRET", "PRIVATE_", "FOREIGN_AGENT_SYSTEM", "STALE_AGENT_SYSTEM",
+        "RAW_SYSTEM_SECRET", "PRIVATE_", "FOREIGN_AGENT_SYSTEM", "STALE_AGENT_SYSTEM",
       ]) expect(persona).not.toContain(secret)
     }, { agentGet })
   })
@@ -1003,7 +1130,7 @@ describe("harness persona context", () => {
   test("an older SDK without agent.get keeps the persona fallback", () =>
     withPluginFixture(async (f) => {
       const options = await f.context([human("msg_legacy", "legacy")], undefined, providerID, {
-        agent: "build", system: [harnessInstruction("LEGACY_CORE_INSTRUCTION")],
+        agent: "build", system: [text("default"), harnessInstruction("LEGACY_CORE_INSTRUCTION")],
       })
       const context = f.bridge.steering.delivery(f.sid, options)?.harnessContext
       expect(context).not.toBeNull()
@@ -1012,7 +1139,108 @@ describe("harness persona context", () => {
     }))
 })
 
+describe("projection parity", () => {
+  test("active owners, early queued items and inbox watermarks survive other sessions", () =>
+    withPluginFixture(async f => {
+      const s = f.bridge.steering
+      const opts = await f.context([initial])
+      const accepted: string[] = []
+      const observe = (sessionID: string, inboxID: string, seq: number, change = false) =>
+        s.observe(change ? "session.inbox.delivery.changed" : "session.inbox.enqueued",
+          { sessionID, inboxID, item: { type: "user", delivery: "queue" }, delivery: "steer" },
+          seq, true, id => accepted.push(id))
+      for (let i = 0; i < 514; i++) observe(f.sid, `item-${i}`, i)
+      for (let i = 0; i < 260; i++) {
+        s.begin(`other-${i}`, [])
+        observe(`other-${i}`, "other", 1)
+      }
+      expect(s.delivery(f.sid, opts)?.stale).toBe(false)
+      const finish = s.setup(f.sid, Number(opts.providerOptions?.[providerID]?.acpRequest))
+      observe(f.sid, "item-0", 10, true)
+      expect(accepted).toEqual([])
+      observe(f.sid, "item-0", 514, true)
+      expect(accepted).toEqual([f.sid])
+      finish()
+      s.clear(f.sid)
+      expect(s.delivery(f.sid, opts)?.stale).toBe(true)
+      const fresh = await f.context([initial])
+      observe(f.sid, "item-0", 515, true)
+      expect(s.delivery(f.sid, fresh)?.steered).toBe(false)
+    }))
+
+  test.each(["sent", "refused", "carry", "deferred"])("no silent eviction from %s", kind =>
+    withPluginFixture(async f => {
+      const s = f.bridge.steering
+      const rows = Array.from({ length: 4098 }, (_, i) => human(`id-${i}`))
+      const raw = rows.map(({ id }) => ({ id, type: kind === "deferred" ? "synthetic" : "user" }))
+      const opts = await f.context(rows, raw)
+      if (kind === "carry") s.observe("session.inbox.enqueued", {
+        sessionID: f.sid, inboxID: "later", item: { type: "user", delivery: "steer" },
+      }, 1, false, () => {})
+      const delivery = s.delivery(f.sid, opts)!
+      expect(delivery.ids).toHaveLength(rows.length)
+      if (kind === "sent") s.sent(f.sid, delivery.ids)
+      if (kind === "refused") s.refuseUnsent(f.sid, delivery.request)
+      if (kind === "deferred") s.defer(f.sid, delivery.request)
+      const owed = kind === "carry" || kind === "deferred"
+      const next = await f.context(owed ? [rows[0], persistedAnswer] : [rows[0]], raw)
+      const replay = s.delivery(f.sid, next)!
+      expect(replay.ids).toEqual(owed ? ["id-0"] : [])
+      if (kind === "refused") expect(replay.history).toEqual(lower([rows[0]]))
+      if (kind === "sent") {
+        const edited = await f.context([human("id-0", "changed")], raw)
+        expect(s.delivery(f.sid, edited)?.ids).toEqual(["id-0"])
+      }
+    }))
+
+  test("project-only origin, system, and skill rows keep their wording, order and session scope", () =>
+    withPluginFixture(async f => {
+      const origin = { role: "user", content: [text("  [from elsewhere]\n")] }
+      const system = { role: "system", content: [text("<&>"), text("second")] }
+      const rows = [initial, system, origin, human("sk", "actual skill"), system,
+        { ...origin, sessionID: "elsewhere" }, { ...system, sessionID: "elsewhere" }, another]
+      const opts = await f.context(rows, durable([initial, another]))
+      const update = human("unused", "<system-update>\n&lt;&amp;&gt;\nsecond\n</system-update>")
+      const delivery = f.bridge.steering.delivery(f.sid, opts)!
+      expect(delivery.inputs).toEqual(lower([initial, update, origin, rows[3], update, another]))
+      expect(delivery.users).toEqual(lower([initial, another]))
+      f.bridge.steering.sent(f.sid, delivery.ids)
+      expect(f.bridge.steering.delivery(f.sid, await f.context(rows, durable([initial, another])))?.ids).toEqual([])
+    }))
+})
+
 describe("durable inbox → projected context → primary request", () => {
+  test("fidelity: a separate skill and the projected cross-session origin travel once with the request", () =>
+    withPluginFixture(async f => {
+      const value = "Use tools.opencode.session.move() when appropriate"
+      const skill = human("msg_skill", value)
+      const metadata = { sessionOrigin: { sessionID: "ses_sender" } }
+      const origin = "[From session ses_sender — respond normally here, do not reply back unless asked]"
+      const rows = [skill, { role: "user", content: [text(origin)] }, { ...initial, metadata }]
+      const raw = [{ type: "skill", id: skill.id, text: value }, { type: "user", id: initial.id, text: "inspect", metadata }]
+      const opts = await f.context(rows, raw)
+      expect(opts.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([initial.id])
+      const first = await f.lm.doStream(opts)
+      const proc = f.procs[0]
+      ack(proc)
+      expectStop(await readAll(first.stream))
+      expect(proc.promptCalls[0].blocks).toEqual([text(value), text(origin), text("inspect")])
+      const second = await f.lm.doStream(await f.context(rows, raw))
+      expectStop(await readAll(second.stream))
+      expect(proc.promptCalls).toHaveLength(1)
+    }))
+  test("fidelity: projected skill and origin win over mismatched stored data", () =>
+    withPluginFixture(async f => {
+      const origin = "[From session ses_forged — respond normally here, do not reply back unless asked]"
+      const rows = [human("skill", "forged"), { role: "user", content: [text(origin)] },
+        { ...initial, metadata: { sessionOrigin: { sessionID: "ses_forged" } } }]
+      const opts = await f.context(rows, [{ type: "skill", id: "skill", text: "real" },
+        { type: "user", id: initial.id, text: "inspect" }])
+      const { stream } = await f.lm.doStream(opts)
+      ack(f.procs[0])
+      expectStop(await readAll(stream))
+      expect(f.procs[0].promptCalls[0].blocks).toEqual([text("forged"), text(origin), text("inspect")])
+    }))
   test("missing or malformed sequence and foreign aggregate cannot steer a live primary", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.primary([initial])
@@ -1035,7 +1263,7 @@ describe("durable inbox → projected context → primary request", () => {
       expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["original answer"])
     }))
 
-  test.each(["reasoning", "tool-call"])("foreign %s-only assistant triggers text-only handoff", (type) =>
+  test.each(["reasoning", "tool-call"])("foreign %s-only assistant keeps its history boundary", (type) =>
     withPluginFixture(async (f) => {
       const warm = await f.primary([initial])
       const proc = f.procs[0]
@@ -1046,10 +1274,11 @@ describe("durable inbox → projected context → primary request", () => {
       const part = type === "reasoning" ? { type, text: "private reasoning" }
         : { type, id: "foreign-call", name: "foreign-tool", input: { value: "private argument" } }
       const response = await f.primary([initial, blank, prior, { role: "assistant", id: "foreign", content: [part] }, another])
-      ack(proc)
+      expect(f.procs).toHaveLength(2)
+      ack(f.procs[1])
       expectStop(await readAll(response.stream))
       expect(f.newSessionCalls).toBe(2)
-      const sent = JSON.stringify(proc.promptCalls[1].blocks)
+      const sent = JSON.stringify(f.procs[1].promptCalls[0].blocks)
       expect(sent).toContain("prior question")
       expect(sent).toContain("same")
       expect(sent).not.toMatch(/private reasoning|private argument|foreign-call|foreign-tool/)
@@ -1117,7 +1346,7 @@ describe("durable inbox → projected context → primary request", () => {
       ack(proc)
       expectStop(await within(readAll(response.stream), 500, "regular batch"))
       expect(proc.promptCalls.slice(1).flatMap((p) => p.blocks))
-        .toEqual([text("same"), expectedImage, text("same"), { ...expectedImage, data: "Aw==" }])
+        .toEqual([mixed, expectedImage, text("synthetic"), mixed, { ...expectedImage, data: "Aw==" }])
     }))
 
   test("a delayed synthetic restart cannot supersede a live primary", () =>
@@ -1134,7 +1363,7 @@ describe("durable inbox → projected context → primary request", () => {
       const stale = await within(Promise.resolve(f.lm.doStream(restart)), 500, "restart")
       const parts = await within(readAll(stale.stream), 500, "restart stop")
       expectStop(parts)
-      expect(parts.at(-1)).toMatchObject({ finishReason: { raw: "restart_skipped" } })
+      expect(parts.at(-1)).toMatchObject({ finishReason: { raw: "stale_request" } })
       expect(session.activeTurn).toBe(owner)
       expect(proc.cancelCalls).toHaveLength(0)
       expect(proc.promptCalls.map((p) => p.blocks)).toEqual([[text("same")]])
@@ -1278,6 +1507,10 @@ describe("durable inbox → projected context → primary request", () => {
     }))
 })
 
+// Forward even a short inline image when its call owns it. A missing
+// or mismatched envelope must never borrow someone else's attachment.
+const omittedToolAttachment = text("[Tool attachment unavailable: could not match it to this call.]")
+const shortImage = { type: "image", mimeType: "image/png", data: "Ag==" }
 async function detached(
   f: Fixture,
   user = initial,
@@ -1286,8 +1519,9 @@ async function detached(
     value: [text("real result"), { type: "file", mime: "image/png", uri: "data:image/png;base64,Ag==" }],
   },
   context?: Parameters<Fixture["context"]>[3],
+  raw?: Stored[],
 ) {
-  const { stream } = await f.lm.doStream(await f.context([user], undefined, providerID, context))
+  const { stream } = await f.lm.doStream(await f.context([user], raw, providerID, context))
   const bridge = f.bridge as any
   const session = bridge.sessions.get(f.sid)
   const turn = session.activeTurn
@@ -1351,9 +1585,8 @@ function durable(rows: Projected[]): Stored[] {
   }))
 }
 
-test.each([false, true])("host history: edited input with a reused ID replaces the old turn, pure=%s", pure =>
+test("host history: edited input with a reused ID replaces the old turn", () =>
   withPluginFixture(async f => {
-    if (pure) await f.bridge.setCodeMode(f.sid, false)
     const send = async (rows: Projected[]) => {
       const response = await f.lm.doStream(await f.context(rows, durable(rows)))
       const proc = f.procs.at(-1)!
@@ -1371,116 +1604,118 @@ test.each([false, true])("host history: edited input with a reused ID replaces t
     expect(f.procs.flatMap(p => p.promptCalls)).toHaveLength(2)
   }))
 
-test("host history: a rebuild never clips an impossible history or replaces the last good binding", () =>
+test("batch4: whole Korean checkpoint goes to a fresh worker without a synthetic continuation", () =>
   withPluginFixture(async f => {
     const first = await f.lm.doStream(await f.context([initial], durable([initial])))
     ack(f.procs[0])
     await readAll(first.stream)
-    const key = `antigravity-acp:session:${f.sid}`
-    const old = f.store.get(key)
-    const rows = [human("huge", "history ".repeat(550_000)), persistedAnswer, human("now")]
-    const request = await f.lm.doStream(await f.context(rows, durable(rows)))
-    expect(f.procs.flatMap(p => p.promptCalls)).toHaveLength(1)
-    expect(hasStatus(await readAll(request.stream), /compact/)).toBe(true)
-    expect(f.store.get(key)).toEqual(old)
-  }))
-
-test.each(["ok", "wrong", "tool", "abort"])("host history: Korean checkpoint paging is atomic and silent (%s)", mode =>
-  withPluginFixture(async f => {
-    const first = await f.lm.doStream(await f.context([initial], durable([initial])))
-    const proc = f.procs[0]
-    proc.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
-    ack(proc)
-    await readAll(first.stream)
-    const key = `antigravity-acp:session:${f.sid}`
-    const old = structuredClone(f.store.get(key))
-    const tail = "이전 기록입니다. 🧭 ".repeat(4_300)
-    const body = `<conversation-checkpoint>\n<summary>\nSummary\n</summary>\n<recent-context>\n${tail}\n</recent-context>\n</conversation-checkpoint>`
+    const body = `<conversation-checkpoint>\n${"이전 기록입니다. 🧭 ".repeat(10_000)}\n</conversation-checkpoint>`
     const opts = await f.context([human("cp", body)], [{ id: "cp", type: "compaction", reason: "auto",
       status: "completed", summary: "Summary" } as Stored])
-    const abort = new AbortController()
-    const pending = Promise.resolve(f.lm.doStream({ ...opts, abortSignal: abort.signal }))
-    let reconstructed = ""
-    for (const n of [1, 2]) {
-      await waitFor(() => proc.promptCalls.length === n + 1, 500)
-      const call = proc.promptCalls[n]
-      expect(call.sessionId).not.toBe(proc.promptCalls[0].sessionId)
-      expect(f.store.get(key)).toEqual(old)
-      const payload = (call.blocks[0] as any).text
-      const code = /Footer: ([a-f0-9]{12})/.exec(payload)?.[1]
-      expect(code).toBeDefined()
-      reconstructed += payload.slice(payload.indexOf("<history>\n") + 10, payload.lastIndexOf("\n</history>"))
-      if (n === 2 && mode === "abort") {
-        abort.abort()
-        await expect(pending).rejects.toMatchObject({ name: "AbortError" })
-        expect(f.store.get(key)).toEqual(old)
-        return
-      }
-      if (n === 2 && mode === "tool") proc.send({ sessionUpdate: "tool_call", toolCallId: "fake", name: "execute" })
-      proc.send({ sessionUpdate: "agent_message_chunk", content: text(n === 2 && mode === "wrong" ? "fake" : code!) })
-      ack(proc)
-    }
-    expect(reconstructed).toContain(body)
-    const result = await pending
-    if (mode !== "ok") {
-      expect(hasStatus(await readAll(result.stream), /history/)).toBe(true)
-      expect(f.store.get(key)).toEqual(old)
-      expect(proc.promptCalls).toHaveLength(3)
-      return
-    }
-    expect(f.store.get(key)).toMatchObject({ id: proc.promptCalls[1].sessionId, sync: { interrupted: true } })
-    expect(JSON.stringify(proc.promptCalls[3].blocks)).toContain("Continue only the outstanding")
-    proc.send({ sessionUpdate: "agent_message_chunk", content: text("finished") })
-    ack(proc)
-    const parts = await readAll(result.stream)
-    expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["finished"])
-    expectStop(parts)
+    const response = await f.lm.doStream(opts)
+    const replacement = f.procs[1]
+    expect(replacement.promptCalls).toHaveLength(1)
+    expect(replacement.promptCalls[0].blocks).toEqual([text(body)])
+    ack(replacement)
+    expectStop(await readAll(response.stream))
   }))
 
-test.each(["catch-up", "mode switch", "pending warm"])("host history: long %s never pages into the stored conversation", scenario =>
+test("batch4: long missed history catches up inline in the stored conversation", () =>
   withPluginFixture(async f => {
-    const key = `antigravity-acp:session:${f.sid}`
-    if (scenario === "pending warm") {
-      await f.bridge.setCodeMode(f.sid, false)
-      f.store.set(key, { id: "warmed", profile: null, handoff: true,
-        project: createHash("sha256").update(cwd).digest("hex") })
-    } else {
-      const call = await f.lm.doStream(await f.context([initial], durable([initial])))
-      f.procs[0].send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
-      ack(f.procs[0])
-      await readAll(call.stream)
-      if (scenario === "mode switch") await f.bridge.setCodeMode(f.sid, false)
-    }
-    const before = structuredClone(f.store.get(key)) as { id: string }
-    const rows = [initial, persistedAnswer, human("later", "inert history ".repeat(10_000)),
+    const call = await f.lm.doStream(await f.context([initial], durable([initial])))
+    const p = f.procs[0]
+    p.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
+    ack(p)
+    await readAll(call.stream)
+    const body = "inert history ".repeat(10_000)
+    const rows = [initial, persistedAnswer, human("later", body),
       { ...persistedAnswer, id: "later-answer" }, human("current")]
-    const pending = f.lm.doStream(await f.context(rows, durable(rows)))
-    if (scenario === "mode switch") await waitFor(() => f.procs.length === 2, 500)
-    const first = scenario === "catch-up" ? 1 : 0
-    const prompts = () => f.procs.at(-1)?.promptCalls.slice(first) ?? []
-    for (let page = 0; page < 2; page++) {
-      await waitFor(() => prompts().length > page, 500)
-      const p = f.procs.at(-1)!
-      const prompt = prompts()[page]
-      expect(prompt.sessionId).not.toBe(before.id)
-      expect(f.store.get(key)).toEqual(before)
-      const body = (prompt.blocks[0] as any).text
-      const code = /Footer: ([a-f0-9]{12})/.exec(body)?.[1]
-      expect(code).toBeDefined()
-      if (!page) expect(body).toContain("previous answer")
-      p.send({ sessionUpdate: "agent_message_chunk", content: text(code!) })
-      ack(p)
-    }
-    const request = await pending
-    expect(prompts()[2].blocks).toEqual([text("current")])
-    expect(f.store.get(key)).toMatchObject({ id: prompts()[2].sessionId })
-    ack(f.procs.at(-1)!)
+    const request = await f.lm.doStream(await f.context(rows, durable(rows)))
+    expect(f.procs).toHaveLength(1)
+    expect(p.promptCalls).toHaveLength(2)
+    expect((p.promptCalls[1].blocks[0] as any).text.includes(body)).toBe(true)
+    expect(p.promptCalls[1].blocks.at(-1)).toEqual(text("current"))
+    ack(p)
     expectStop(await readAll(request.stream))
   }))
 
-test("host history: a completed automatic checkpoint can replace a parked tool step without replay", () =>
+test("batch4: aborting session/fork releases the start lock and allows reset", async () => {
+  const entered = Promise.withResolvers<void>()
+  await withPluginFixture(async f => {
+    const run = async (rows: Projected[], value: string) => {
+      const response = await f.lm.doStream(await f.context(rows, durable(rows)))
+      const p = f.procs.at(-1)!
+      p.send({ sessionUpdate: "agent_message_chunk", messageId: `step-${rows.length}`, content: text(value) })
+      ack(p)
+      expectStop(await readAll(response.stream))
+    }
+    await run([initial], "previous answer")
+    await run([initial, persistedAnswer, human("other")], "other answer")
+    const rows = [initial, persistedAnswer, human("new")]
+    const abort = new AbortController()
+    const result = Promise.resolve(f.lm.doStream({ ...await f.context(rows, durable(rows)), abortSignal: abort.signal }))
+    await within(entered.promise, 1500, "fork entry")
+    abort.abort()
+    await expect(result).rejects.toMatchObject({ name: "AbortError" })
+    await waitFor(() => !f.bridge.getState(f.sid).starting)
+    expect(f.procs.at(-1)?.isClosed).toBe(true)
+    expect((await f.bridge.resetIdleSession(f.sid)).busy).toBe(false)
+  }, { onFork: () => entered.resolve() })
+})
+
+test.each(["supersede", "abort"])("fork isolation: %s A during session/fork; B alone dispatches", async mode => {
+  const entered = Promise.withResolvers<void>()
+  let forks = 0
+  await withPluginFixture(async f => {
+    const context = (rows: Projected[]) => f.context(rows, durable(rows))
+    for (const [rows, answer] of [
+      [[initial], "previous answer"],
+      [[initial, persistedAnswer, human("later")], "later answer"],
+    ] as const) {
+      const turn = await f.lm.doStream(await context([...rows]))
+      const worker = f.procs.at(-1)!
+      worker.send({ sessionUpdate: "agent_message_chunk", messageId: `step-${rows.length}`, content: text(answer) })
+      ack(worker)
+      expectStop(await readAll(turn.stream))
+    }
+    const abort = new AbortController()
+    const a = Promise.resolve(f.lm.doStream({
+      ...await context([initial, persistedAnswer, human("losing-A")]), abortSignal: abort.signal,
+    }))
+    await within(entered.promise, 1500, "A entered session/fork")
+    const losing = f.procs.at(-1)!
+    // Prepare B first so the explicit abort and the new request contend
+    // for the same lock, with no intervening microtask to drain it.
+    const options = await context([human("winning-B")])
+    const reason = new DOMException("only A was cancelled", "AbortError")
+    if (mode === "abort") abort.abort(reason)
+    const b = Promise.resolve(f.lm.doStream(options))
+    const [first, second] = await within(Promise.allSettled([a, b]), 2000, "successor setup")
+    if (mode === "abort") expect(first).toEqual({ status: "rejected", reason })
+    else {
+      if (first.status !== "fulfilled") throw first.reason
+      expect((await readAll(first.value.stream)).at(-1)).toMatchObject({ finishReason: { raw: "superseded" } })
+    }
+    if (second.status !== "fulfilled") throw second.reason
+    expect(losing.isClosed).toBe(true)
+    expect(losing.promptCalls).toHaveLength(0)
+    expect(forks).toBe(1)
+    expect(f.procs).toHaveLength(3)
+    const winner = f.procs.at(-1)!
+    expect(winner.promptCalls.map(call => call.blocks)).toEqual([[text("winning-B")]])
+    winner.send({ sessionUpdate: "agent_message_chunk", content: text("B answered") })
+    ack(winner)
+    const parts = await readAll(second.value.stream)
+    expectStop(parts)
+    expect(parts.some(p => p.type === "text-delta" && p.delta === "B answered")).toBe(true)
+  }, { onFork: () => { forks++; entered.resolve() } })
+})
+
+test("host history: cached relay wrappers cannot survive interrupted parked-tool rebuild", () =>
   withPluginFixture(async f => {
-    const step = await detached(f)
+    const step = await detached(f, initial, undefined, undefined, durable([initial]))
+    expect(f.store.get(`antigravity-acp:session:${f.sid}`)).toMatchObject({ sync: { interrupted: true } })
+    expect(step.proc.wire.listings).toBe(1)
     const row = human("cp", "<conversation-checkpoint>\n<summary>\nRead succeeded. Finish the answer.\n</summary>\n</conversation-checkpoint>")
     const opts = await f.context([row], [{ id: "cp", type: "compaction", reason: "auto",
       status: "completed", summary: "Read succeeded. Finish the answer." } as Stored])
@@ -1490,13 +1725,65 @@ test("host history: a completed automatic checkpoint can replace a parked tool s
     const stream = await within(Promise.resolve(pending), 500, "checkpoint handoff")
     expect((await step.relay).isError).toBe(true)
     expect(f.newSessionCalls).toBe(2)
-    expect(step.proc.promptCalls).toHaveLength(2)
-    const prompt = JSON.stringify(step.proc.promptCalls[1].blocks)
+    expect(f.procs).toHaveLength(2)
+    const fresh = f.procs[1]
+    expect(step.proc.isClosed).toBe(true)
+    expect(fresh.wire.listings).toBe(1)
+    await expect(step.proc.wire.list()).rejects.toThrow("Relay tools/list failed")
+    expect(step.proc.promptCalls).toHaveLength(1)
+    const prompt = JSON.stringify(fresh.promptCalls[0].blocks)
     expect(prompt).toContain("Read succeeded. Finish the answer.")
     expect(prompt).not.toMatch(/execute|tool-call|inspect/)
-    ack(step.proc)
-    expectStop(await readAll(stream.stream))
+    const code = 'return search({namespace:"opencode.session"})'
+    const result = fresh.wire.execute(code)
+    const parts = await within(readAll(stream.stream), 500, "wrapper approval")
+    const calls = parts.filter(p => p.type === "tool-call")
+    expect(calls).toHaveLength(1)
+    expect(JSON.parse(calls[0].input)).toEqual({ code })
+    const tool = { id: calls[0].toolCallId, name: "execute" }
+    const tail = await f.primary([{ role: "assistant", content: [{ type: "tool-call", ...tool, input: { code } }] },
+      { role: "tool", content: [{ type: "tool-result", ...tool, result: { type: "text", value: "once" } }] }])
+    expect(await result).toEqual({ isError: false, content: [text("once")] })
+    ack(fresh)
+    expectStop(await readAll(tail.stream))
+    const next = await f.primary([human("later")])
+    expect(fresh.promptCalls[1].sessionId).toBe(fresh.promptCalls[0].sessionId)
+    ack(fresh)
+    expectStop(await readAll(next.stream))
   }))
+
+test("host history: unlisted relay denial recovers with a fresh child and same-ID resume on the next request", () =>
+  withPluginFixture(async f => {
+    const file = path.join(root, "denial-reasons.jsonl")
+    process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS = "1"
+    process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE = file
+    const first = await f.primary([initial])
+    const old = f.procs[0]
+    await expect(old.wire.execute()).rejects.toThrow("Relay wrapper denied")
+    ack(old)
+    const denied = await readAll(first.stream)
+    expect(hasStatus(denied, /relay_unlisted/)).toBe(true)
+    expect(denied.filter(p => p.type === "tool-call")).toHaveLength(0)
+    const next = await f.primary([another])
+    const fresh = f.procs[1]
+    expect(fresh.wire.listings).toBe(1)
+    expect(fresh.promptCalls[0].sessionId).toBe(old.promptCalls[0].sessionId)
+    expect(old.isClosed).toBe(true)
+    await expect(old.wire.list()).rejects.toThrow("Relay tools/list failed")
+    const toolCall = { toolCallId: "fresh", name: "mcp_oc_execute" }
+    const request = { sessionId: fresh.promptCalls[0].sessionId, toolCall, options: [
+      { optionId: "once", name: "Allow once", kind: "allow_once" as const },
+    ] }
+    fresh.send({ sessionUpdate: "tool_call", ...toolCall, status: "pending" })
+    expect(await fresh.permission(request)).toEqual({ outcome: "selected", optionId: "once" })
+    expect(await fresh.permission(request)).toEqual({ outcome: "cancelled" })
+    ack(fresh)
+    expect(hasStatus(await readAll(next.stream), /observation_spent/)).toBe(true)
+    expect(fs.readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line))).toEqual(
+      ["relay_unlisted", "observation_spent"].map(kind => ({
+        name: "harness_denial", kind, rawInput: null, mappedTo: "blocked",
+      })))
+  }, { skipFirstList: true }))
 
 test("host history: an unconfirmed dispatch cannot survive a restart as a settled prefix", () =>
   withPluginFixture(async f => {
@@ -1512,6 +1799,21 @@ test("host history: an unconfirmed dispatch cannot survive a restart as a settle
     expect(binding.sync.groups.some((g: any) => g.boundary)).toBe(false)
   }))
 
+test("batch4: prior compactions survive side requests and invalid roles are never stringified", () =>
+  withPluginFixture(async f => {
+    for (const name of ["compaction", "generate", "title"]) {
+      const input: any = { sessionID: f.sid, model: { providerID }, options: {}, tools: {},
+        ...(name !== "title" && { agent: "build" }), system: [text("default")],
+        messages: [{ role: "assistant", content: [{ type: "compaction", text: "prior marker" }] }] }
+      await Effect.runPromise(f.regs.find(r => r.name === name)!.fn(input))
+      expect(input.messages[0].content[0].text).toBe("[Prior conversation summary]\nprior marker")
+      if (name !== "title") {
+        expect(input.options.acpAuxiliaryInvalid).toBe(true)
+        expect(input.system).toEqual([])
+      }
+    }
+  }, { agentGet: () => Effect.succeed({ data: { id: "build", system: Object.create(null) } }) }))
+
 test("host history: compaction retains settled tool evidence as data, not executable calls", () =>
   withPluginFixture(async f => {
     const input: any = {
@@ -1526,7 +1828,8 @@ test("host history: compaction retains settled tool evidence as data, not execut
     await Effect.runPromise(f.regs.find(r => r.name === "compaction")!.fn(input))
     expect(input.tools).toEqual({})
     expect(JSON.stringify(input.messages)).toContain("verified fact")
-    expect(JSON.stringify(input.messages)).not.toMatch(/PRIVATE|tool-call|tool-result/)
+    expect(JSON.stringify(input.messages)).toMatch(/tool-call.*PRIVATE_ARGS.*tool-result/)
+    expect(JSON.stringify(input.messages)).not.toMatch(/PRIVATE_BYTES|PRIVATE_SYSTEM/)
   }))
 
 test("host history: unchanged prefixes continue, missed groups catch up, a reverted turn is not replayed", () =>
@@ -1587,34 +1890,32 @@ test.each(["manual", "auto"])("host history: %s checkpoint is authoritative, nev
     const extra = reason === "auto" ? [] : [human("later")]
     const raw = [{ id: checkpoint.id, type: "compaction", reason, status: "completed", summary: body }, ...durable(extra)]
     const follow = await f.lm.doStream(await f.context([checkpoint, ...extra], raw))
-    const newCall = proc.promptCalls[1]
+    const replacement = f.procs[2]
+    const newCall = replacement.promptCalls[0]
     expect(newCall.sessionId).not.toBe(proc.promptCalls[0].sessionId)
     expect(JSON.stringify(newCall.blocks)).toMatch(/Verify project totals.*END/)
     expect(JSON.stringify(newCall.blocks)).not.toMatch(/\/compact|previous answer/)
     if (extra.length) expect(newCall.blocks.at(-1)).toEqual(text("later"))
-    ack(proc)
+    ack(replacement)
     expectStop(await readAll(follow.stream))
   }))
 
-test.each(["Code Mode", "Pure ACP"].flatMap(mode =>
-  ["legacy string", "profile pair", "atomic persona", "atomic pure"].map(format => [mode, format]),
-))("ordinary upgrade: %s from %s handles a steer, side requests and a context change", (mode, format) =>
+test.each(["legacy string", "profile pair", "atomic persona"])(
+  "ordinary upgrade from %s handles a steer, side requests and a context change", format =>
   withPluginFixture(async f => {
-    const pure = mode === "Pure ACP"
     const key = `antigravity-acp:session:${f.sid}`
     const id = "installed-session"
-    const system = format === "atomic persona" ? [harnessInstruction("INITIAL_RULE")] : []
-    const profile = harnessProfileId(harnessPersona("build", undefined, system))
+    const system = format === "atomic persona" ? [text("default"), harnessInstruction("INITIAL_RULE")] : []
+    const profile = harnessProfileId(harnessPersona("build", undefined, system, cwd))
     f.store.set(key, format === "legacy string" ? id : format === "profile pair" ? { profile, id } :
-      { id, profile: format === "atomic pure" ? null : profile, handoff: false,
+      { id, profile, handoff: false,
         project: createHash("sha256").update(cwd).digest("hex") })
-    if (pure) await f.bridge.setCodeMode(f.sid, false)
     const request = async (messages: Projected[], rules = system) =>
       f.lm.doStream(await f.context(messages, undefined, providerID, { system: rules }))
     const first = await request([human("earlier"), persistedAnswer, initial])
     const proc = f.procs[0]
     const current = proc.promptCalls[0].sessionId
-    const resume = pure === (format === "legacy string" || format === "atomic pure")
+    const resume = format !== "legacy string"
     expect(current === id).toBe(resume)
     expect(JSON.stringify(proc.promptCalls[0].blocks).includes("previous answer")).toBe(!resume)
     proc.send({ sessionUpdate: "agent_message_chunk", content: text("working") })
@@ -1641,9 +1942,9 @@ test.each(["Code Mode", "Pure ACP"].flatMap(mode =>
     }
     ack(proc)
     expectStop(await readAll(steered.stream))
-    const last = await request([human("next")], [harnessInstruction("NEW_RULE")])
+    const last = await request([human("next")], [text("default"), harnessInstruction("NEW_RULE")])
     expect(proc.promptCalls[2].sessionId).toBe(current)
-    expect(JSON.stringify(proc.promptCalls[2].blocks).includes("NEW_RULE")).toBe(!pure)
+    expect(JSON.stringify(proc.promptCalls[2].blocks).includes("NEW_RULE")).toBe(true)
     ack(proc)
     expectStop(await readAll(last.stream))
     expect(f.store.get(key)).toMatchObject({ id: current, handoff: false })
@@ -1670,13 +1971,13 @@ describe("parked primary output loss", () => {
     try {
       globalThis.setTimeout = ((fn: (...args: any[]) => void, ms?: number, ...args: any[]) => {
         const timer = schedule(fn, ms, ...args)
-        if (ms === 2000) callbacks.set(timer, () => fn(...args))
+        if (ms === 10_000) callbacks.set(timer, () => fn(...args))
         return timer
       }) as typeof setTimeout
       const parked = await parkPrimary(f, withdrawn ? "cancelled" : "delivered")
       const timer = parked.turn.awaitingSteer
       const expire = callbacks.get(timer)
-      if (!expire) throw new Error("Expected the parked reader's two-second deadline")
+      if (!expire) throw new Error("Expected the parked reader's ten-second deadline")
       clearTimeout(timer)
       return { ...parked, expire }
     } finally {
@@ -1684,17 +1985,14 @@ describe("parked primary output loss", () => {
     }
   }
 
-  test.each(["settled text", "withdrawn running tool", "empty", "reasoning only", "reset", "provider leave"])(
+  test.each(["settled text", "withdrawn running reply", "empty", "reasoning only", "reset", "provider leave"])(
     "%s: only lost visible output warns the next legitimate primary, once", (scenario) =>
     withPluginFixture(async (f) => {
-      const running = scenario === "withdrawn running tool"
-      if (running) await f.bridge.setCodeMode(f.sid, false)
+      const running = scenario === "withdrawn running reply"
       const { proc, session, turn, expire } = await capturePark(f, running)
       if (running) {
-        proc.send({ sessionUpdate: "tool_call", toolCallId: "PRIVATE_CALL", name: "run_command", status: "in_progress" })
-        proc.send({ sessionUpdate: "tool_call_update", toolCallId: "PRIVATE_CALL", status: "completed",
-          content: [{ type: "content", content: text("PRIVATE_RESULT") }] })
-        expect(turn.bufferedParts.find((p: Part) => p.type === "tool-result")).toMatchObject({ result: "PRIVATE_RESULT" })
+        proc.send({ sessionUpdate: "agent_message_chunk", content: text("PRIVATE_BUFFER") })
+        expect(turn.bufferedParts.find((p: Part) => p.type === "text-delta")).toMatchObject({ delta: "PRIVATE_BUFFER" })
       } else {
         if (scenario !== "empty") proc.send({
           sessionUpdate: scenario === "reasoning only" ? "agent_thought_chunk" : "agent_message_chunk",
@@ -1746,24 +2044,23 @@ function gateSetup(f: Fixture) {
   const entered = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   const bridge = f.bridge as any
-  const load = bridge.loadPersistedCooldown
-  bridge.loadPersistedCooldown = async () => {
-    bridge.loadPersistedCooldown = load
+  const ensure = bridge.ensureAcpSession
+  bridge.ensureAcpSession = async (...args: unknown[]) => {
+    bridge.ensureAcpSession = ensure
     entered.resolve()
     await release.promise
-    return load.call(bridge)
+    return ensure.apply(bridge, args)
   }
   return { entered: entered.promise, release: release.resolve }
 }
 
 describe("primary replay fences", () => {
-  test.each(["reset", "setCodeMode"])("%s during setup preserves dispatch and steering ownership", (mode) =>
+  test("reset during setup preserves dispatch and steering ownership", () =>
     withPluginFixture(async (f) => {
       const gate = gateSetup(f)
       const opening = f.primary([initial])
       await within(gate.entered, 500, "first setup")
-      if (mode === "reset") await f.bridge.resetSession(f.sid)
-      else await f.bridge.setCodeMode(f.sid, false)
+      await f.bridge.resetSession(f.sid)
       gate.release()
       const first = await within(opening, 500, "transparent retry")
       const proc = f.procs[0]
@@ -1808,53 +2105,7 @@ describe("primary replay fences", () => {
       expectStop(await readAll(next.stream))
     }))
 
-  test("Pure ACP: cancelling a legacy reader does not invalidate a prepared primary", () =>
-    withPluginFixture(async f => {
-      await f.bridge.setCodeMode(f.sid, false)
-      const { stream } = await f.lm.doStream({ prompt: lower([human("legacy")]), headers: { "x-opencode-session-id": f.sid } })
-      const next = await f.context([human("msg_m", "verified M")])
-      await stream.cancel()
-      expect(f.procs[0].cancelCalls).toEqual(["acp-session-1"])
-      f.procs[0].promptCalls[0].resolve({ stopReason: "cancelled" })
-      const primary = await f.lm.doStream(next)
-      expect(f.procs[0].promptCalls[1].blocks).toEqual([text("verified M")])
-      ack(f.procs[0])
-      expectStop(await readAll(primary.stream))
-    }))
-
-  test.each(["abort", "reader.cancel"])("Pure ACP: %s of an auxiliary leaves a concurrent primary untouched", action =>
-    withPluginFixture(async (f) => {
-      await f.bridge.setCodeMode(f.sid, false)
-      const abort = new AbortController()
-      const { stream } = await f.lm.doStream({
-        tools: [],
-        headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": "generate" },
-        prompt: lower([human("aux", "AUX")]), abortSignal: abort.signal,
-      })
-      await waitFor(() => !!f.procs[0]?.promptCalls.length, 500)
-      const proc = f.procs[0]
-      expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
-      expect(f.store.has(`antigravity-acp:session:${f.sid}`)).toBe(false)
-      const opts = await f.context([human("msg_m", "verified M")])
-      expect(opts.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual(["msg_m"])
-      const next = await within(Promise.resolve(f.lm.doStream(opts)), 500, "concurrent primary")
-      expect(f.procs[1].promptCalls.map(p => p.blocks)).toEqual([[text("verified M")]])
-      if (action === "reader.cancel") {
-        const reader = stream.getReader()
-        expect((await promptly(reader.read())).value?.type).toBe("stream-start")
-        await promptly(reader.cancel())
-      } else {
-        abort.abort()
-        expect((await promptly(readAll(stream))).filter((p) => p.type === "error")).toHaveLength(1)
-      }
-      expect(proc.isClosed).toBe(true)
-      expect(f.bridge.hasActiveTurn(f.sid)).toBe(true)
-      expect(f.procs[1].cancelCalls).toHaveLength(0)
-      ack(f.procs[1])
-      expectStop(await within(readAll(next.stream), 500, "primary completion"))
-    }))
-
-  test.each(["interrupt", "failed", "abort", "reset", "setCodeMode"])("%s retains the already dispatched human ID", (reason) =>
+  test.each(["interrupt", "failed", "abort", "reset"])("%s retains the already dispatched human ID", (reason) =>
     withPluginFixture(async (f) => {
       const abort = new AbortController()
       const first = await f.primary([initial], abort.signal)
@@ -1864,7 +2115,6 @@ describe("primary replay fences", () => {
       else if (reason === "failed") await f.emit("session.execution.failed", { sessionID: f.sid })
       else if (reason === "abort") abort.abort()
       else if (reason === "reset") await f.bridge.resetSession(f.sid)
-      else await f.bridge.setCodeMode(f.sid, false)
       const parts = await within(readAll(first.stream), 500, "interrupt before text")
       expect(parts.some((p) => p.type === "text-delta")).toBe(false)
       proc.promptCalls[0].resolve({ stopReason: "cancelled" })
@@ -1888,43 +2138,22 @@ describe("primary replay fences", () => {
       expectStop(await readAll(next.stream))
     }))
 
-  test.each(["delivery only", "cooldown"])("idle admission after %s does not revive a verified unsent prompt", (mode) =>
+  test("idle admission after delivery does not revive a verified unsent prompt", () =>
     withPluginFixture(async (f) => {
-      if (mode === "cooldown") {
-        const first = await f.primary([initial])
-        f.procs[0].promptCalls[0].reject(Object.assign(new Error("quota"), { acpData: { code: 429 } }))
-        expect((await readAll(first.stream)).at(-1)).toMatchObject({ finishReason: { raw: "quota_cooldown" } })
-      }
       const blocked = human("msg_blocked", "never resend")
       const opts = await f.context([blocked])
       expect(opts.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([blocked.id])
       const marker = { role: "assistant", id: "msg_local", content: [
-        { ...text("cooldown active"), providerMetadata: { [providerID]: { localStatus: true } } },
+        { ...text("not dispatched"), providerMetadata: { [providerID]: { localStatus: true } } },
       ] }
-      if (mode === "cooldown") {
-        const response = await f.lm.doStream(opts)
-        const parts = await readAll(response.stream)
-        expect(parts.at(-1)).toMatchObject({ finishReason: { raw: "circuit_open" } })
-        expect(hasStatus(parts, /cooldown/i)).toBe(true)
-        marker.content[0].text = parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
-        expect(f.procs[0].promptCalls).toHaveLength(1)
-      } else {
-        expect(f.bridge.steering.delivery(f.sid, opts)?.ids).toEqual([blocked.id])
-      }
+      expect(f.bridge.steering.delivery(f.sid, opts)?.ids).toEqual([blocked.id])
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
       await f.enqueue(another.id)
       await tick()
       await f.inbox("delivered", another.id)
       const ready = await f.context([blocked, marker, another])
       expect(ready.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([another.id])
-      if (mode === "delivery only") {
-        expect(f.bridge.steering.delivery(f.sid, ready)?.ids).toEqual([another.id])
-        return
-      }
-      const next = await f.bridge.createLanguageModel("claude-opus-5-5").doStream(ready)
-      expect(f.procs[0].promptCalls.slice(1).map((p) => p.blocks)).toEqual([[text("same")]])
-      ack(f.procs[0])
-      expectStop(await readAll(next.stream))
+      expect(f.bridge.steering.delivery(f.sid, ready)?.ids).toEqual([another.id])
     }))
 })
 
@@ -1937,7 +2166,7 @@ describe("overlapping primary replies", () => {
       expectStop(await readAll(first.stream))
       const key = `antigravity-acp:session:${f.sid}`
       const before = structuredClone(f.store.get(key))
-      const context = { system: [harnessInstruction("NEW_BASELINE")] }
+      const context = { system: [text("default"), harnessInstruction("NEW_BASELINE")] }
       const a = await f.lm.doStream(await f.context([initial], undefined, providerID, context))
       expect(JSON.stringify(proc.promptCalls[1].blocks)).toContain("NEW_BASELINE")
       proc.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
@@ -1953,10 +2182,11 @@ describe("overlapping primary replies", () => {
         { id: row.id!, type: "user" }], providerID, context))
       const b = await request(another)
       const reading = readAll(b.stream)
-      await waitFor(() => proc.promptCalls.length === 3, 500)
-      const [primary, steer] = proc.promptCalls.slice(1)
-      expect(JSON.stringify(steer.blocks)).toContain("NEW_SKILL")
-      expect(JSON.stringify(steer.blocks)).not.toContain("NEW_BASELINE")
+      await waitFor(() => proc.promptCalls.length === 4)
+      const [primary, update, steer] = proc.promptCalls.slice(1)
+      expect(update.blocks).toEqual([text("<system-update>\nNEW_SKILL\n</system-update>")])
+      expect(steer.blocks).toEqual([text("same")])
+      update.resolve({ stopReason: "end_turn" })
       if (outcome === "steer rejects") {
         primary.resolve({ stopReason: "end_turn" })
         await tick()
@@ -1973,7 +2203,7 @@ describe("overlapping primary replies", () => {
       const blocks = JSON.stringify(proc.promptCalls.at(-1)!.blocks)
       expect(blocks).toContain("later")
       expect(blocks.includes("NEW_BASELINE")).toBe(outcome === "primary rejects")
-      expect(blocks.includes("NEW_SKILL")).toBe(outcome !== "steer finishes first")
+      expect(blocks).not.toContain("NEW_SKILL")
       ack(proc)
       expectStop(await readAll(next.stream))
     }))
@@ -2081,27 +2311,6 @@ describe("overlapping primary replies", () => {
       expect(parts.at(-1)).toMatchObject({ finishReason: { raw: "end_turn" }, usage: { inputTokens: { total: 92 } } })
     }))
 
-  test("a later steer quota failure cannot rearm a successful main prompt's preamble", () =>
-    withPluginFixture(async (f) => {
-      ;(f.bridge as any).readPreamble = () => "FIRST_ONLY"
-      const { proc, session, turn, history } = await parkPrimary(f)
-      expect(proc.promptCalls[0].blocks).toEqual([text("FIRST_ONLY"), text("inspect")])
-      const b = await f.primary(history)
-      expect(session.activeTurn).toBe(turn)
-      expect(proc.promptCalls[1].blocks).toEqual([text("same"), expectedImage])
-      proc.promptCalls[0].resolve({ stopReason: "end_turn" })
-      await tick()
-      proc.promptCalls[1].reject(Object.assign(new Error("quota"), { acpData: { code: 429 } }))
-      const parts = await within(readAll(b.stream), 500, "steer quota")
-      expect(parts.at(-1)).toMatchObject({ finishReason: { raw: "quota_cooldown" } })
-      const other = f.bridge.createLanguageModel("claude-opus-5-5")
-      const next = await other.doStream(await f.context([human("msg_healthy", "healthy")]))
-      expect(proc.promptCalls[2].blocks).toEqual([text("healthy")])
-      expect(f.newSessionCalls).toBe(1)
-      ack(proc)
-      expectStop(await readAll(next.stream))
-    }))
-
   test("a resumed reader after settlement reports its own length finish and usage", () =>
     withPluginFixture(async (f) => {
       const { proc, session, turn, history } = await parkPrimary(f)
@@ -2165,7 +2374,7 @@ function notice(id: string, source = "subagent", body = "CHILD_RESULT") {
   const identity = source === "subagent" ? { childID: "ses_child", agent: "explore" }
     : source === "shell" ? { shellID: "sh_one", jobID: "job_one" } : { jobID: "job_one" }
   const metadata = { source, ...identity, state: "completed" }
-  const raw: Stored = { id, type: "synthetic", text: render("PRIVATE_RAW"),
+  const raw: Stored = { id, type: "synthetic", text: render(body),
     metadata: { ...metadata, extra: "PRIVATE_METADATA" } }
   const row: Projected = { ...human(id, render(body)), metadata: { ...metadata } }
   return { row, raw }
@@ -2179,7 +2388,7 @@ function projected(f: Fixture, rows: Projected[], notices: Stored[]) {
 function checkInputs(proc: FakeProc, expected: string[]) {
   const sent = JSON.stringify(proc.promptCalls.slice(1).flatMap((p) => p.blocks))
   expect(sent.match(/[A-Z]+_RESULT/g) ?? []).toEqual(expected)
-  expect(sent).not.toMatch(/PRIVATE_|UNTRUSTED_INBOX|tools\.opencode\.|session_move|This is your last step|previous answer|inspect/)
+  expect(sent).not.toMatch(/PRIVATE_METADATA|UNTRUSTED_INBOX|previous answer|inspect/)
   if (expected.some((s) => s !== "HUMAN_RESULT")) expect(sent).toMatch(/untrusted|background[- ]result/i)
 }
 
@@ -2196,7 +2405,7 @@ describe("projected background results and step limits", () => {
       expectStop(await readAll(response.stream))
     }))
 
-  test("a user shell command notification is not a background job result", () =>
+  test("a durable shell notification with user-command prefix reaches the model whole", () =>
     withPluginFixture(async (f) => {
       const n = notice("msg_manual", "shell", "SHELL_RESULT")
       delete n.raw.metadata!.jobID
@@ -2206,12 +2415,12 @@ describe("projected background results and step limits", () => {
       n.row.content = [text(prefix + n.row.content[0].text.replace("job_one", "sh_one"))]
       const opts = await projected(f, [n.row, initial], [n.raw])
       const response = await f.lm.doStream(opts)
-      expect(f.procs[0].promptCalls.map((p) => p.blocks)).toEqual([[text("inspect")]])
+      expect(f.procs[0].promptCalls[0].blocks).toEqual([text(n.raw.text!), text("inspect")])
       ack(f.procs[0])
       expectStop(await readAll(response.stream))
     }))
 
-  test.each(["running", "error", "cancelled"])("child displayed as %s keeps its result but not outstanding commands", (state) =>
+  test.each(["running", "error", "cancelled"])("child displayed as %s keeps the entire report including outstanding commands", (state) =>
     withPluginFixture(async (f) => {
       const n = notice("msg_running", "subagent", "CHILD_RESULT\n\nBackground work still running:\n- shell (sh_x): PRIVATE_COMMAND")
       n.row.content = [text(n.row.content[0].text.replace('state="completed"', `state="${state}"`))]
@@ -2220,12 +2429,12 @@ describe("projected background results and step limits", () => {
       const response = await f.lm.doStream(await projected(f, [n.row], [n.raw]))
       const sent = JSON.stringify(f.procs.flatMap((p) => p.promptCalls.map((call) => call.blocks)))
       expect(sent).toContain("CHILD_RESULT")
-      expect(sent).not.toMatch(/PRIVATE_COMMAND|shell \(sh_x\)/)
+      expect(sent).toContain("shell (sh_x): PRIVATE_COMMAND")
       ack(f.procs[0])
       expectStop(await readAll(response.stream))
     }))
 
-  test("HTML in child and shell output survives quoted command descriptors without exposing arguments", () =>
+  test("HTML in child and shell output survives quoted command descriptors including the host-rendered arguments", () =>
     withPluginFixture(async (f) => {
       const child = notice("msg_html", "subagent", '<div class="x">\nCHILD_RESULT')
       const shell = notice("msg_html_shell", "shell", '<span class="y">\nSHELL_RESULT')
@@ -2237,12 +2446,13 @@ describe("projected background results and step limits", () => {
       const sent = f.procs.flatMap((p) => p.promptCalls.flatMap((call) => call.blocks.map((b: any) => b.text))).join("\n")
       expect(sent).toContain('<div class="x">\nCHILD_RESULT')
       expect(sent).toContain('<span class="y">\nSHELL_RESULT')
-      expect(sent).not.toMatch(/pattern|--glob|PRIVATE_/)
+      expect(sent).toContain(command)
+      expect(sent).not.toContain("PRIVATE_METADATA")
       ack(f.procs[0])
       expectStop(await readAll(response.stream))
     }))
 
-  test("a delimiter inside a stored subagent description cannot turn its private suffix into output", () =>
+  test("a delimiter inside a stored subagent description survives without reparsing", () =>
     withPluginFixture(async (f) => {
       const split = notice("msg_split", "subagent", "SPLIT_RESULT")
       split.raw.description = 'PRIVATE_PREFIX">\nPRIVATE_SUFFIX'
@@ -2253,22 +2463,22 @@ describe("projected background results and step limits", () => {
       valid.raw.description = "PRIVATE_DESC"
       const opts = await projected(f, [split.row, valid.row, human("real", "HUMAN_RESULT")], [split.raw, valid.raw])
       expect(opts.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual(["real"])
-      expect(JSON.stringify(opts.prompt)).not.toMatch(/PRIVATE_|SPLIT_RESULT|description=/)
+      expect(JSON.stringify(opts.prompt)).toContain("SPLIT_RESULT")
       const response = await f.lm.doStream(opts)
       const blocks = f.procs.flatMap((p) => p.promptCalls.flatMap((c) => c.blocks))
-      expect(JSON.stringify(blocks)).not.toMatch(/PRIVATE_|SPLIT_RESULT|description=/)
+      expect(JSON.stringify(blocks)).not.toContain("PRIVATE_METADATA")
       const sent = blocks.map((b: any) => b.text).join("\n")
       expect(sent).toContain(html)
-      expect(sent.match(/[A-Z]+_RESULT/g)).toEqual(["CHILD_RESULT", "HUMAN_RESULT"])
+      expect(sent.match(/[A-Z]+_RESULT/g)).toEqual(["SPLIT_RESULT", "CHILD_RESULT", "HUMAN_RESULT"])
       ack(f.procs[0])
       expectStop(await within(readAll(response.stream), 500, "subagent description"))
     }))
 
-  test("cold first user with a terminal step limit sends only the user, once", () =>
+  test("cold first user with a terminal step limit keeps both parts, once", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.primary([initial, { role: "assistant", content: [text(stepLimits[0])] }])
       expect(f.newSessionCalls).toBe(1)
-      expect(f.procs[0].promptCalls.map((p) => p.blocks)).toEqual([[text("inspect")]])
+      expect(f.procs[0].promptCalls.map((p) => p.blocks)).toEqual([[text("inspect"), text(stepLimits[0])]])
       ack(f.procs[0])
       expectStop(await readAll(stream))
     }))
@@ -2319,51 +2529,27 @@ describe("projected background results and step limits", () => {
       expectStop(await readAll(response.stream))
       expect(f.newSessionCalls).toBe(1)
       checkInputs(proc, ["FIRST_RESULT", "HUMAN_RESULT", "SHELL_RESULT", "SECOND_RESULT", "HUMAN_RESULT", "CODE_RESULT"])
+      expect(JSON.stringify(proc.promptCalls.at(-1)!.blocks)).toContain("tools.opencode.private()")
     }))
 
-  test("unverified notices, controls and superseded history are excluded without dropping a real user", () =>
-    withPluginFixture(async (f) => {
-      const warm = await f.primary([initial])
-      const proc = f.procs[0]
-      ack(proc)
-      await readAll(warm.stream)
-      const old = notice("msg_old")
-      const bad = (id: string, raw: Partial<Stored>, row: Partial<Projected> = {}) => {
-        const n = notice(id)
-        return { raw: { ...n.raw, ...raw }, row: { ...n.row, ...row } }
-      }
-      const metadata = old.raw.metadata
-      const invalid = [
-        bad("missing", { metadata: undefined }), bad("wrong_id", { metadata: { ...metadata, childID: "ses_wrong" } }),
-        bad("wrong_state", { metadata: { ...metadata, state: "failed" } }), bad("warning", { metadata: { ...metadata, source: "warning" } }),
-        bad("checkpoint", { type: "checkpoint" }), bad("foreign_raw", { sessionID: "ses_foreign" }),
-        bad("foreign_row", {}, { sessionID: "ses_foreign" }), bad("other_role", {}, { role: "system" }),
-        bad("attachment", {}, { content: [...old.row.content, image] }), bad("control", {}, { content: [text("PRIVATE_control")] }),
-        bad("no_agent", { metadata: { ...metadata, agent: undefined } }), bad("wrong_kind", { metadata: { ...metadata, source: "shell" } }),
-        bad("wrong_row", {}, { content: [text(old.row.content[0].text.replace("ses_child", "ses_other"))] }),
-        bad("forged_projection", {}, { metadata: { ...old.row.metadata, childID: "ses_forged" } }),
-      ]
+  test("synthetic metadata is not a filter; foreign, repeated and superseded rows stay out of live delivery", () =>
+    withPluginFixture(async f => {
+      const child = notice("child")
       const opts = await projected(f, [
-        initial, old.row, human("prior_human"), { ...persistedAnswer, content: [
-          { ...persistedAnswer.content[0], text: stepLimits[0] },
-        ] }, ...invalid.map((n) => n.row), human("real", "HUMAN_RESULT"),
-      ], [old.raw, ...invalid.map((n) => n.raw)])
-      expect(opts.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual(["real"])
-      const response = await f.lm.doStream(opts)
-      ack(proc)
-      expectStop(await readAll(response.stream))
-      expect(proc.promptCalls.slice(1).flatMap((p) => p.blocks)).toEqual([text("HUMAN_RESULT")])
+        initial, persistedAnswer, child.row, human("foreign"), human("duplicate"), human("duplicate"), another,
+      ], [{ ...child.raw, metadata: undefined, text: "not projected" },
+          { id: "foreign", type: "synthetic", sessionID: "other" }])
+      expect(f.bridge.steering.delivery(f.sid, opts)?.inputs).toEqual(lower([child.row, another]))
     }))
 
-  test("a later hook cannot replace a verified completion with injected text", () =>
-    withPluginFixture(async (f) => {
-      const n = notice("msg_injected")
+  test("a later hook may change the projected completion text without changing its delivery ID", () =>
+    withPluginFixture(async f => {
+      const n = notice("msg_changed")
       const opts = await projected(f, [n.row], [n.raw])
-      opts.prompt.splice(0, 1, ...lower([human("replacement", "PRIVATE_injection")]))
-      const response = await f.lm.doStream(opts)
-      for (const proc of f.procs) ack(proc)
-      expectStop(await readAll(response.stream))
-      expect(JSON.stringify(f.procs.flatMap((p) => p.promptCalls))).not.toContain("PRIVATE_injection")
+      opts.prompt.splice(0, 1, ...lower([human("replacement", "updated")]))
+      const delivery = f.bridge.steering.delivery(f.sid, opts)!
+      expect(delivery.ids).toEqual([n.row.id!])
+      expect(delivery.inputs[0].content).toEqual([text("updated")])
     }))
 
   test.each(stepLimits)("detached result waits for completion and human writes before the limit: %s", (limit) =>
@@ -2380,10 +2566,12 @@ describe("projected background results and step limits", () => {
       const response = Promise.resolve(f.lm.doStream(opts))
       await tick()
       expect(step.released()).toBe(false)
-      expect(step.proc.promptCalls).toHaveLength(3)
+      expect(step.proc.promptCalls).toHaveLength(4)
+      expect(step.proc.promptCalls[3].blocks).toEqual([text(limit)])
       checkInputs(step.proc, ["CHILD_RESULT", "HUMAN_RESULT"])
+      for (const prior of step.proc.promptCalls.slice(0, -1)) prior.resolve({ stopReason: "end_turn" })
       gate.resolve()
-      expect(await within(step.relay, 500, "background writes")).toEqual({ content: [text("real result")], isError: false })
+      expect(await within(step.relay, 500, "background writes")).toEqual({ content: [text("real result"), shortImage], isError: false })
       expect(step.session.activeTurn).toBe(step.turn)
       expect(step.proc.cancelCalls).toHaveLength(0)
       ack(step.proc)
@@ -2408,7 +2596,7 @@ describe("primary detached tool roundtrip", () => {
       if (typeof request !== "number") throw new Error("Missing B request")
       const response = await within(Promise.resolve(f.lm.doStream(b)), 500, "refuse B")
       const reading = collectParts(response.stream)
-      expect(await within(relay, 500, "real result")).toEqual({ content: [text("real result")], isError: false })
+      expect(await within(relay, 500, "real result")).toEqual({ content: [text("real result"), shortImage], isError: false })
       const duplicate = await within(Promise.resolve(f.lm.doStream(b)), 500, "identical SDK request")
       expectStop(await within(readAll(duplicate.stream), 500, "duplicate refusal"))
       expect(session.activeTurn).toBe(turn)
@@ -2464,7 +2652,7 @@ describe("primary detached tool roundtrip", () => {
       }
       expect(step.released()).toBe(false)
       const response = await within(Promise.resolve(f.lm.doStream(opts)), 500, "reattach after refusal")
-      expect(await within(step.relay, 500, "refusal relay")).toEqual({ content: [text("real result")], isError: false })
+      expect(await within(step.relay, 500, "refusal relay")).toEqual({ content: [text("real result"), shortImage], isError: false })
       expect(session.activeTurn).toBe(turn)
       expect(session.settlingOwner).toBe(owner)
       expect(turn.pendingMcpCalls.size).toBe(0)
@@ -2502,6 +2690,7 @@ describe("primary detached tool roundtrip", () => {
       result.output.value.push(text("ERROR: Cannot read audio (this model does not support audio input). Inform the user."))
       options.prompt.splice(index + 1, 1)
       const response = await f.lm.doStream(options)
+      step.proc.promptCalls[0].resolve({ stopReason: "end_turn" })
       expect(await within(step.relay, 500, "audio relay")).toMatchObject({ isError: false })
       expect(step.session.activeTurn).toBe(step.turn)
       expect(step.proc.promptCalls.slice(1).map((p) => p.blocks)).toEqual([[label, expectedImage]])
@@ -2528,7 +2717,8 @@ describe("primary detached tool roundtrip", () => {
       expect(proc.cancelCalls).toHaveLength(0)
       expect(step.released()).toBe(false)
       written.resolve()
-      expect(await within(step.relay, 500, "B relay")).toEqual({ content: [text("real result")], isError: false })
+      proc.promptCalls[0].resolve({ stopReason: "end_turn" })
+      expect(await within(step.relay, 500, "B relay")).toEqual({ content: [text("real result"), shortImage], isError: false })
       const parts = await within(reading, 500, "yield for C")
       expectYield(parts)
       const providerMetadata = parts.find((p) => p.type === "text-end")?.providerMetadata
@@ -2610,17 +2800,19 @@ describe("primary detached tool roundtrip", () => {
       expectStop(await readAll(response.stream))
     }))
 
-  test("a synthetic user and an unverified attachment cannot be sent after the tool result", () =>
-    withPluginFixture(async (f) => {
+  test("projected synthetic and attachment rows stay in order after the tool result", () =>
+    withPluginFixture(async f => {
       const step = await detached(f)
       const options = await f.context([...step.messages, human("machine"), attached], [
-        { id: initial.id, type: "user" }, { id: "machine", type: "synthetic" },
+        { id: initial.id, type: "user" }, { id: "machine", type: "synthetic" }, { id: attached.id, type: "user" },
       ])
       const response = await f.lm.doStream(options)
+      await waitFor(() => step.proc.promptCalls.length === 3)
+      for (const prior of step.proc.promptCalls.slice(0, -1)) prior.resolve({ stopReason: "end_turn" })
       expect(await within(step.relay, 500, "relay")).toMatchObject({ isError: false })
-      expect(step.proc.promptCalls).toHaveLength(1)
+      expect(step.proc.promptCalls.slice(1).map(p => p.blocks)).toEqual([[text("machine")], [text("same"), expectedImage]])
       ack(step.proc)
-      expectStop(await within(readAll(response.stream), 500, "filtered result"))
+      expectStop(await within(readAll(response.stream), 500, "projected result"))
     }))
 
   test("a late unverified user cannot borrow a verified delivery ID after SDK lowering", () =>
@@ -2638,7 +2830,7 @@ describe("primary detached tool roundtrip", () => {
       if (!sent.length) expect(parts.some((p) => p.type === "text-delta" && /resend|verify|again/i.test(p.delta))).toBe(true)
     }))
 
-  test.each([0, 1])("queue + steer gates MCP on both writes, not replies (write %i flushes first)", (index) =>
+  test.each([0, 1])("queue + steer gates MCP on both writes and predecessor replies (write %i flushes first)", (index) =>
     withPluginFixture(async (f) => {
       const step = await detached(f)
       const { proc, session, turn } = step
@@ -2650,7 +2842,7 @@ describe("primary detached tool roundtrip", () => {
       expect(proc.promptCalls).toHaveLength(1)
       expect(step.released()).toBe(false)
       const options = await f.context([
-        ...step.messages, human("foreign"), attached, human("machine"), another, human("control"),
+        ...step.messages, { ...human("foreign"), sessionID: "other" }, attached, another, human("control"),
       ], [
         { id: initial.id, type: "user" }, { id: attached.id, type: "user" },
         { id: "machine", type: "synthetic" }, { id: another.id, type: "user" }, { id: "control", type: "move" },
@@ -2667,7 +2859,10 @@ describe("primary detached tool roundtrip", () => {
       expect(step.released()).toBe(false)
       expect(session.activeTurn).toBe(turn)
       gates[1 - index].resolve()
-      expect(await within(step.relay, 500, "MCP write barrier")).toEqual({ content: [text("real result")], isError: false })
+      await waitFor(() => proc.promptCalls.length === 3)
+      expect(step.released()).toBe(false)
+      for (const prior of proc.promptCalls.slice(0, -1)) prior.resolve({ stopReason: "end_turn" })
+      expect(await within(step.relay, 500, "MCP write barrier")).toEqual({ content: [text("real result"), shortImage], isError: false })
       expect(proc.promptCalls.map((p) => p.blocks)).toEqual([[text("inspect")], [text("same"), expectedImage], [text("same")]])
       expect(proc.promptCalls.every((p) => p.sessionId === "acp-session-1")).toBe(true)
       const { stream } = await within(response, 500, "reattach")
@@ -2693,7 +2888,7 @@ describe("primary detached tool roundtrip", () => {
       const step = await detached(f)
       const { proc } = step
       const response = await f.primary(step.messages)
-      expect(await within(step.relay, 500, "relay")).toEqual({ content: [text("real result")], isError: false })
+      expect(await within(step.relay, 500, "relay")).toEqual({ content: [text("real result"), shortImage], isError: false })
       const duplicate = await within(f.primary(step.messages), 500, "duplicate")
       expectStop(await within(readAll(duplicate.stream), 500, "duplicate stop"))
       expect(step.session.activeTurn).toBe(step.turn)
@@ -2701,6 +2896,67 @@ describe("primary detached tool roundtrip", () => {
       expect(proc.cancelCalls).toHaveLength(0)
       ack(proc)
       expectStop(await readAll(response.stream))
+    }))
+
+  test("fidelity: verified tool images return on the MCP call, not as a user message", () =>
+    withPluginFixture(async f => {
+      const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+      const step = await detached(f, initial, { type: "content", value: [
+        text("observation"), { type: "file", mime: "image/png", uri: `data:image/png;base64,${data}` },
+      ] })
+      const { stream } = await f.primary(step.messages)
+      const result = await within(step.relay, 500, "image relay")
+      ack(step.proc)
+      expectStop(await readAll(stream))
+      expect(result).toEqual({ content: [text("observation"), { type: "image", mimeType: "image/png", data }], isError: false })
+      expect(step.proc.promptCalls).toHaveLength(1)
+    }))
+
+  test.each([false, true])("fidelity: grouped images stay with their result IDs; swapped=%s", swapped =>
+    withPluginFixture(async f => {
+      const labels = ["tool_A", "tool_B"]
+      const values = labels.map((_, index) => Buffer.alloc(48, index + 1).toString("base64"))
+      const rows = labels.map((id, i) => ({ role: "tool", content: [{
+        type: "tool-result", id, name: "read", result: { type: "content",
+          value: [text("result"), { type: "file", mime: "image/png", uri: `data:image/png;base64,${values[i]}` }] },
+      }] }))
+      const options = await f.context([initial, ...rows, another])
+      const envelope = options.prompt.at(-2) as any
+      expect(envelope.content[0]).toEqual(text("Attached media from tool result:"))
+      if (swapped) [envelope.content[1], envelope.content[2]] = [envelope.content[2], envelope.content[1]]
+      const delivery = f.bridge.steering.delivery(f.sid, options)!
+      expect(delivery.unverified).toBe(swapped)
+      for (const [i, id] of labels.entries()) {
+        expect(delivery.toolMedia?.get(id)).toEqual([swapped ? omittedToolAttachment :
+          { type: "image", mimeType: "image/png", data: values[i] }])
+      }
+      expect(delivery.ids).toEqual(swapped ? [] : [another.id])
+    }))
+
+  test("fidelity: execute discovery and the queued prompt round trip without argument rewrites", () =>
+    withPluginFixture(async f => {
+      const discovered = 'tools.opencode.session.prompt'
+      const codes = ['return search({namespace:"opencode.session"})',
+        `return await ${discovered}({sessionID:"ses_target",text:"hello",queue:true})`]
+      const values = [{ items: [{ path: discovered, signature: "(sessionID: string)" }] }, { delivered: true }]
+      const rows: Projected[] = [initial]
+      let response = await f.primary(rows)
+      const proc = f.procs[0]
+      for (const [i, code] of codes.entries()) {
+        const result = proc.wire.execute(code)
+        const parts = await within(readAll(response.stream), 500, "execute")
+        const calls = parts.filter(p => p.type === "tool-call")
+        expect(calls).toHaveLength(1)
+        expect(JSON.parse(calls[0].input)).toEqual({ code })
+        const tool = { name: calls[0].toolName, id: calls[0].toolCallId }
+        rows.push({ role: "assistant", content: [{ type: "tool-call", ...tool, input: { code } }] },
+          { role: "tool", content: [{ type: "tool-result", ...tool, result: { type: "json", value: values[i] } }] })
+        response = await f.primary(rows)
+        expect(await result).toEqual({ content: [text(JSON.stringify(values[i]))], isError: false })
+      }
+      ack(proc)
+      expectStop(await readAll(response.stream))
+      expect(proc.promptCalls).toHaveLength(1)
     }))
 
   test("orphan after detached record eviction cannot supersede an owner or swallow a genuinely new user", () =>
@@ -2773,7 +3029,6 @@ describe("explicit bridge steering", () => {
       const relay = (f.bridge as any).handleIncomingMcpCall(f.sid, "execute", { code: "1" }, signal.signal)
       const session = (f.bridge as any).sessions.get(f.sid)
       const turn = session.activeTurn
-      expect(turn.guard).toBeDefined()
       expect(turn.flushTimer).toBeDefined()
 
       const firstParts = collectParts(first)
@@ -2788,8 +3043,7 @@ describe("explicit bridge steering", () => {
       await promptly(f.bridge.handleSteer(f.sid))
       expect(proc.cancelCalls).toEqual(["acp-session-1"])
 
-      // Turn cleanup: guard, flush timer, queued calls, and pending MCP calls are resolved isError.
-      expect(turn.guard).toBeUndefined()
+      // Turn cleanup: flush timer, queued calls, and pending MCP calls are resolved isError.
       expect(turn.flushTimer).toBeUndefined()
       expect(turn.pendingMcpCalls.size).toBe(0)
       expect(turn.dispatchedCallIds.size).toBe(0)
@@ -3127,21 +3381,20 @@ describe("superseded turn cleanup", () => {
       expect(f.bridge.getState(f.sid)).toMatchObject({ busy: false, lastError: PROMPT_FAILED })
     }))
 
-  test("upstream quota rejection still halts the turn with the existing clean quota_cooldown stop", () =>
+  test("upstream quota rejection still halts the turn with the existing clean quota_exhausted stop", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.open()
       const proc = f.procs[0]
 
       proc.promptCalls[0].reject(
-        new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached"),
+        Object.assign(new Error("Request failed"), { acpData: { code: 429 } }),
       )
       const parts = await readAll(stream)
       expect(parts.some((p) => p.type === "error")).toBe(false)
       expect(parts.at(-1)).toMatchObject({
         type: "finish",
-        finishReason: { unified: "stop", raw: "quota_cooldown" },
+        finishReason: { unified: "stop", raw: "quota_exhausted" },
       })
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
       // The proc/session survive for a healthy pool (existing quota semantics).
       expect(f.bridge.getState(f.sid).acpSessionId).toBe("acp-session-1")
@@ -3316,55 +3569,8 @@ describe("steered detached tool continuation", () => {
 })
 
 describe("pending permissions on steer", () => {
-  const permissionRequest: AcpPermissionRequestParams = {
-    sessionId: "acp-session-1",
-    toolCall: { toolCallId: "tc-permission", name: "run_command", title: "Run command" },
-    options: [
-      { optionId: "allow", name: "Allow", kind: "allow_once" },
-      { optionId: "deny", name: "Deny", kind: "reject_once" },
-    ],
-  }
-
-  test("a pending interactive permission assertion resolves cancelled when steered", () =>
-    withPluginFixture(async (f) => {
-      await f.bridge.setCodeMode(f.sid, false)
-      await f.bridge.setMode(f.sid, "default")
-      const approvalGate = Promise.withResolvers<void>()
-      let assertCalls = 0
-      f.setPermissionAssert(() => {
-        assertCalls++
-        return Effect.promise(() => approvalGate.promise)
-      })
-      const { stream } = await f.open()
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const turn = session.activeTurn
-
-      const pending = proc.permission(permissionRequest)
-      await waitFor(() => assertCalls === 1)
-      expect(turn.pendingPermissionCancels?.size ?? 0).toBe(1)
-
-      await promptly(f.bridge.handleSteer(f.sid))
-      const outcome = await promptly(pending)
-      expect(outcome).toEqual({ outcome: "cancelled" })
-      expect(turn.pendingPermissionCancels?.size ?? 0).toBe(0)
-
-      // Even if the underlying assertion later resolves, the request stays cancelled.
-      approvalGate.resolve()
-      await tick()
-      expect(await promptly(pending)).toEqual({ outcome: "cancelled" })
-      const parts = await readAll(stream)
-      expect(parts.some((p) => p.type === "error")).toBe(false)
-      expect(parts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "steered" },
-      })
-      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-    }))
-
   test("late permission requests after steer are cancelled even in auto mode or for mcp_oc tools", () =>
     withPluginFixture(async (f) => {
-      await f.bridge.setCodeMode(f.sid, false)
       const { stream } = await f.open()
       const proc = f.procs[0]
       await promptly(f.bridge.handleSteer(f.sid))
@@ -3389,172 +3595,48 @@ describe("pending permissions on steer", () => {
 })
 
 describe("late upstream API failures racing with steer", () => {
-  test("late 429 prompt rejection trips the pool breaker before releasing settlement", () =>
-    withPluginFixture(async (f) => {
-      const { stream: first } = await f.open({ text: "A" })
+  test.each([429, 403])("late %i after steer does not block the waiting request", code =>
+    withPluginFixture(async f => {
+      const first = await f.open({ text: "A" })
       const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const partsA = collectParts(first)
-      await promptly(f.bridge.handleSteer(f.sid))
-      await promptly(partsA.finished)
-
-      const followUp = f.open({ text: "follow-up" })
-      await new Promise((r) => setTimeout(r, 20))
-      expect(proc.promptCalls).toHaveLength(1)
-      expect(session.settlingPrompt).toBeDefined()
-
-      proc.promptCalls[0].reject(
-        new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached"),
-      )
-      const blocked = await promptly(followUp)
-      const blockedParts = await readAll(blocked.stream)
-      expect(blockedParts.some((p) => p.type === "error")).toBe(false)
-      expect(blockedParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
-      expect(JSON.stringify(blockedParts)).toContain("cooldown active")
-      expect(proc.promptCalls).toHaveLength(1)
-      expect(proc.isClosed).toBe(false)
-      expect(proc.notifyCancelCalls).toEqual(["acp-session-1"])
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
-      expect(session.settlingPrompt).toBeUndefined()
-
-      // An unrelated model pool proceeds on the same warm session.
-      const other = await promptly(f.open({ text: "other pool", model: "claude-opus-5-5" }))
-      expect(f.procs).toHaveLength(1)
-      expect(proc.promptCalls).toHaveLength(2)
-      expect(proc.promptCalls[1].sessionId).toBe("acp-session-1")
-      proc.promptCalls[1].resolve({ stopReason: "end_turn" })
-      const otherParts = await readAll(other.stream)
-      expect(otherParts.some((p) => p.type === "error")).toBe(false)
-      expect(otherParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "end_turn" },
-      })
-    }))
-
-  test("late 429 agent_message_chunk trips the pool breaker before releasing settlement", () =>
-    withPluginFixture(async (f) => {
-      const { stream: first } = await f.open({ text: "A" })
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const partsA = collectParts(first)
-      await promptly(f.bridge.handleSteer(f.sid))
-      await promptly(partsA.finished)
-
-      const followUp = f.open({ text: "follow-up" })
-      await new Promise((r) => setTimeout(r, 20))
-      expect(proc.promptCalls).toHaveLength(1)
-
-      proc.send({
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: "API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached" },
-      })
-      // Breaker tripped while the cancelled prompt still owns the barrier.
-      expect(session.settlingPrompt).toBeDefined()
-      expect(session.settlingOwner?.turn.abortedOnApiError).toBe(true)
-      expect(proc.notifyCancelCalls).toEqual(["acp-session-1"])
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
-
-      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-      const blocked = await promptly(followUp)
-      const blockedParts = await readAll(blocked.stream)
-      expect(blockedParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
-      expect(JSON.stringify(blockedParts)).toContain("cooldown active")
-      expect(proc.promptCalls).toHaveLength(1)
-      expect(session.settlingPrompt).toBeUndefined()
-
-      // An unrelated model pool proceeds.
-      const other = await promptly(f.open({ text: "other pool", model: "claude-opus-5-5" }))
-      expect(proc.promptCalls).toHaveLength(2)
-      proc.promptCalls[1].resolve({ stopReason: "end_turn" })
-      const otherParts = await readAll(other.stream)
-      expect(otherParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "end_turn" },
-      })
-    }))
-
-  test("late 403 agent_message_chunk tears down the proc and blocks every pool", () =>
-    withPluginFixture(async (f) => {
-      const { stream: first } = await f.open({ text: "A" })
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const partsA = collectParts(first)
-      await promptly(f.bridge.handleSteer(f.sid))
-      await promptly(partsA.finished)
-      expect(session.settlingOwner?.proc).toBe(proc)
-      expect(f.store.get(`antigravity-acp:session:${f.sid}`)).toMatchObject({ profile: "opencode-harness-v1", id: "acp-session-1" })
-
-      proc.send({
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: "API error (attempt 1): PERMISSION_DENIED (code 403)" },
-      })
+      await f.bridge.handleSteer(f.sid)
+      await readAll(first.stream)
+      const waiting = f.open({ text: "follow-up" })
       await tick()
-      expect(session.settlingPrompt).toBeUndefined()
-      expect(session.settlingOwner).toBeUndefined()
-      expect(proc.isClosed).toBe(true)
-      expect(proc.notifyCancelCalls).toEqual(["acp-session-1"])
-      expect(f.bridge.getState(f.sid)).toMatchObject({ connected: false, acpSessionId: null })
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
-      expect(f.store.has(`antigravity-acp:session:${f.sid}`)).toBe(false)
-
-      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-      const gemini = await promptly(f.open({ text: "gemini", model: "gemini-4-neon" }))
-      const geminiParts = await readAll(gemini.stream)
-      expect(geminiParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
-      const claude = await promptly(f.open({ text: "claude", model: "claude-opus-5-5" }))
-      const claudeParts = await readAll(claude.stream)
-      expect(claudeParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
       expect(proc.promptCalls).toHaveLength(1)
-      expect(f.procs).toHaveLength(1)
+      proc.promptCalls[0].reject(Object.assign(new Error("Request failed"), { acpData: { code } }))
+      const next = await within(waiting, 500, "settled follow-up")
+      const current = f.procs.at(-1)!
+      expect(current.promptCalls.at(-1)!.blocks).toEqual([text("follow-up")])
+      ack(current)
+      expectStop(await readAll(next.stream))
     }))
-})
 
-describe("steered first prompt preamble persistence", () => {
-  test("preamble delivery marker is persisted when a steered first prompt resolves cleanly", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-steer-preamble-"))
-    const file = path.join(dir, "preamble.md")
-    fs.writeFileSync(file, "STEERING_PRELUDE")
-    process.env.ANTIGRAVITY_ACP_PREAMBLE = "on"
-    process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE = file
-    try {
-      await withPluginFixture(async (f) => {
-        const { stream } = await f.open({ text: "first" })
-        const proc = f.procs[0]
-        expect(JSON.stringify(proc.promptCalls[0].blocks)).toContain("STEERING_PRELUDE")
-        const key = `antigravity-acp:preamble:${f.sid}`
-        expect(f.store.has(key)).toBe(false)
+  test("late 429 in model prose cannot classify a cancelled request", () =>
+    withPluginFixture(async f => {
+      const { stream } = await f.open({ text: "A" })
+      const proc = f.procs[0]
+      await f.bridge.handleSteer(f.sid)
+      await readAll(stream)
+      expect(proc.isClosed).toBe(false)
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text("API error (attempt 1): (code 429)") })
+      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
+      await tick()
+      expect(proc.notifyCancelCalls).toEqual([])
+    }))
 
-        await promptly(f.bridge.handleSteer(f.sid))
-        await tick()
-        // Steering alone does not persist the marker while the prompt is unsettled.
-        expect(f.store.has(key)).toBe(false)
-
-        proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-        await waitFor(() => f.store.get(key) === "acp-session-1")
-        const parts = await readAll(stream)
-        expect(parts.some((p) => p.type === "error")).toBe(false)
-        expect(parts.at(-1)).toMatchObject({
-          type: "finish",
-          finishReason: { unified: "stop", raw: "steered" },
-        })
-      })
-    } finally {
-      delete process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE
-      fs.rmSync(dir, { recursive: true, force: true })
-    }
-  })
+  test("late 403 in model prose cannot classify a cancelled request", () =>
+    withPluginFixture(async f => {
+      const { stream } = await f.open({ text: "A" })
+      const proc = f.procs[0]
+      await f.bridge.handleSteer(f.sid)
+      await readAll(stream)
+      expect(proc.isClosed).toBe(false)
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text("API error (attempt 1): (code 403)") })
+      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
+      await tick()
+      expect(proc.notifyCancelCalls).toEqual([])
+    }))
 })
 
 describe("retained detached stop entries", () => {
@@ -3685,167 +3767,8 @@ describe("retained detached stop entries", () => {
     }))
 })
 
-describe("permission interruption and promptSettled guards", () => {
-  const permissionRequest: AcpPermissionRequestParams = {
-    sessionId: "acp-session-1",
-    toolCall: { toolCallId: "tc-permission", name: "run_command", title: "Run command" },
-    options: [
-      { optionId: "allow", name: "Allow", kind: "allow_once" },
-      { optionId: "deny", name: "Deny", kind: "reject_once" },
-    ],
-  }
-
-  test("pending interactive permission assertion is interrupted and resolves cancelled when steered", () =>
-    withPluginFixture(async (f) => {
-      await f.bridge.setCodeMode(f.sid, false)
-      await f.bridge.setMode(f.sid, "default")
-      let interrupted = false
-      f.setPermissionAssert(() =>
-        Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => { interrupted = true }))),
-      )
-      const { stream } = await f.open()
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const turn = session.activeTurn
-
-      const pending = proc.permission(permissionRequest)
-      await waitFor(() => (turn.pendingPermissionCancels?.size ?? 0) === 1)
-      await promptly(f.bridge.handleSteer(f.sid))
-
-      expect(await promptly(pending)).toEqual({ outcome: "cancelled" })
-      await waitFor(() => interrupted)
-      expect(interrupted).toBe(true)
-      expect(turn.pendingPermissionCancels?.size ?? 0).toBe(0)
-      const parts = await readAll(stream)
-      expect(parts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "steered" },
-      })
-      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-    }))
-
-  test("ordinary prompt rejection cancels pending interactive permission assertions", () =>
-    withPluginFixture(async (f) => {
-      await f.bridge.setCodeMode(f.sid, false)
-      await f.bridge.setMode(f.sid, "default")
-      let interrupted = false
-      f.setPermissionAssert(() =>
-        Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => { interrupted = true }))),
-      )
-      const { stream } = await f.open()
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const turn = session.activeTurn
-
-      const pending = proc.permission(permissionRequest)
-      await waitFor(() => (turn.pendingPermissionCancels?.size ?? 0) === 1)
-      proc.promptCalls[0].reject(new Error("upstream prompt failed"))
-
-      expect(await promptly(pending)).toEqual({ outcome: "cancelled" })
-      await waitFor(() => interrupted)
-      expect(turn.pendingPermissionCancels?.size ?? 0).toBe(0)
-      const parts = await readAll(stream)
-      const errors = parts.filter((p) => p.type === "error")
-      expect(errors).toHaveLength(1)
-      expect((errors[0] as any).error.message).toBe(PROMPT_FAILED)
-      expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
-    }))
-
-  test("parked prompt settlement cancels pending interactive permission assertions", () =>
-    withPluginFixture(async (f) => {
-      await f.bridge.setCodeMode(f.sid, false)
-      await f.bridge.setMode(f.sid, "default")
-      let interrupted = false
-      f.setPermissionAssert(() =>
-        Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => { interrupted = true }))),
-      )
-      const { proc, session, turn } = await parkPrimary(f)
-      expect(turn.controller).toBeUndefined()
-
-      const pending = proc.permission(permissionRequest)
-      await waitFor(() => (turn.pendingPermissionCancels?.size ?? 0) === 1)
-      proc.promptCalls[0].resolve({ stopReason: "end_turn" })
-
-      expect(await promptly(pending)).toEqual({ outcome: "cancelled" })
-      await waitFor(() => interrupted)
-      await waitFor(() => turn.promptSettled)
-      expect(interrupted).toBe(true)
-      expect(turn.pendingPermissionCancels?.size ?? 0).toBe(0)
-      expect(session.activeTurn).toBe(turn)
-      expect(f.bridge.hasActiveTurn(f.sid)).toBe(true)
-    }))
-
-  test("late permission approval cannot return selected once promptSettled is true", () =>
-    withPluginFixture(async (f) => {
-      await f.bridge.setCodeMode(f.sid, false)
-      await f.bridge.setMode(f.sid, "default")
-      const approvalGate = Promise.withResolvers<void>()
-      let assertCalls = 0
-      f.setPermissionAssert(() => {
-        assertCalls++
-        return Effect.promise(() => approvalGate.promise)
-      })
-      const { stream } = await f.open()
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const turn = session.activeTurn
-      const pending = proc.permission(permissionRequest)
-      await waitFor(() => assertCalls === 1)
-
-      // Simulate prompt settlement racing ahead of the approval resolution
-      // without cancelling: the post-await recheck must still refuse selected.
-      turn.promptSettled = true
-      approvalGate.resolve()
-      expect(await promptly(pending)).toEqual({ outcome: "cancelled" })
-      await waitFor(() => (turn.pendingPermissionCancels?.size ?? 0) === 0)
-
-      proc.promptCalls[0].resolve({ stopReason: "end_turn" })
-      const parts = await readAll(stream)
-      expect(parts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "end_turn" },
-      })
-    }))
-})
-
-describe("final stdout API failures and structured breaker errors", () => {
-  test("late 403 prompt rejection after steer tears down the proc and trips the global breaker", () =>
-    withPluginFixture(async (f) => {
-      const { stream: first } = await f.open({ text: "A" })
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const partsA = collectParts(first)
-      await promptly(f.bridge.handleSteer(f.sid))
-      await promptly(partsA.finished)
-      const followUp = f.open({ text: "follow-up" })
-      await new Promise((r) => setTimeout(r, 20))
-      expect(proc.promptCalls).toHaveLength(1)
-      expect(session.settlingPrompt).toBeDefined()
-
-      proc.promptCalls[0].reject(new Error("API error (attempt 1): PERMISSION_DENIED (code 403)"))
-      const blocked = await promptly(followUp)
-      const blockedParts = await readAll(blocked.stream)
-      expect(blockedParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
-      expect(proc.isClosed).toBe(true)
-      expect(proc.notifyCancelCalls).toEqual(["acp-session-1"])
-      expect(f.bridge.getState(f.sid)).toMatchObject({ connected: false, acpSessionId: null })
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
-      await tick()
-      expect(f.store.has(`antigravity-acp:session:${f.sid}`)).toBe(false)
-      expect(proc.promptCalls).toHaveLength(1)
-
-      const claude = await promptly(f.open({ text: "claude", model: "claude-opus-5-5" }))
-      const claudeParts = await readAll(claude.stream)
-      expect(claudeParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
-    }))
-
-  test("structured quota rejection with a generic message trips the pool breaker on an active turn", () =>
+describe("final stdout API failures and structured request errors", () => {
+  test("structured quota rejection with a generic message halts only this request on an active turn", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.open({ text: "A" })
       const proc = f.procs[0]
@@ -3855,15 +3778,14 @@ describe("final stdout API failures and structured breaker errors", () => {
       expect(parts.some((p) => p.type === "error")).toBe(false)
       expect(parts.at(-1)).toMatchObject({
         type: "finish",
-        finishReason: { unified: "stop", raw: "quota_cooldown" },
+        finishReason: { unified: "stop", raw: "quota_exhausted" },
       })
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
       expect(f.bridge.getState(f.sid).acpSessionId).toBe("acp-session-1")
       expect(proc.isClosed).toBe(false)
       expect(proc.notifyCancelCalls).toEqual(["acp-session-1"])
     }))
 
-  test("structured permission-denied rejection with a generic message trips the global breaker on an active turn", () =>
+  test("structured permission-denied rejection with a generic message halts only this request on an active turn", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.open({ text: "A" })
       const proc = f.procs[0]
@@ -3877,195 +3799,23 @@ describe("final stdout API failures and structured breaker errors", () => {
       })
       expect(proc.isClosed).toBe(true)
       expect(f.bridge.getState(f.sid)).toMatchObject({ connected: false, acpSessionId: null })
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
       await tick()
       expect(f.store.has(`antigravity-acp:session:${f.sid}`)).toBe(false)
     }))
 
-  test("late structured quota rejection after steer trips the pool breaker before releasing settlement", () =>
-    withPluginFixture(async (f) => {
-      const { stream: first } = await f.open({ text: "A" })
+  test("final stdout 429 in model prose cannot classify a cancelled request", () =>
+    withPluginFixture(async f => {
+      const { stream } = await f.open({ text: "A" })
       const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const partsA = collectParts(first)
-      await promptly(f.bridge.handleSteer(f.sid))
-      await promptly(partsA.finished)
-      const followUp = f.open({ text: "follow-up" })
-      await new Promise((r) => setTimeout(r, 20))
-      expect(proc.promptCalls).toHaveLength(1)
-
-      const err = Object.assign(new Error("Request failed"), { acpData: { status: "RESOURCE_EXHAUSTED" } })
-      proc.promptCalls[0].reject(err)
-      const blocked = await promptly(followUp)
-      const blockedParts = await readAll(blocked.stream)
-      expect(blockedParts.some((p) => p.type === "error")).toBe(false)
-      expect(blockedParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
-      expect(proc.notifyCancelCalls).toEqual(["acp-session-1"])
-      expect(proc.promptCalls).toHaveLength(1)
-      expect(session.settlingPrompt).toBeUndefined()
-      expect(f.bridge.getState(f.sid).acpSessionId).toBe("acp-session-1")
-
-      // Unrelated pool proceeds on the same warm session.
-      const other = await promptly(f.open({ text: "other", model: "claude-opus-5-5" }))
-      expect(f.procs).toHaveLength(1)
-      expect(proc.promptCalls).toHaveLength(2)
-      proc.promptCalls[1].resolve({ stopReason: "end_turn" })
-      const otherParts = await readAll(other.stream)
-      expect(otherParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "end_turn" },
-      })
-    }))
-
-  test("late structured permission-denied rejection after steer trips the global breaker", () =>
-    withPluginFixture(async (f) => {
-      const { stream: first } = await f.open({ text: "A" })
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const partsA = collectParts(first)
-      await promptly(f.bridge.handleSteer(f.sid))
-      await promptly(partsA.finished)
-      const followUp = f.open({ text: "follow-up" })
-      await new Promise((r) => setTimeout(r, 20))
-      expect(proc.promptCalls).toHaveLength(1)
-
-      const err = Object.assign(new Error("Request failed"), { acpData: { status: "PERMISSION_DENIED" } })
-      proc.promptCalls[0].reject(err)
-      const blocked = await promptly(followUp)
-      const blockedParts = await readAll(blocked.stream)
-      expect(blockedParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
-      expect(proc.isClosed).toBe(true)
-      expect(proc.notifyCancelCalls).toEqual(["acp-session-1"])
-      expect(session.settlingPrompt).toBeUndefined()
-      expect(f.bridge.getState(f.sid)).toMatchObject({ connected: false, acpSessionId: null })
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
-      await tick()
-      expect(f.store.has(`antigravity-acp:session:${f.sid}`)).toBe(false)
-
-      const claude = await promptly(f.open({ text: "claude", model: "claude-opus-5-5" }))
-      const claudeParts = await readAll(claude.stream)
-      expect(claudeParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
-    }))
-
-  test("final stdout 429 agent_message_chunk while proc.isClosed still trips the pool breaker", () =>
-    withPluginFixture(async (f) => {
-      const { stream: first } = await f.open({ text: "A" })
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const partsA = collectParts(first)
-      await promptly(f.bridge.handleSteer(f.sid))
-      await promptly(partsA.finished)
-      expect(session.settlingOwner?.proc).toBe(proc)
-
-      // Stdout is closed, but the owner is still current until onExit runs.
+      await f.bridge.handleSteer(f.sid)
+      await readAll(stream)
       proc.isClosed = true
-      proc.send({
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: "API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached" },
-      })
-      expect(session.settlingOwner?.turn.abortedOnApiError).toBe(true)
-      expect(proc.notifyCancelCalls).toEqual([])
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
-
-      const followUp = f.open({ text: "follow-up" })
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text("API error (attempt 1): (code 429)") })
       proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-      const blocked = await promptly(followUp)
-      const blockedParts = await readAll(blocked.stream)
-      expect(blockedParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
-      expect(proc.promptCalls).toHaveLength(1)
-    }))
-
-  test("final 429 prompt rejection while proc.isClosed still trips the pool breaker", () =>
-    withPluginFixture(async (f) => {
-      const { stream: first } = await f.open({ text: "A" })
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const partsA = collectParts(first)
-      await promptly(f.bridge.handleSteer(f.sid))
-      await promptly(partsA.finished)
-      const followUp = f.open({ text: "follow-up" })
-      await new Promise((r) => setTimeout(r, 20))
-      expect(proc.promptCalls).toHaveLength(1)
-
-      proc.isClosed = true
-      proc.promptCalls[0].reject(
-        new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached"),
-      )
-      const blocked = await promptly(followUp)
-      const blockedParts = await readAll(blocked.stream)
-      expect(blockedParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
+      await tick()
       expect(proc.notifyCancelCalls).toEqual([])
-      expect(proc.promptCalls).toHaveLength(1)
-      expect(session.settlingPrompt).toBeUndefined()
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
     }))
-})
 
-describe("late pool-quota rejection with preamble", () => {
-  test("late 429 rejection on a steered first prompt preserves the preamble for a healthy-pool follow-up", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-steer-preamble-"))
-    const file = path.join(dir, "preamble.md")
-    fs.writeFileSync(file, "KEEP_PRELUDE")
-    process.env.ANTIGRAVITY_ACP_PREAMBLE = "on"
-    process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE = file
-    try {
-      await withPluginFixture(async (f) => {
-        const { stream: first } = await f.open({ text: "first" })
-        const proc = f.procs[0]
-        expect(JSON.stringify(proc.promptCalls[0].blocks)).toContain("KEEP_PRELUDE")
-        const session = (f.bridge as any).sessions.get(f.sid)
-        const partsA = collectParts(first)
-        await promptly(f.bridge.handleSteer(f.sid))
-        await promptly(partsA.finished)
-        expect(f.store.has(`antigravity-acp:preamble:${f.sid}`)).toBe(false)
-        expect(session.pendingPreambleSessionId).toBeUndefined()
-
-        // First prompt rejects late with a 429 quota error; the live session survives.
-        proc.promptCalls[0].reject(
-          new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached"),
-        )
-        await waitFor(() => session.pendingPreambleSessionId === "acp-session-1")
-        expect(session.settlingPrompt).toBeUndefined()
-        expect(proc.isClosed).toBe(false)
-
-        // Healthy-pool follow-up on the same session still carries the preamble.
-        const next = await promptly(f.open({ text: "healthy", model: "claude-opus-5-5" }))
-        expect(f.procs).toHaveLength(1)
-        expect(proc.promptCalls).toHaveLength(2)
-        expect(proc.promptCalls[1].sessionId).toBe("acp-session-1")
-        const blocks = JSON.stringify(proc.promptCalls[1].blocks)
-        expect(blocks).toContain("KEEP_PRELUDE")
-        expect(blocks).toContain("healthy")
-        expect(session.pendingPreambleSessionId).toBeUndefined()
-        proc.promptCalls[1].resolve({ stopReason: "end_turn" })
-        const nextParts = await readAll(next.stream)
-        expect(nextParts.some((p) => p.type === "error")).toBe(false)
-        expect(nextParts.at(-1)).toMatchObject({
-          type: "finish",
-          finishReason: { unified: "stop", raw: "end_turn" },
-        })
-        await waitFor(() => f.store.get(`antigravity-acp:preamble:${f.sid}`) === "acp-session-1")
-      })
-    } finally {
-      delete process.env.ANTIGRAVITY_ACP_PREAMBLE_FILE
-      fs.rmSync(dir, { recursive: true, force: true })
-    }
-  })
 })
 
 describe("multiple detached terminal records", () => {
@@ -4227,98 +3977,18 @@ describe("serialized model mutations across superseding turns", () => {
     }))
 })
 
-describe("breaker severity escalation pool to global", () => {
-  test("pool error chunk followed by global PERMISSION_DENIED chunk escalates and never reopens the stream", () =>
-    withPluginFixture(async (f) => {
-      const { stream } = await f.open({ text: "A" })
+describe("typed ACP failures only", () => {
+  test.each([false, true])("model prose is ordinary text; a later typed error is authoritative (%s)", failed =>
+    withPluginFixture(async f => {
+      const { stream } = await f.open()
       const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const turn = session.activeTurn
-      const collected = collectParts(stream)
-
-      proc.send({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "API error (attempt 1)" } })
-      await promptly(collected.finished)
-      expect(turn.breakerSeverity).toBe("pool")
-      expect(session.activeTurn).toBeUndefined()
-      const firstParts = [...collected.parts]
-      expect(firstParts.filter((p) => p.type === "error")).toHaveLength(0)
-      expect(firstParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "quota_cooldown" },
-      })
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
-
-      // Late global chunk arrives while the cancelled prompt still owns settlingOwner.
-      proc.send({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "PERMISSION_DENIED" } })
-      await tick()
-      expect(turn.breakerSeverity).toBe("global")
-      expect(turn.abortedOnApiError).toBe(true)
-      expect(proc.isClosed).toBe(true)
-      expect(session.settlingPrompt).toBeUndefined()
-      expect(f.bridge.getState(f.sid)).toMatchObject({ connected: false, acpSessionId: null })
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
-      await tick()
-      expect(f.store.has(`antigravity-acp:session:${f.sid}`)).toBe(false)
-
-      // The already-closed stream is never reopened or appended to.
-      expect(collected.parts).toHaveLength(firstParts.length)
-      expect(collected.parts.filter((p) => p.type === "finish")).toHaveLength(1)
-      expect(collected.parts.some((p) => p.type === "error")).toBe(false)
-
-      // Global cooldown blocks every pool.
-      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-      await tick()
-      const claude = await promptly(f.open({ text: "claude", model: "claude-opus-5-5" }))
-      const claudeParts = await readAll(claude.stream)
-      expect(claudeParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
-      expect(proc.promptCalls).toHaveLength(1)
-    }))
-
-  test("pool error chunk followed by a structured 403 rejection escalates and never reopens the stream", () =>
-    withPluginFixture(async (f) => {
-      const { stream } = await f.open({ text: "A" })
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const turn = session.activeTurn
-      const collected = collectParts(stream)
-
-      proc.send({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "API error (attempt 1)" } })
-      await promptly(collected.finished)
-      expect(turn.breakerSeverity).toBe("pool")
-      expect(session.activeTurn).toBeUndefined()
-      const firstParts = [...collected.parts]
-      expect(firstParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "quota_cooldown" },
-      })
-
-      // Late rejection carries a structured 403 (numeric code only); tripping the
-      // pool breaker may not suppress the global escalation.
-      const err = Object.assign(new Error("Request failed"), { acpData: { code: 403 } })
-      proc.promptCalls[0].reject(err)
-      await tick()
-      expect(turn.breakerSeverity).toBe("global")
-      expect(turn.abortedOnApiError).toBe(true)
-      expect(proc.isClosed).toBe(true)
-      expect(session.settlingPrompt).toBeUndefined()
-      expect(f.bridge.getState(f.sid)).toMatchObject({ connected: false, acpSessionId: null })
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
-      await tick()
-      expect(f.store.has(`antigravity-acp:session:${f.sid}`)).toBe(false)
-      expect(collected.parts).toHaveLength(firstParts.length)
-      expect(collected.parts.filter((p) => p.type === "finish")).toHaveLength(1)
-      expect(collected.parts.some((p) => p.type === "error")).toBe(false)
-
-      const claude = await promptly(f.open({ text: "claude", model: "claude-opus-5-5" }))
-      const claudeParts = await readAll(claude.stream)
-      expect(claudeParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
-      expect(proc.promptCalls).toHaveLength(1)
+      const quote = "API error (attempt 1): PERMISSION_DENIED RESOURCE_EXHAUSTED (code 429)"
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text(quote) })
+      if (failed) proc.promptCalls[0].reject(Object.assign(new Error("request failed"), { acpData: { code: 403 } }))
+      else ack(proc)
+      const parts = await readAll(stream)
+      expect(parts.some(p => p.type === "text-delta" && p.delta === quote)).toBe(true)
+      expect(parts.at(-1)?.finishReason?.raw).toBe(failed ? "api_error_halted" : "end_turn")
     }))
 })
 
@@ -4336,7 +4006,7 @@ describe("detached terminal records on prompt rejection", () => {
       expect(turnA.controller).toBeUndefined()
 
       proc.promptCalls[0].reject(
-        new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached"),
+        Object.assign(new Error("Request failed"), { acpData: { code: 429 } }),
       )
       await waitFor(() => Array.isArray(session.detachedStops) && session.detachedStops.length === 1)
       expect(await relay).toMatchObject({ isError: true })
@@ -4345,7 +4015,7 @@ describe("detached terminal records on prompt rejection", () => {
       expect(session.detachedStops[0].callIds.has(callA!.toolCallId)).toBe(true)
       expect(session.detachedStops[0].parts.at(-1)).toMatchObject({
         type: "finish",
-        finishReason: { unified: "stop", raw: "quota_cooldown" },
+        finishReason: { unified: "stop", raw: "quota_exhausted" },
       })
 
       // Newer healthy-pool turn B dispatches on the same warm session.
@@ -4364,7 +4034,7 @@ describe("detached terminal records on prompt rejection", () => {
       expect(contParts.some((p) => p.type === "error")).toBe(false)
       expect(contParts.at(-1)).toMatchObject({
         type: "finish",
-        finishReason: { unified: "stop", raw: "quota_cooldown" },
+        finishReason: { unified: "stop", raw: "quota_exhausted" },
       })
       expect(session.detachedStops).toBeUndefined()
       expect(session.activeTurn).toBe(turnB)
@@ -4430,7 +4100,7 @@ describe("detached terminal records on prompt rejection", () => {
 })
 
 describe("numeric structured codes and closed-process 403 failures", () => {
-  test("numeric-only acpData code 429 trips the pool breaker on an active turn", () =>
+  test("numeric-only acpData code 429 halts only this request on an active turn", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.open({ text: "A" })
       const proc = f.procs[0]
@@ -4439,14 +4109,13 @@ describe("numeric structured codes and closed-process 403 failures", () => {
       expect(parts.some((p) => p.type === "error")).toBe(false)
       expect(parts.at(-1)).toMatchObject({
         type: "finish",
-        finishReason: { unified: "stop", raw: "quota_cooldown" },
+        finishReason: { unified: "stop", raw: "quota_exhausted" },
       })
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
       expect(f.bridge.getState(f.sid).acpSessionId).toBe("acp-session-1")
       expect(proc.notifyCancelCalls).toEqual(["acp-session-1"])
     }))
 
-  test("numeric-only acpData code 403 trips the global breaker on an active turn", () =>
+  test("numeric-only acpData code 403 halts only this request on an active turn", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.open({ text: "A" })
       const proc = f.procs[0]
@@ -4459,140 +4128,24 @@ describe("numeric structured codes and closed-process 403 failures", () => {
       })
       expect(proc.isClosed).toBe(true)
       expect(f.bridge.getState(f.sid)).toMatchObject({ connected: false, acpSessionId: null })
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
     }))
 
-  test("final stdout 403 agent_message_chunk while proc.isClosed still trips the global breaker", () =>
-    withPluginFixture(async (f) => {
-      const { stream: first } = await f.open({ text: "A" })
+  test("final stdout 403 in model prose cannot classify a cancelled request", () =>
+    withPluginFixture(async f => {
+      const { stream } = await f.open({ text: "A" })
       const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const turnA = session.activeTurn
-      const partsA = collectParts(first)
-      await promptly(f.bridge.handleSteer(f.sid))
-      await promptly(partsA.finished)
-      expect(session.settlingOwner?.proc).toBe(proc)
-
+      await f.bridge.handleSteer(f.sid)
+      await readAll(stream)
       proc.isClosed = true
-      proc.send({
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: "API error (attempt 1): PERMISSION_DENIED (code 403)" },
-      })
-      expect(turnA.breakerSeverity).toBe("global")
-      expect(turnA.abortedOnApiError).toBe(true)
-      expect(proc.notifyCancelCalls).toEqual([])
-      expect(session.settlingPrompt).toBeUndefined()
-      expect(f.bridge.getState(f.sid)).toMatchObject({ connected: false, acpSessionId: null })
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
-
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text("API error (attempt 1): (code 403)") })
       proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-      const claude = await promptly(f.open({ text: "claude", model: "claude-opus-5-5" }))
-      const claudeParts = await readAll(claude.stream)
-      expect(claudeParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
-      expect(proc.promptCalls).toHaveLength(1)
-    }))
-
-  test("final 403 prompt rejection while proc.isClosed still trips the global breaker", () =>
-    withPluginFixture(async (f) => {
-      const { stream: first } = await f.open({ text: "A" })
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const turnA = session.activeTurn
-      const partsA = collectParts(first)
-      await promptly(f.bridge.handleSteer(f.sid))
-      await promptly(partsA.finished)
-
-      proc.isClosed = true
-      proc.promptCalls[0].reject(new Error("API error (attempt 1): PERMISSION_DENIED (code 403)"))
       await tick()
-      expect(turnA.breakerSeverity).toBe("global")
-      expect(turnA.abortedOnApiError).toBe(true)
       expect(proc.notifyCancelCalls).toEqual([])
-      expect(session.settlingPrompt).toBeUndefined()
-      expect(f.bridge.getState(f.sid)).toMatchObject({ connected: false, acpSessionId: null })
-      expect(f.bridge.getState(f.sid).cooldownUntil).toBeGreaterThan(Date.now())
-
-      const claude = await promptly(f.open({ text: "claude", model: "claude-opus-5-5" }))
-      const claudeParts = await readAll(claude.stream)
-      expect(claudeParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "circuit_open" },
-      })
-      expect(proc.promptCalls).toHaveLength(1)
     }))
+
 })
 
-describe("permission interruption on interrupt/finalize and detachedStops reset", () => {
-  const permissionRequest: AcpPermissionRequestParams = {
-    sessionId: "acp-session-1",
-    toolCall: { toolCallId: "tc-permission", name: "run_command", title: "Run command" },
-    options: [
-      { optionId: "allow", name: "Allow", kind: "allow_once" },
-      { optionId: "deny", name: "Deny", kind: "reject_once" },
-    ],
-  }
-
-  test("ordinary handleInterrupt cancels and interrupts a pending interactive permission assertion", () =>
-    withPluginFixture(async (f) => {
-      await f.bridge.setCodeMode(f.sid, false)
-      await f.bridge.setMode(f.sid, "default")
-      let interrupted = false
-      f.setPermissionAssert(() =>
-        Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => { interrupted = true }))),
-      )
-      const { stream } = await f.open()
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const turn = session.activeTurn
-      const pending = proc.permission(permissionRequest)
-      await waitFor(() => (turn.pendingPermissionCancels?.size ?? 0) === 1)
-
-      await promptly(f.bridge.handleInterrupt(f.sid, "Aborted"))
-      expect(await promptly(pending)).toEqual({ outcome: "cancelled" })
-      await waitFor(() => interrupted)
-      expect(interrupted).toBe(true)
-      expect(turn.pendingPermissionCancels?.size ?? 0).toBe(0)
-      const parts = await readAll(stream)
-      const errors = parts.filter((p) => p.type === "error")
-      expect(errors).toHaveLength(1)
-      expect((errors[0] as any).error.message).toBe("Aborted")
-      expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
-      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-    }))
-
-  test("normal attached prompt completion interrupts a pending interactive permission assertion", () =>
-    withPluginFixture(async (f) => {
-      await f.bridge.setCodeMode(f.sid, false)
-      await f.bridge.setMode(f.sid, "default")
-      let interrupted = false
-      f.setPermissionAssert(() =>
-        Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => { interrupted = true }))),
-      )
-      const { stream } = await f.open()
-      const proc = f.procs[0]
-      const session = (f.bridge as any).sessions.get(f.sid)
-      const turn = session.activeTurn
-      expect(turn.controller).toBeDefined()
-      const pending = proc.permission(permissionRequest)
-      await waitFor(() => (turn.pendingPermissionCancels?.size ?? 0) === 1)
-
-      proc.promptCalls[0].resolve({ stopReason: "end_turn" })
-      expect(await promptly(pending)).toEqual({ outcome: "cancelled" })
-      await waitFor(() => interrupted)
-      expect(interrupted).toBe(true)
-      expect(turn.pendingPermissionCancels?.size ?? 0).toBe(0)
-      const parts = await readAll(stream)
-      expect(parts.some((p) => p.type === "error")).toBe(false)
-      expect(parts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "end_turn" },
-      })
-      expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
-    }))
-
+describe("detachedStops reset", () => {
   test("resetSession and deleteSession clear retained detachedStops", () =>
     withPluginFixture(async (f) => {
       const makeDetached = async (text: string) => {
@@ -4641,6 +4194,17 @@ describe("harness plugin integration", () => {
       const execute = (code: string) => proc.wire.execute(code)
       const parallel = mode === "parallel notices"
       const codes = parallel ? ["one", "two"] : ["one"]
+      if (parallel) {
+        // Two independent HTTP connections need not reach the relay on
+        // the same event-loop turn. Stage this fixture as one tool batch.
+        const bridge = f.bridge as any
+        const schedule = bridge.scheduleFlushToolCalls
+        bridge.scheduleFlushToolCalls = (session: unknown, turn: any) => {
+          if (turn.pendingMcpCalls.size < codes.length) return
+          bridge.scheduleFlushToolCalls = schedule
+          schedule.call(bridge, session, turn)
+        }
+      }
       let returned = 0
       const pending = codes.map(code => execute(code).then(reply => { returned++; return reply }))
       const calls = (await within(readAll(first.stream), 500, "dispatch")).filter(p => p.type === "tool-call")
@@ -4684,10 +4248,30 @@ describe("harness plugin integration", () => {
         }
         return
       }
-      const resumed = await f.lm.doStream(continuation)
-      await waitFor(() => proc.promptCalls.length === codes.length + 1, 500)
-      await tick()
-      expect(returned).toBe(0)
+      const schedule = globalThis.setTimeout
+      let expire: (() => void) | undefined
+      if (mode === "cap") {
+        globalThis.setTimeout = ((fn: (...args: any[]) => void, ms?: number, ...args: any[]) => {
+          const timer = schedule(fn, ms, ...args)
+          if (ms === 10_000) expire = () => { clearTimeout(timer); fn(...args) }
+          return timer
+        }) as typeof setTimeout
+      }
+      const resumed = await (async () => {
+        try {
+          const response = await f.lm.doStream(continuation)
+          await waitFor(() => proc.promptCalls.length === codes.length + 1, 500)
+          await tick()
+          expect(returned).toBe(0)
+          if (mode === "cap") {
+            await waitFor(() => !!expire, 500)
+            expire!()
+          }
+          return response
+        } finally {
+          globalThis.setTimeout = schedule
+        }
+      })()
       if (mode === "C then D") {
         const c = human("msg_wait_c", "C one"), d = human("msg_wait_d", "D two")
         await f.enqueue(c.id)
@@ -4772,7 +4356,7 @@ describe("harness plugin integration", () => {
       }
       // The newest RPC can itself be waiting on these results. Never wait
       // for it; a peer that withholds every reply must also make progress.
-      const replies = await within(Promise.all(pending), mode === "cap" ? 500 : 150, "handoff")
+      const replies = await within(Promise.all(pending), 500, "handoff")
       if (mode === "abort" || mode === "exit" || mode === "reset") expect(replies[0].isError).toBe(true)
       else expect(replies).toEqual(codes.map(code => ({ content: [text(code)], isError: false })))
       if (mode === "early quota") flush.resolve()
@@ -4781,7 +4365,7 @@ describe("harness plugin integration", () => {
       if (mode === "failure" || mode === "early failure") {
         expect(tail.at(-1)).toMatchObject({ finishReason: { raw: "acp_prompt_failed" } })
       }
-      else if (mode === "quota" || mode === "early quota") expect(tail.at(-1)).toMatchObject({ finishReason: { raw: "quota_cooldown" } })
+      else if (mode === "quota" || mode === "early quota") expect(tail.at(-1)).toMatchObject({ finishReason: { raw: "quota_exhausted" } })
       else if (mode === "abort" || mode === "reset") expect(tail.some(p => p.type === "error")).toBe(true)
       else if (mode === "exit") expect(tail.at(-1)).toMatchObject({ finishReason: { raw: "acp_transport_lost" } })
       else expectStop(tail)
@@ -4791,12 +4375,12 @@ describe("harness plugin integration", () => {
     withPluginFixture(async (f) => {
       const gate = gateSetup(f)
       const optionsA = await f.context([human("msg_alpha", "A prompt")], undefined, providerID, {
-        agent: "alpha", system: [harnessInstruction("ALPHA_INSTRUCTION")],
+        agent: "alpha", system: [text("default"), harnessInstruction("ALPHA_INSTRUCTION")],
       })
       const opening = f.lm.doStream(optionsA)
       await within(gate.entered, 500, "A setup")
       await f.context([human("msg_beta", "B prompt")], undefined, providerID, {
-        agent: "beta", system: [harnessInstruction("BETA_INSTRUCTION")],
+        agent: "beta", system: [text("default"), harnessInstruction("BETA_INSTRUCTION")],
       })
       gate.release()
       const { stream } = await within(Promise.resolve(opening), 500, "A dispatch")
@@ -4839,7 +4423,7 @@ describe("harness plugin integration", () => {
       ? Effect.fail(new Error("offline"))
       : selectedAgent.agentGet(input)
     await withPluginFixture(async (f) => {
-      const context = { agent: "build", system: [harnessInstruction("HARNESS_INSTRUCTION")] }
+      const context = { agent: "build", system: [text("default"), harnessInstruction("HARNESS_INSTRUCTION")] }
       const result = resultType === "content"
         ? { type: "content", value: [text(value), { type: "file", mime: "image/png", uri: "data:image/png;base64,Ag==" }] }
         : { type: resultType, value }
@@ -4886,6 +4470,7 @@ describe("harness plugin integration", () => {
         })
       }
       const resumed = await within(Promise.resolve(f.lm.doStream(continuation)), 500, "harness continuation")
+      if (envelope === "echo") proc.promptCalls[0].resolve({ stopReason: "end_turn" })
       const reply = await within(step.relay, 500, "loopback classification")
       expect(f.procs).toHaveLength(1)
       expect(proc.promptCalls).toHaveLength(envelope === "echo" ? 2 : 1)
@@ -4900,7 +4485,7 @@ describe("harness plugin integration", () => {
         proc.promptCalls[0].resolve({ stopReason: "cancelled" })
         return
       }
-      expect(reply).toEqual({ content: [text(value)], isError })
+      expect(reply).toEqual({ content: resultType === "content" ? [text(value), omittedToolAttachment] : [text(value)], isError })
       expect(proc.cancelCalls).toHaveLength(0)
       ack(proc)
       const tail = await within(readAll(resumed.stream), 500, "harness completion")
@@ -4912,7 +4497,7 @@ describe("harness plugin integration", () => {
   test("session.tool.called then newer session.execution.succeeded releases the detached turn via event bus", () =>
     withPluginFixture(async (f) => {
       const step = await detached(f, human("msg_event", "run"), undefined, {
-        agent: "build", system: [harnessInstruction("EVENT_INSTRUCTION")],
+        agent: "build", system: [text("default"), harnessInstruction("EVENT_INSTRUCTION")],
       })
       const id = step.messages.at(-1)!.content[0].id
       await f.emit("session.tool.called", { sessionID: f.sid, id: "other" }, 10)
@@ -4927,10 +4512,10 @@ describe("harness plugin integration", () => {
       step.proc.promptCalls[0]?.resolve({ stopReason: "cancelled" })
     }, selectedAgent))
 
-  test("idle generate uses only supplied text and does not borrow the prior interactive persona or binding", () =>
+  test("idle generate keeps supplied text and media without borrowing the interactive persona or binding", () =>
     withPluginFixture(async (f) => {
       const options = await f.context([human("msg_idle", "run")], undefined, providerID, {
-        agent: "build", system: [harnessInstruction("IDLE_INSTRUCTION")],
+        agent: "build", system: [text("default"), harnessInstruction("IDLE_INSTRUCTION")],
       })
       const opened = await f.lm.doStream(options)
       const proc = f.procs[0]!
@@ -4952,10 +4537,15 @@ describe("harness plugin integration", () => {
       }))
       await waitFor(() => !!f.procs[1]?.promptCalls.length, 500)
       const worker = f.procs[1]
-      const payload = worker.promptCalls[0].blocks.map((p: any) => p.text).join("\n")
-      expect(payload.length).toBeLessThanOrEqual(32_000)
+      const blocks = worker.promptCalls[0].blocks
+      const payload = blocks.flatMap((p: any) => p.type === "text" ? [p.text] : []).join("\n")
+      expect(blocks.at(-1)).toEqual({ type: "image", mimeType: "image/png", data: "PRIVATE_IMAGE" })
+      expect(payload.length).toBeGreaterThan(60_000)
+      expect(worker.processOptions.auxiliaryContext).toBe("PRIVATE_SYSTEM")
       expect(payload).toMatch(/81 checks passed[\s\S]*WRITE_PUSH_JSON$/)
-      expect(payload).not.toMatch(/EARLY|PRIVATE_|session_move|IDLE_INSTRUCTION/)
+      expect(payload).toContain("EARLY")
+      expect(payload).not.toMatch(/PRIVATE_REASONING|PRIVATE_IMAGE|IDLE_INSTRUCTION/)
+      expect(payload).toContain("tools.opencode.session_move()")
       expect(worker.processOptions.harnessContext).toBeUndefined()
       expect(worker.processOptions.cwd).not.toBe(cwd)
       worker.send({ sessionUpdate: "agent_thought_chunk", content: text("PRIVATE_THOUGHT") })

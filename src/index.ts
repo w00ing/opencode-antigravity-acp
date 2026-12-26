@@ -4,11 +4,10 @@ import { Effect, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
 import {
   ACP_PROVIDER_ID,
-  historyOversize,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
-import { harnessPersona } from "./harness-persona.js"
+import { GuidanceError, harnessPersona, systemUpdate } from "./harness-persona.js"
 import { AcpRpc } from "./rpc.js"
 import type { HarnessContext } from "./steering.js"
 import { SessionBridgeManager } from "./session-bridge.js"
@@ -101,11 +100,8 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
-      // Thin ACP: zero outer-harness prompt injection. Snapshot the live tool
-      // catalog for the Code Mode MCP relay (default), then always clear outer
-      // system instructions. `input.tools` is preserved in Code Mode so
-      // `mcp_oc_*` round-trips are permitted, cleared (`{}`) in Pure ACP
-      // opt-out (schemas are never injected either way).
+      // Stage the host role, rendered instructions and live tools before the
+      // SDK loses their provenance. Do not serialize the provider request.
       yield* ctx.session.hook("context", (input) =>
         Effect.gen(function* () {
           const { sessionID, messages } = input
@@ -122,11 +118,21 @@ export default Plugin.define({
           input.options.acpRequest = request
           input.options.acpDeliveredUserIds = []
           sanitizeForAcpModel(messages)
-          if (bridge.isHarnessEnabled(sessionID)) {
+          {
             // Stage on this request; only its owned doStream may commit it.
             const system = input.system
             const get = ctx.agent?.get
             let snapshot: HarnessContext | null = null
+            const resolve = (role?: string): HarnessContext => {
+              const data = { agent: input.agent, tools: input.tools }
+              try {
+                return { ...data,
+                  systemText: harnessPersona(input.agent, role, Array.isArray(system) ? system : [], ctx.location.directory) }
+              } catch (error) {
+                if (!(error instanceof GuidanceError)) throw error
+                return { ...data, systemText: "", instructionError: error.message }
+              }
+            }
             if (typeof get === "function") {
               const lookup = Effect.suspend(() => {
                 try {
@@ -145,34 +151,15 @@ export default Plugin.define({
                 ? data as { id?: unknown; system?: unknown } : undefined
               if (info?.id === input.agent &&
                   (info.system === undefined || typeof info.system === "string")) {
-                snapshot = {
-                  systemText: harnessPersona(input.agent, info.system, Array.isArray(system) ? system : []),
-                  agent: input.agent,
-                  tools: input.tools,
-                }
+                snapshot = resolve(info.system)
               }
             } else {
               // Older SDK hosts may omit agent.get; keep persona fallback.
-              snapshot = {
-                systemText: harnessPersona(input.agent, undefined, Array.isArray(system) ? system : []),
-                agent: input.agent,
-                tools: input.tools,
-              }
+              snapshot = resolve()
             }
             bridge.steering.stageHarnessContext(sessionID, request, snapshot)
-          } else {
-            bridge.updateContextSnapshot(sessionID, {
-              systemText: "",
-              agent: input.agent,
-              tools: input.tools,
-            })
           }
           input.system = []
-          // Pure ACP still keeps `question` so agy's ask_question can be answered.
-          if (!bridge.getState(sessionID).codeModeEnabled) {
-            const question = input.tools.question
-            input.tools = question ? { question } : {}
-          }
 
           const raw = verify
             ? yield* Effect.suspend(() => ctx.session.context({ sessionID })).pipe(
@@ -183,43 +170,50 @@ export default Plugin.define({
         }),
       )
 
-      // Auxiliary calls skip `context`. Remove non-text material here too,
-      // before the host can flatten tools or lower system notices to users.
+      // Side requests have no live relay. Retain their system text and
+      // visible transcript; historical calls are evidence, not dispatches.
       const auxiliaryInput = (input: SessionRequest | SessionContext) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           if (input.model.providerID !== ACP_PROVIDER_ID) return sanitizeForNonAcpModel(input.messages)
-          input.system = []
+          input.options ??= {}
+          if ("agent" in input && typeof input.agent === "string") {
+            const get = ctx.agent?.get
+            const info = typeof get === "function" ? yield* Effect.suspend(() =>
+              get.call(ctx.agent, { agentID: input.agent })).pipe(
+                Effect.map(response => response.data),
+                Effect.catchCause(() => Effect.succeed(undefined)),
+              ) : undefined
+            if (typeof get === "function" && (!info || info.id !== input.agent ||
+                (info.system !== undefined && typeof info.system !== "string"))) input.options.acpAuxiliaryInvalid = true
+            try {
+              const body = input.options.acpAuxiliaryInvalid === true ? "" :
+                harnessPersona(input.agent, info?.system, input.system ?? [], ctx.location.directory)
+              input.system = body ? [{ type: "text", text: body }] : []
+            } catch (error) {
+              if (!(error instanceof GuidanceError)) throw error
+              input.options.acpAuxiliaryInvalid = true
+              input.system = []
+            }
+          } else {
+            input.system = (input.system ?? []).flatMap(p => typeof p?.text === "string" ? [{ type: "text" as const, text: p.text }] : [])
+          }
           if ("tools" in input) input.tools = {}
+          sanitizeForAcpModel(input.messages)
           input.messages = input.messages.flatMap((m): SessionRequest["messages"] => {
-            if (m.role === "user") return [{ ...m, content: m.content.filter(p => p.type === "text") }]
-            if (m.role !== "assistant") return []
-            const content = m.content.filter(p => p.type === "text")
-            return content.length ? [{ ...m, content }] : []
+            if (m.role === "system") {
+              return [{ role: "user", content: [{ type: "text", text: systemUpdate(m.content) }] }]
+            }
+            const evidence = toolEvidence(m)
+            const content: Array<Extract<SessionRequest["messages"][number], { role: "user" }>["content"][number]> = []
+            for (const part of m.content) {
+              if (part.type === "text") content.push({ type: "text", text: part.text })
+              if (part.type === "tool-call" || part.type === "tool-result") content.push({ type: "text", text: evidence.shift()! })
+              if (part.type === "media") content.push(part)
+            }
+            return content.length ? [{ role: m.role === "user" ? "user" : "assistant", id: m.id, content }] : []
           })
         })
-      yield* ctx.session.hook("compaction", input =>
-        Effect.gen(function* () {
-          if (input.model.providerID === ACP_PROVIDER_ID) {
-            // Preserve completed host results for the tool-less worker.
-            // Do not expose executable arguments or attached media.
-            input.messages = input.messages.map(m => m.role === "tool" ? {
-              role: "assistant" as const, id: m.id,
-              content: toolEvidence(m).map(text => ({ type: "text" as const, text })),
-            } : m)
-          }
-          yield* auxiliaryInput(input)
-          if (input.model.providerID !== ACP_PROVIDER_ID || input.result) return
-          // Core can flatten/drop old exchanges *after* the hook, before
-          // appending its template. Do not summarize a silently shortened tail.
-          let length = 0, bytes = 0
-          for (const message of input.messages) for (const part of message.content) {
-            if (part.type === "text") {
-              length += part.text.length
-              bytes += Buffer.byteLength(part.text)
-            }
-          }
-          if (historyOversize(length, bytes)) input.options.acpSummaryOversize = true
-        }))
+      yield* ctx.session.hook("compaction", auxiliaryInput)
       yield* ctx.session.hook("generate", auxiliaryInput)
       yield* ctx.session.hook("title", auxiliaryInput)
 
@@ -248,25 +242,6 @@ export default Plugin.define({
           }
           return Effect.promise(() => bridge.setMode(sessionID, mode))
         },
-        setCodeMode: (input, context) => {
-          const { sessionID, codeModeEnabled } = input as {
-            sessionID: string
-            codeModeEnabled: boolean
-          }
-          return Effect.tryPromise({
-            try: () => {
-              // Switching the relay resets ACP. Check at execution time, with
-              // no async gap before setCodeMode publishes the reset lock.
-              bridge.assertIdleForChange(sessionID)
-              return bridge.setCodeMode(sessionID, codeModeEnabled)
-            },
-            catch: () => context.error(
-              "unavailable",
-              "ACP mode change unavailable. Wait for the turn to finish or stop it first.",
-              {},
-            ),
-          })
-        },
         resetSession: (input, context) => {
           const { sessionID } = input as { sessionID: string }
           return Effect.tryPromise({
@@ -280,12 +255,7 @@ export default Plugin.define({
         },
         warmSession: (input) => {
           const { sessionID } = input as { sessionID?: string }
-          return Effect.promise(() => {
-            if (bridge.isHarnessEnabled(sessionID ?? "")) {
-              return Promise.resolve(bridge.getState(sessionID ?? ""))
-            }
-            return bridge.warmSession(sessionID)
-          })
+          return Effect.sync(() => bridge.getState(sessionID ?? ""))
         },
         reloadModels: () =>
           Effect.gen(function* () {

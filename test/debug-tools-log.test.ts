@@ -74,7 +74,7 @@ test("logNativeTool does nothing when ANTIGRAVITY_ACP_DEBUG_TOOLS is unset", () 
   }
 })
 
-test("logNativeTool redacts before 300-char truncation and warns once per process", () => {
+test("logNativeTool redacts without clipping and warns once per process", () => {
   tempDir = mkdtempSync(join(tmpdir(), "acp-debug-on-"))
   const logFile = join(tempDir, "toolcalls.jsonl")
   process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS = "1"
@@ -97,7 +97,7 @@ test("logNativeTool redacts before 300-char truncation and warns once per proces
 
     const lines = readFileSync(logFile, "utf8").trim().split("\n").map((line) => JSON.parse(line))
     expect(lines).toHaveLength(2)
-    expect(lines[0].rawInput.cmd).toBe(`${prefix}<red`)
+    expect(lines[0].rawInput.cmd).toBe(`${prefix}<redacted>`)
     expect(lines[1].rawInput.Path).toBe("~/notes.md")
   } finally {
     warnSpy.mockRestore()

@@ -408,6 +408,8 @@ test("ordinary OAuth prompt makes synchronous and later RPC errors private witho
   const mode = () => proc.setMode(sessionId, "default")
   expect((await fail(prompt, 88888777)).message).toBe("ACP request failed")
   expect((await fail(mode, 88888777)).message).toBe("ACP request failed")
+  // Batch 4: unrelated data must not veto a valid current_mode_update.
+  expect((await fail(mode, -32603)).acpData).toBeUndefined()
   expect((await fail(mode, -32603, "Permission denied: ")).message).toMatch(/refus/i)
   for (const code of [403, 429]) {
     const err = await fail(prompt, code, code === 429 ? "PERMISSION_DENIED " : "RESOURCE_EXHAUSTED ")

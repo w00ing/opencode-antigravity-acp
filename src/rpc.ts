@@ -5,7 +5,6 @@ export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 export interface AcpSessionState {
   readonly sessionID: string
   readonly mode: AcpMode
-  readonly codeModeEnabled: boolean
   readonly starting: boolean
   readonly acpSessionId: string | null
   readonly connected: boolean
@@ -18,7 +17,6 @@ export interface AcpSessionState {
   readonly modelCount: number
   readonly relayedToolCount: number
   readonly lastError: string | null
-  readonly cooldownUntil: number | null
 }
 
 const sessionIdSchema = {
@@ -35,7 +33,6 @@ const stateSchema = {
   properties: {
     sessionID: { type: "string" },
     mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
-    codeModeEnabled: { type: "boolean" },
     starting: { type: "boolean" },
     acpSessionId: { anyOf: [{ type: "string" }, { type: "null" }] },
     connected: { type: "boolean" },
@@ -48,12 +45,10 @@ const stateSchema = {
     modelCount: { type: "number" },
     relayedToolCount: { type: "number" },
     lastError: { anyOf: [{ type: "string" }, { type: "null" }] },
-    cooldownUntil: { anyOf: [{ type: "number" }, { type: "null" }] },
   },
   required: [
     "sessionID",
     "mode",
-    "codeModeEnabled",
     "starting",
     "acpSessionId",
     "connected",
@@ -64,7 +59,6 @@ const stateSchema = {
     "modelCount",
     "relayedToolCount",
     "lastError",
-    "cooldownUntil",
   ],
   additionalProperties: false,
 } as const
@@ -91,19 +85,6 @@ export const AcpRpc = Rpc.define({
         additionalProperties: false,
       },
       output: stateSchema,
-    },
-    setCodeMode: {
-      input: {
-        type: "object",
-        properties: {
-          sessionID: { type: "string" },
-          codeModeEnabled: { type: "boolean" },
-        },
-        required: ["sessionID", "codeModeEnabled"],
-        additionalProperties: false,
-      },
-      output: stateSchema,
-      errors: idleChangeErrors,
     },
     resetSession: {
       input: sessionIdSchema,

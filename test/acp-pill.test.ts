@@ -23,7 +23,7 @@ function host() {
   const session = { id: "one", directory: "/project", serverId: "remote", busy: false, status: "idle" }
   const model = { providerId: id }
   const state = {
-    mode: "auto", codeModeEnabled: true, busy: false, connected: true, modelCount: 3,
+    mode: "auto", busy: false, connected: true, modelCount: 3,
     phase: null as string | null, waitMs: null as number | null, firstUpdateMs: null as number | null,
   }
   const Changed = signal(), RoutedChanged = signal(), Connected = signal(), events = signal(), Disposing = signal()
@@ -56,7 +56,6 @@ function host() {
       calls.push({ rpc, method, input, options })
       if (replies.length) return replies.shift()!()
       if (method === "setMode") state.mode = input.mode
-      if (method === "setCodeMode") state.codeModeEnabled = input.codeModeEnabled
       if (method === "resetSession") state.firstUpdateMs = null
       return { ok: true, json: { output: { sessionID: session.id, ...state } } }
     },
@@ -111,7 +110,7 @@ test("pending warm never gates reads or overwrites a newer or released session",
     Object.assign(h.state, { phase: "waiting", waitMs: 21000 })
     for (let i = 0; i < 20; i++) h.emit()
     await h.flush()
-    expect(h.show().label).toContain("Slow start")
+    expect(h.show().label).toContain("Waiting · 21s+")
     h.session.busy = false
     Object.assign(h.state, { busy: false, phase: null, waitMs: null, firstUpdateMs: 22000 })
     h.Changed.fire(h.session)
@@ -210,7 +209,7 @@ test("without opening a menu or receiving RPC events: connected → host busy �
   expect(h.redraws()).toBeGreaterThanOrEqual(3)
 })
 
-test("scoped event envelopes, slow guidance only from measured wait, idle-only reset and bridge", async () => {
+test("scoped event envelopes, measured wait without a threshold, idle-only reset", async () => {
   const h = host()
   h.show()
   await h.flush()
@@ -218,7 +217,7 @@ test("scoped event envelopes, slow guidance only from measured wait, idle-only r
   expect(stale).toMatchObject({ label: "Restart from OpenCode history", detail: "/agy-reset" })
   expect(h.row("help").label).toBe("What /agy-reset keeps")
   h.row("help").run()
-  expect(h.messages[0]).toMatch(/OpenCode history.*attachments.*transcript.*media.*reasoning.*Tool results.*Reattach.*compact/)
+  expect(h.messages[0]).toMatch(/OpenCode history.*tool results and attachments.*transcript.*not executed again.*reasoning is excluded/)
   expect(h.calls.some(c => c.method === "resetSession")).toBe(false)
   h.emit({ serverId: "local" })
   h.emit({ directory: "/elsewhere" })
@@ -232,12 +231,12 @@ test("scoped event envelopes, slow guidance only from measured wait, idle-only r
   h.state.waitMs = 20000
   await h.step()
   await h.flush()
-  expect(h.show().label).toContain("Slow start")
-  expect(h.row("help").detail).toBe("Slow start")
+  expect(h.show().label).toContain("Waiting · 20s+")
+  expect(h.row("help").detail).toBe("Info")
+  expect(h.jobs.size).toBe(0)
   h.row("help").run()
   expect(h.messages[1]).toMatch(/agy-reset.*idle.*OpenCode history.*attachments.*transcript.*excluded/)
   expect(h.row("reset").run).toBeUndefined()
-  expect(h.row("pure").run).toBeUndefined()
   await stale.run()
   await h.commands["agy-reset"].run()
   expect(h.calls.some(c => c.method === "resetSession")).toBe(false)
@@ -245,10 +244,10 @@ test("scoped event envelopes, slow guidance only from measured wait, idle-only r
   h.emit()
   await h.flush()
   expect(h.row("first").detail).toBe("21.0s")
-  expect(h.row("help").detail).toBe("Slow start")
+  expect(h.row("help").detail).toBe("Info")
   h.session.status = "waiting-permission"
   await stale.run()
-  expect(h.row("pure").run).toBeUndefined()
+  expect(h.row("reset").run).toBeUndefined()
   h.session.status = "idle"
   await h.row("reset").run()
   await h.flush()
@@ -261,7 +260,11 @@ test("menu modes and slash reload use the scoped RPC contract", async () => {
   h.show()
   await h.flush()
   expect(h.row("auto").detail).toContain("ask")
-  for (const key of ["default", "accept-edits", "plan", "auto", "pure", "code"]) {
+  expect(h.show().rows.map((item: any) => item.label)).toEqual([
+    "Auto", "Ask", "Accept edits", "Plan", "What /agy-reset keeps",
+    "Restart from OpenCode history", "Reload models", "Refresh ACP status",
+  ])
+  for (const key of ["default", "accept-edits", "plan", "auto"]) {
     await h.row(key).run()
     await h.flush()
     expect(h.row(key).icon).toBe("check")
@@ -277,11 +280,12 @@ test("rejected warm/read recover, fallback bounded, reconnect invalidates an in-
   await h.flush()
   expect(h.show().label).toContain("Unavailable")
   h.state.busy = true
-  for (let i = 0; i < 10 && h.jobs.size; i++) {
-    await h.step()
-    await h.flush()
-  }
+  expect([...h.jobs.values()]).toEqual([5])
+  await h.step()
+  await h.flush()
   expect(h.show().label).toContain("Running")
+  for (let i = 0; i < 100; i++) h.show()
+  expect(h.calls.length).toBe(3)
   expect(h.jobs.size).toBe(0)
   const late = Promise.withResolvers<any>()
   h.replies.push(() => late.promise)

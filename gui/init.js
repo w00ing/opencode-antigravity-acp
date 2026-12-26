@@ -6,7 +6,6 @@ const eventType = `rpc.${id}.stateChanged`
  * @typedef {object} AcpState
  * @property {string} sessionID
  * @property {AcpMode} mode
- * @property {boolean} codeModeEnabled
  * @property {boolean} starting
  * @property {string | null} acpSessionId
  * @property {boolean} connected
@@ -19,7 +18,6 @@ const eventType = `rpc.${id}.stateChanged`
  * @property {number} modelCount
  * @property {number} relayedToolCount
  * @property {string | null} lastError
- * @property {number | null} cooldownUntil
  */
 /** @typedef {{ modelCount: number }} ReloadResult */
 /** @typedef {{ sessionID: string, server: string, directory: string }} RpcTarget */
@@ -29,7 +27,6 @@ const eventType = `rpc.${id}.stateChanged`
  *   busy: boolean,
  *   connections: Connection[],
  *   epoch: number,
- *   attempt: number,
  *   saving?: boolean,
  *   failed?: boolean,
  *   offline?: boolean,
@@ -41,7 +38,7 @@ const eventType = `rpc.${id}.stateChanged`
  *   warm?: TaskHandle | null,
  * }} PillTarget
  */
-/** @typedef {"getState" | "setMode" | "setCodeMode" | "resetSession" | "warmSession" | "reloadModels"} RpcMethod */
+/** @typedef {"getState" | "setMode" | "resetSession" | "warmSession" | "reloadModels"} RpcMethod */
 /** @typedef {AcpState | ReloadResult} RpcResult */
 /** @typedef {RpcResult | { output: RpcResult } | { data: { output: RpcResult } }} RpcJson */
 /**
@@ -51,8 +48,7 @@ const eventType = `rpc.${id}.stateChanged`
  */
 /** @type {Record<AcpMode, string>} */
 const modes = { auto: "Auto", default: "Ask", "accept-edits": "Accept edits", plan: "Plan" }
-const checks = [1, 3, 6, 10, 20, 40, 60]
-const resetHelp = "The next prompt starts a fresh ACP session from OpenCode history and current supported attachments. The transcript stays intact; prior media and reasoning are excluded. Tool results are historical text only. Reattach old media if needed. Run /compact first for long histories."
+const resetHelp = "The next prompt starts a fresh ACP session from OpenCode history, including visible tool results and attachments. The transcript stays intact. Historical calls are not executed again. Private reasoning is excluded."
 
 /**
  * @param {Session | null | undefined} session
@@ -81,11 +77,10 @@ function status(target) {
   if (s.phase === "preparing") return "Preparing"
   if (s.phase === "waiting") {
     if (s.waitMs == null) return "Waiting"
-    return `${s.waitMs >= 20000 ? "Slow start" : "Waiting"} · ${Math.floor(s.waitMs / 1000)}s+`
+    return `Waiting · ${Math.floor(s.waitMs / 1000)}s+`
   }
   if (s.busy || s.phase === "started" || target.busy) return "Running"
   if (s.starting) return "Starting"
-  if (s.cooldownUntil != null && s.cooldownUntil > Date.now()) return "Cooldown"
   if (s.lastError) return "Error"
   return s.connected ? "Connected" : "Standby"
 }
@@ -158,7 +153,6 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!current(t) || t.offline) return
     if (t.timer) task.cancel(t.timer)
     t.timer = null
-    if (!fallback) t.attempt = 0
     if (t.read) {
       if (t.reading) t.dirty = true
       return
@@ -191,19 +185,13 @@ module.exports = plugin.defineWindow((ctx) => {
       t.shownBusy = t.busy
       t.failed = !state
       if (changed) pill.Refresh()
-      // Cover dropped events and a busy edge arriving before dispatch. Never
-      // infer elapsed time locally, poll indefinitely, or poll a healthy idle tab.
-      if ((!state || t.busy || state.busy || state.starting || state.phase) && t.attempt < checks.length) {
-        let delay = checks[t.attempt++]
-        if (state?.phase === "waiting" && state.waitMs != null && state.waitMs < 20000) {
-          delay = Math.min(delay, Math.max(0.25, (20000 - state.waitMs) / 1000))
-        }
-        t.timer = task.delay(delay, () => {
+      // One extra snapshot for a failed read or a missed execution edge.
+      // Thereafter wait for an event, host transition or explicit refresh.
+      if (!fallback && (!state || t.busy || state.busy || state.starting || state.phase)) {
+        t.timer = task.delay(5, () => {
           t.timer = null
           refresh(t, true)
         })
-      } else if (state && state.cooldownUntil != null && state.cooldownUntil > Date.now()) {
-        t.timer = task.delay((state.cooldownUntil - Date.now()) / 1000, () => pill.Refresh())
       }
     })
   }
@@ -227,7 +215,7 @@ module.exports = plugin.defineWindow((ctx) => {
     /** @type {PillTarget} */
     const t = {
       sessionID: session.id, server: session.serverId, directory: session.directory,
-      busy: occupied(session), connections: [], epoch: 0, attempt: 0,
+      busy: occupied(session), connections: [], epoch: 0,
     }
     active = t
     t.warm = task.defer(async () => {
@@ -280,7 +268,7 @@ module.exports = plugin.defineWindow((ctx) => {
       if (!disposed) Toast.Info("ACP not ready", "Wait for the ACP pill to show the current session status, then try again.")
       return
     }
-    if (method === "resetSession" || method === "setCodeMode") {
+    if (method === "resetSession") {
       if (!idle(t) || occupied(selected())) {
         Toast.Info("Wait for ACP to be idle, or stop the turn first.")
         refresh(t)
@@ -318,21 +306,12 @@ module.exports = plugin.defineWindow((ctx) => {
       id: mode, label, detail: mode === "auto" ? "May still ask" : "",
       ...(s.mode === mode ? { icon: "check" } : { run: () => action(t, "setMode", { mode }) }),
     }))
-    for (const codeModeEnabled of [false, true]) {
-      items.push({
-        id: codeModeEnabled ? "code" : "pure", label: codeModeEnabled ? "Code Mode" : "Pure ACP",
-        ...(s.codeModeEnabled === codeModeEnabled ? { icon: "check" } : idle(t)
-          ? { detail: "Reconnect", run: () => action(t, "setCodeMode", { codeModeEnabled }) }
-          : { detail: "Idle only" }),
-      })
-    }
     if (s.firstUpdateMs != null) items.push({ id: "first", label: "First update", detail: `${(s.firstUpdateMs / 1000).toFixed(1)}s` })
     if (s.contextUsed != null && s.contextSize) {
       items.push({ id: "context", label: "agy context", detail: `${s.contextUsed} / ${s.contextSize}` })
     }
-    const slow = (s.phase === "waiting" && s.waitMs != null && s.waitMs >= 20000) || (s.firstUpdateMs != null && s.firstUpdateMs >= 20000)
     items.push(
-      { id: "help", label: "What /agy-reset keeps", detail: slow ? "Slow start" : "Info", run: () =>
+      { id: "help", label: "What /agy-reset keeps", detail: "Info", run: () =>
         Toast.Info("Use /agy-reset when idle, or stop the turn first.", resetHelp) },
       { id: "reset", label: "Restart from OpenCode history", ...(idle(t)
         ? { detail: "/agy-reset", run: () => action(t, "resetSession") } : { detail: "Idle only" }) },

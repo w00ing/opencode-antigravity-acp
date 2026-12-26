@@ -85,9 +85,9 @@ test.each(["missing", "stale", "fresh"])("%s catalog at plugin startup", async (
       release()
       yield* Effect.promise(async () => await pending)
       yield* Effect.sleep(0)
-      expect(discoveries).toBe(fresh ? 0 : 1)
-      expect(reloads).toBe(fresh ? 0 : 1)
-      expect(visible()).toEqual([fresh ? FALLBACK_MODELS[0].id : liveID])
+      expect(discoveries).toBe(state === "missing" ? 1 : 0)
+      expect(reloads).toBe(state === "missing" ? 1 : 0)
+      expect(visible()).toEqual([state === "missing" ? liveID : FALLBACK_MODELS[0].id])
     })))
   } finally {
     release()
@@ -98,8 +98,7 @@ test.each(["missing", "stale", "fresh"])("%s catalog at plugin startup", async (
   }
 })
 
-test.each(["Code Mode", "Pure ACP"])("session/new updates live catalog in %s", async (mode) => {
-  const codeMode = mode === "Code Mode"
+test("session/new updates live catalog", async () => {
   resetSharedCatalogForTests()
   const calls: string[] = []
   let names: string[] | undefined
@@ -120,7 +119,6 @@ test.each(["Code Mode", "Pure ACP"])("session/new updates live catalog in %s", a
     }) as any,
   })
   try {
-    if (!codeMode) await bridge.setCodeMode("startup", false)
     bridge.updateContextSnapshot("startup", { agent: "build", systemText: "", tools: {} })
     expect(bridge.getModels().some((m) => m.id === liveID)).toBe(false)
     await bridge.warmSession("startup")
@@ -128,7 +126,7 @@ test.each(["Code Mode", "Pure ACP"])("session/new updates live catalog in %s", a
     while (bridge.getState("startup").starting && Date.now() < deadline) await new Promise(r => setTimeout(r, 5))
     expect(bridge.getState("startup")).toMatchObject({ starting: false, connected: true, acpSessionId: "live" })
     expect(calls).toEqual(["initialize", "authenticate", "new", "changed"])
-    expect(names).toEqual(codeMode ? ["oc"] : [])
+    expect(names).toEqual(["oc"])
     expect(bridge.getModels().map((m) => m.id)).toEqual([liveID])
   } finally {
     await bridge.disposeAll()

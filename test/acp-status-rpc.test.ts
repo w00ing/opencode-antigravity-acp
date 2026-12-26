@@ -112,35 +112,21 @@ test("registered status snapshots and session-only invalidations use the public 
     expect(await state()).toMatchObject({ phase: null, waitMs: null, firstUpdateMs: 123 })
     const reset = await Effect.runPromise(rpc.resetSession({ sessionID }, call))
     expect(reset).toMatchObject({ phase: null, firstUpdateMs: null, busy: false })
-    const switched = await Effect.runPromise(rpc.setCodeMode({ sessionID, codeModeEnabled: false }, call))
-    expect(switched).toMatchObject({ codeModeEnabled: false, busy: false })
+    expect("setCodeMode" in AcpRpc.methods).toBe(false)
   })
 })
 
-test.each(["busy", "permission", "settling permission"])("reset and Code Mode refuse a %s turn without interruption", async (kind) => {
+test("reset refuses a live turn without interruption", async () => {
   await fixture(async (bridge, rpc) => {
     const session = (bridge as any).getOrCreateSession(sessionID)
-    let cancelled = false
-    const turn = {
-      dispatchedAt: performance.now(),
-      cancelled: kind === "settling permission",
-      pendingPermissionCancels: kind !== "busy" ? new Set([() => { cancelled = true }]) : undefined,
-    }
-    // The request was prepared while idle, but the turn won the race.
-    const change = rpc.setCodeMode({ sessionID, codeModeEnabled: false }, call)
-    if (turn.cancelled) session.settlingOwner = { turn, generation: session.startGeneration }
-    else session.activeTurn = turn
+    const turn = { dispatchedAt: performance.now() }
+    const request = rpc.resetSession({ sessionID }, call)
+    session.activeTurn = turn
     try {
-      for (const request of [change, rpc.resetSession({ sessionID }, call)]) {
-        const failure = await Effect.runPromise(Effect.flip(request))
-        expect(failure).toEqual({ type: "unavailable", message: expect.stringContaining("stop it first"), data: {} })
-      }
-      for (const method of [AcpRpc.methods.resetSession, AcpRpc.methods.setCodeMode]) {
-        expect(encode(method.errors.unavailable, {})).toEqual({})
-      }
-      expect(session.codeModeEnabled).toBe(true)
-      expect(turn.cancelled ? session.settlingOwner?.turn : session.activeTurn).toBe(turn)
-      expect(cancelled).toBe(false)
+      const failure = await Effect.runPromise(Effect.flip(request))
+      expect(failure).toEqual({ type: "unavailable", message: expect.stringContaining("stop it first"), data: {} })
+      expect(encode(AcpRpc.methods.resetSession.errors.unavailable, {})).toEqual({})
+      expect(session.activeTurn).toBe(turn)
       expect(session.startGeneration).toBe(0)
     } finally {
       session.activeTurn = undefined
@@ -164,7 +150,7 @@ test.each(["missing", "reject"] as const)("event support: %s does not break hook
   }, support)
 })
 
-test("warmSession RPC leaves a cached harness snapshot alone; Pure can still warm", async () => {
+test("warmSession RPC leaves a cached harness snapshot alone", async () => {
   await fixture(async (bridge, rpc) => {
     bridge.updateContextSnapshot(sessionID, {
       systemText: "cached stale persona",
@@ -178,49 +164,8 @@ test("warmSession RPC leaves a cached harness snapshot alone; Pure can still war
       expect(warm.mock.calls).toEqual([])
       expect(harnessState).toMatchObject({ sessionID, starting: false, connected: false, acpSessionId: null })
       expect(encode(AcpRpc.methods.warmSession.output, harnessState)).toMatchObject({ sessionID, starting: false })
-      await Effect.runPromise(rpc.setCodeMode({ sessionID, codeModeEnabled: false }, call))
-      const pureState = await Effect.runPromise(rpc.warmSession({ sessionID }, call))
-      expect(warm.mock.calls).toEqual([[sessionID]])
-      expect(pureState).toMatchObject({ sessionID, codeModeEnabled: false, starting: false })
     } finally {
       warm.mockRestore()
     }
-  })
-})
-
-test("warmSession RPC started in Pure cannot warm after switching to Code Mode during cooldown load", async () => {
-  const entered = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
-  let sessionGets = 0
-  await fixture(async (bridge, rpc) => {
-    bridge.updateContextSnapshot(sessionID, {
-      systemText: "cached stale persona",
-      agent: "build",
-      tools: { execute: { description: "Run code", input: { type: "object" } } },
-    })
-    await Effect.runPromise(rpc.setCodeMode({ sessionID, codeModeEnabled: false }, call))
-    const warm = Effect.runPromise(rpc.warmSession({ sessionID }, call))
-    await entered.promise
-    await Effect.runPromise(rpc.setCodeMode({ sessionID, codeModeEnabled: true }, call))
-    const getsAfterSwitch = sessionGets
-    release.resolve()
-    const state = await warm
-    expect(state).toMatchObject({
-      sessionID,
-      codeModeEnabled: true,
-      starting: false,
-      connected: false,
-      acpSessionId: null,
-    })
-    expect(sessionGets).toBe(getsAfterSwitch)
-    expect(bridge.getState(sessionID)).toMatchObject({ starting: false, connected: false, acpSessionId: null })
-  }, "events", {
-    storageGet: (key) => key === "antigravity-acp:cooldown"
-      ? Effect.promise(() => {
-          entered.resolve()
-          return release.promise.then(() => undefined)
-        })
-      : Effect.succeed(undefined),
-    sessionGet: () => { sessionGets++ },
   })
 })

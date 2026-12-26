@@ -1,4 +1,5 @@
-import { expect, mock, test } from "bun:test"
+import { expect, mock, spyOn, test } from "bun:test"
+import { performance } from "node:perf_hooks"
 import { spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { EventEmitter } from "node:events"
 import fs from "node:fs"
@@ -6,8 +7,7 @@ import os from "node:os"
 import path from "node:path"
 import { PassThrough, Writable } from "node:stream"
 import { setImmediate as tick } from "node:timers/promises"
-import { AcpProcess, AcpProtocolError, AcpTransportClosedError, AgyNotFoundError } from "../src/acp-client.js"
-import { fingerprint } from "../src/history-sync.js"
+import { AcpProcess, AcpProtocolError, AcpStartupBudget, AcpTransportClosedError, AgyNotFoundError } from "../src/acp-client.js"
 
 const payload = "private-test-payload"
 const reply = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { stopReason: "end_turn" } }) + "\n"
@@ -34,6 +34,7 @@ function fixture(
   stdin: Writable | ReturnType<typeof fakeStdin> = new PassThrough(),
   options: {
     cwd?: string
+    startupBudget?: AcpStartupBudget
     harness?: boolean
     harnessContext?: string
     onUpdate?: (sessionId: string, update: any) => void
@@ -543,68 +544,120 @@ async function initializeObserved({ proc, child, stdin }: Ctx, agentCapabilities
   await withinTick(init)
 }
 
-for (const scenario of ["exact", "extra turn", "changed text", "tool event", "missing point"]) {
-  const updates: unknown[] = []
-  testObserved(`host history: fork replay is silent and checked against every witness (${scenario})`, async ctx => {
-    const { proc, child, stdin } = ctx
-    await initializeObserved(ctx, { loadSession: true, sessionCapabilities: { fork: {}, close: {} } })
-    const answer = async (method: string, response: object) => {
-      const write = stdin.writes.at(-1)!
-      const frame = JSON.parse(write.line)
-      expect(frame.method).toBe(method)
-      write.done()
-      child.stdout.write(rpc(frame.id, response))
-      await tick()
-      return frame.params
+test("startup RPCs spend a single configurable budget from spawn, not short independent caps", async () => {
+  let now = 1_000
+  const clock = spyOn(performance, "now").mockImplementation(() => now)
+  const reset = setEnv("ANTIGRAVITY_ACP_STARTUP_TIMEOUT_MS", "90000")
+  const stdin = fakeStdin()
+  const f = fixture(stdin)
+  const proc = f.proc
+  const send = spyOn(proc, "request")
+  try {
+    now += 2_000
+    await initializeObserved({ ...f, stdin }, { sessionCapabilities: { resume: {} } })
+    expect(send.mock.calls[0][2]).toBe(88_000)
+    send.mockResolvedValue({})
+    for (const run of [
+      () => proc.authenticate({ methodId: "oauth-personal" }),
+      () => proc.resumeSession({ sessionId: "s", cwd: "/nonexistent" }),
+      () => proc.newSession({ cwd: "/nonexistent" }),
+      () => proc.setModel("s", "m"),
+      () => proc.setMode("s", "mode"),
+      () => proc.setConfigOption("s", "c", "v"),
+    ]) {
+      now += 11_000
+      await run()
+      expect(send.mock.calls.at(-1)?.[2]).toBe(91_000 - now)
     }
-    const pending = proc.verifiedFork("source", "/nonexistent", [], [
-      { input: fingerprint("question"), output: fingerprint("answer"), messageId: "point" },
-    ])
-    expect(await answer("session/fork", { sessionId: "branch" })).toMatchObject({
-      sessionId: "source", _meta: { jetbrains: { air: { fork: { messageId: "point" } } } },
-    })
-    await answer("session/close", {})
-    const send = (sessionUpdate: string, value: string) => child.stdout.write(notify({
-      sessionUpdate, content: { type: "text", text: value }, messageId: scenario === "missing point" ? null : "copied",
-    }, "branch"))
-    send("user_message_chunk", "question")
-    send("agent_message_chunk", scenario === "changed text" ? "wrong" : "answer")
-    if (scenario === "extra turn") send("user_message_chunk", "later")
-    if (scenario === "tool event") send("tool_call", "unexpected")
-    await answer("session/load", {})
-    if (scenario !== "exact") await answer("session/close", {})
-    const result = await pending
-    expect(result?.turns[0]?.messageId).toBe(scenario === "exact" ? "copied" : undefined)
-    expect(updates).toHaveLength(0)
-  }, { onUpdate: (_, u) => updates.push(u) })
-}
+    now = 91_000
+    const [result] = await Promise.allSettled([proc.resumeSession({ sessionId: "s", cwd: "/nonexistent" })])
+    expect(rejected(result).acpTimeout).toBe(true)
+    expect(rejected(result).acpCode).toBeUndefined()
+    expect(send).toHaveBeenCalledTimes(7)
+    proc.finishStartup()
+    now += 900_000
+    await proc.setMode("s", "mode")
+    expect(send.mock.calls.at(-1)?.[2]).toBe(60_000)
+  } finally {
+    f.exit()
+    send.mockRestore()
+    reset()
+    clock.mockRestore()
+  }
+})
 
-for (const failed of ["session/close", "session/load"]) {
-  testObserved(`host history: ${failed} failure releases the unverified branch`, async ctx => {
-    const { proc, child, stdin } = ctx
-    await initializeObserved(ctx, { loadSession: true, sessionCapabilities: { fork: {}, close: {} } })
-    const pending = proc.verifiedFork("source", "/nonexistent", [], [
-      { input: fingerprint("q"), output: fingerprint("a"), messageId: "point" },
-    ]).then(() => false, () => true)
-    const respond = async (method: string, error = false, result = {}) => {
-      const write = stdin.writes.at(-1)!
-      const frame = JSON.parse(write.line)
-      expect(frame.method).toBe(method)
-      if (method !== "session/fork") expect(frame.params.sessionId).toBe("branch")
-      write.done()
-      child.stdout.write(error ? JSON.stringify({ jsonrpc: "2.0", id: frame.id,
-        error: { code: -32603, message: "synthetic" } }) + "\n" : rpc(frame.id, result))
-      await tick()
+test("a late missing-session reply is a timeout and a replacement cannot restart the clock", async () => {
+  let now = 0
+  const clock = spyOn(performance, "now").mockImplementation(() => now)
+  const reset = setEnv("ANTIGRAVITY_ACP_STARTUP_TIMEOUT_MS", "0")
+  const startupBudget = new AcpStartupBudget()
+  const stdin = fakeStdin()
+  const f = fixture(stdin, { startupBudget })
+  try {
+    expect(startupBudget.remainingMs()).toBe(60_000)
+    await initializeObserved({ ...f, stdin }, { sessionCapabilities: { resume: {} } })
+    const resume = f.proc.resumeSession({ sessionId: "s", cwd: "/nonexistent" })
+    now = 60_001
+    f.child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 2, error: { code: -32002, message: "Session not found" } }) + "\n")
+    const [result] = await Promise.allSettled([resume])
+    expect(rejected(result).acpTimeout).toBe(true)
+    expect(rejected(result).acpCode).toBeUndefined()
+    const replacement = fixture(stdin, { startupBudget })
+    try {
+      await expect(replacement.proc.initialize()).rejects.toThrow(/startup timed out/)
+      expect(stdin.writes).toHaveLength(2)
+    } finally {
+      replacement.exit()
     }
-    await respond("session/fork", false, { sessionId: "branch" })
-    if (failed === "session/load") await respond("session/close")
-    await respond(failed, true)
-    expect(stdin.writes.length).toBe(failed === "session/load" ? 5 : 4)
-    await respond("session/close")
-    expect(await pending).toBe(true)
-    expect(proc["replay"]).toBeUndefined()
-  })
-}
+  } finally {
+    f.exit()
+    reset()
+    clock.mockRestore()
+  }
+})
+
+testObserved("stdout drains coalesced records independently, preserving split UTF-8", async ({ child, proc }) => {
+  const pending = proc.request("example", {})
+  const batch = Buffer.alloc(65 * 1024 * 1024, 32)
+  for (let i = 1024 * 1024 - 1; i < batch.length; i += 1024 * 1024) batch[i] = 10
+  batch.write('{"jsonrpc":"2.0","id":1,"result":"', batch.length - 100)
+  batch[batch.length - 1] = 0xe2
+  child.stdout.emit("data", batch)
+  child.stdout.emit("data", Buffer.from([0x82, 0xac, 34, 125, 10]))
+  expect((await withinTick(pending)).trim()).toBe("€")
+  expect(child.kill).not.toHaveBeenCalled()
+})
+
+testObserved("batch4: a single LF record larger than 64 MiB is not rejected", async ({ child, proc }) => {
+  const pending = proc.request("example", {})
+  child.stdout.emit("data", Buffer.from('{"jsonrpc":"2.0","id":1,"result":"'))
+  const fragment = Buffer.alloc(1024 * 1024, 65)
+  for (let i = 0; i < 64; i++) child.stdout.emit("data", fragment)
+  child.stdout.emit("data", Buffer.from('!"}\n'))
+  expect((await withinTick(pending)).length).toBe(64 * 1024 * 1024 + 1)
+  expect(child.kill).not.toHaveBeenCalled()
+})
+
+testObserved("batch4: fork uses the returned session directly and abort releases the entry lock", async ctx => {
+  const { proc, child, stdin } = ctx
+  await initializeObserved(ctx, { sessionCapabilities: { fork: {} } })
+  expect(proc.supportsFork).toBe(true)
+  const abort = new AbortController()
+  const pending = proc.forkSession("source", "/nonexistent", [], "point", abort.signal)
+  const frame = JSON.parse(stdin.writes.at(-1)!.line)
+  expect(frame.method).toBe("session/fork")
+  expect(frame.params).toMatchObject({ sessionId: "source", _meta: { jetbrains: { air: { fork: { messageId: "point" } } } } })
+  stdin.writes.at(-1)!.done()
+  expect(await proc.forkSession("source", "/nonexistent", [], "point")).toBeUndefined()
+  abort.abort()
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" })
+  const next = proc.forkSession("source", "/nonexistent", [], "point")
+  const write = stdin.writes.at(-1)!
+  write.done()
+  child.stdout.write(rpc(JSON.parse(write.line).id, { sessionId: "branch" }))
+  expect(await next).toEqual({ sessionId: "branch" })
+  expect(stdin.writes.map(w => JSON.parse(w.line).method)).toEqual(["initialize", "session/fork", "session/fork"])
+})
 
 testObserved("startup ENOENT rejects a later prompt and its onWrite with the original error", async (ctx) => {
   const init = ctx.proc.initialize()
@@ -753,7 +806,7 @@ async function actualArgv(
 }
 
 const bundle = path.resolve(import.meta.dir, "../src/harness")
-const profileId = "opencode-harness-v1"
+const profileId = "opencode-harness-v2"
 
 test("harness spawn selects only the plugin agent without bypassing permissions", async () => {
   expect(await actualArgv(undefined, {
@@ -866,7 +919,7 @@ test("harness persona identity is versioned, deterministic and distinct from the
   const { harnessProfileId } = await import("../src/harness-profile.js")
   expect(harnessProfileId()).toBe(profileId)
   expect(harnessProfileId("")).toBe(profileId)
-  expect(harnessProfileId(payload)).toMatch(/^opencode-harness-v1:[\da-f]{64}$/)
+  expect(harnessProfileId(payload)).toMatch(/^opencode-harness-v2:[\da-f]{64}$/)
   expect(harnessProfileId(payload)).not.toBe(harnessProfileId(`${payload}!`))
   const [args] = await actualArgv(undefined, { harness: true, harnessContext: payload })
   const directory = args.at(-1)!
@@ -954,10 +1007,35 @@ for (const method of ["newSession", "resumeSession", "prompt"] as const) {
     }))
 }
 
-test("harness refuses oversized personas and workspace temp paths, and releases failed spawns", () =>
+test("a large UTF-8 lease verifies exact bytes and detects same-size edits and growth", () =>
+  withRuntime(async (cwd) => {
+    const { harnessProfileId, leaseHarnessProfile } = await import("../src/harness-profile.js")
+    const body = "한".repeat(100_000) + "END"
+    expect(harnessProfileId(body)).not.toBe(harnessProfileId(body + "!"))
+    const lease = leaseHarnessProfile(cwd, body)
+    try {
+      const file = path.join(lease.directory, profileFile)
+      const bytes = fs.readFileSync(file)
+      expect(bytes.toString().endsWith(`${body}\n`)).toBe(true)
+      lease.verify()
+      bytes[bytes.length - 2] ^= 1
+      fs.writeFileSync(file, bytes)
+      expect(lease.verify).toThrow(/harness profile/)
+      bytes[bytes.length - 2] ^= 1
+      fs.writeFileSync(file, bytes)
+      lease.verify()
+      fs.appendFileSync(file, "!")
+      expect(lease.verify).toThrow(/harness profile/)
+    } finally { lease.release() }
+    expect(fs.existsSync(lease.directory)).toBe(false)
+  }))
+
+test("harness refuses malformed personas and workspace temp paths, and releases failed spawns", () =>
   withRuntime(async (cwd, tmp) => {
     const options = { cwd, harness: true, harnessContext: payload }
-    expect(() => fixture(fakeStdin(), { ...options, harnessContext: "한".repeat(8193) })).toThrow(/harness profile/)
+    for (const harnessContext of ["a\0b", "\ud800"]) {
+      expect(() => fixture(fakeStdin(), { ...options, harnessContext })).toThrow(/harness profile/)
+    }
     // Exercise standalone workspace containment without the home or repository guards.
     fs.rmdirSync(path.join(path.dirname(cwd), ".git"))
     const restore = [setEnv("HOME", tmp), setEnv("TMPDIR", cwd)]
@@ -1130,6 +1208,7 @@ test.each([".git", ".jj"])("harness refuses a supplemental package ancestor shad
     fs.cpSync(bundle, path.join(src, "harness"), { recursive: true })
     const modulePath = path.join(src, "harness-profile.ts")
     fs.copyFileSync(path.join(path.dirname(bundle), "harness-profile.ts"), modulePath)
+    fs.copyFileSync(path.join(path.dirname(bundle), "harness-persona.ts"), path.join(src, "harness-persona.ts"))
     const { verifyHarnessProfile } = await import(modulePath)
     const verify = () => verifyHarnessProfile(cwd)
     verify()

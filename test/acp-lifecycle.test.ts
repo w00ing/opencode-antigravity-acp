@@ -1,7 +1,7 @@
 import { expect, jest, test } from "bun:test"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
 import { EventEmitter } from "node:events"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createConnection } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -16,7 +16,7 @@ import {
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
-import { TEXT_ONLY_HANDOFF_HEADER } from "../src/history-sanitizer.js"
+const CHECKPOINT = "<conversation-checkpoint>"
 import { normalizeMcpInputSchema } from "../src/mcp-relay.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 import { harnessProfileId } from "../src/harness-profile.js"
@@ -172,7 +172,6 @@ function makeHarness(options: AcpProcessOptions, nextId: () => string) {
   }
 }
 function fixture(directory: string, options: {
-  preamble?: string
   store?: Map<string, unknown>
   onStateChanged?: (sessionID: string) => void
   onProc?: (harness: ReturnType<typeof makeHarness>, index: number) => void
@@ -192,7 +191,7 @@ function fixture(directory: string, options: {
     },
   }
   const bridge = new SessionBridgeManager(ctx, directory, options.onStateChanged, {
-    discoverModels: async () => [], readPreamble: () => options.preamble,
+    discoverModels: async () => [],
     createProc: (procOptions: AcpProcessOptions) => {
       const harness = makeHarness(procOptions, () => `acp-${++seq}`)
       options.onProc?.(harness, procs.length)
@@ -205,9 +204,9 @@ function fixture(directory: string, options: {
     bridge, store, procs, asserts,
     setHostDirectory(value: string | undefined) { hostDirectory = value },
     state: () => bridge.getState(SID),
-    async open(input: string | Prompt[] = "CURRENT", openOptions: { signal?: AbortSignal; tools?: LanguageModelV3CallOptions["tools"] } = {}) {
+    async open(input: string | Prompt[] = "CURRENT", openOptions: { signal?: AbortSignal; tools?: LanguageModelV3CallOptions["tools"]; toolChoice?: LanguageModelV3CallOptions["toolChoice"] } = {}) {
       const prompt: Prompt[] = typeof input === "string" ? [{ role: "user", content: [{ type: "text", text: input }] }] : input
-      const { stream } = await languageModel.doStream({ prompt, headers: { "x-opencode-session-id": SID }, abortSignal: openOptions.signal, tools: openOptions.tools })
+      const { stream } = await languageModel.doStream({ prompt, headers: { "x-opencode-session-id": SID }, abortSignal: openOptions.signal, tools: openOptions.tools, toolChoice: openOptions.toolChoice })
       return stream
     },
     setPermission(fn: (input: any) => unknown) { permissionFn = fn },
@@ -218,7 +217,7 @@ function fixture(directory: string, options: {
     },
   }
 }
-const profile = "opencode-harness-v1"
+const profile = "opencode-harness-v2"
 const hostTools = ["read", "edit", "bash", "execute", "subagent"]
 function stepTools(...names: string[]): NonNullable<LanguageModelV3CallOptions["tools"]> {
   return names.map(name => ({ type: "function", name, description: name, inputSchema: { type: "object" } }))
@@ -325,101 +324,131 @@ async function startWorkerTurn(f: Worker, tools = stepTools(...hostTools)) {
   await wire.waitFor(m => m.method === "session/prompt")
   return { stream, wire, oc: relay(wire) }
 }
-test("auxiliary: four sessions finish in two FIFO waves; cancellation and saturation cannot block a primary", () =>
+test.each(["title", "generate", "compaction"])("batch4: %s gets one whole prompt and returns one complete answer", kind =>
   withWorker(async f => {
-    const lm = f.bridge.createLanguageModel("gemini-4-neon")
-    const pushFor = (id: string, variant = "", abortSignal?: AbortSignal) => {
-      const opts = auxiliary("generate", `Push ${id}`, variant)
-      return lm.doStream({ ...opts, headers: { ...opts.headers, "x-opencode-session-id": id }, abortSignal })
-    }
-    const first = await pushFor("one")
-    const second = await pushFor("two", "medium")
-    expect(f.procs).toHaveLength(2)
-    const [push, title] = f.procs
-    for (const [wire, variant] of [[push, "low"], [title, "medium"]] as const) {
-      await wire.waitFor(m => m.method === "session/prompt")
-      expect(wire.wire.find(m => m.method === "session/new")?.params).toEqual({ cwd: wire.options.cwd, mcpServers: [] })
-      expect(wire.wire.filter(m => m.method === "session/set_config_option").map(m => m.params.value))
-        .toEqual(["gemini-4-neon", variant])
-    }
-    expect(push.options.cwd).not.toBe(title.options.cwd)
-    expect(f.store.has(KEY)).toBe(false)
-    const abort = new AbortController()
-    const never = await pushFor("cancelled", "", abort.signal)
-    const third = await pushFor("three")
-    abort.abort()
-    expect((await readAll(never.stream)).at(-1)).toMatchObject({ type: "error", error: { name: "AbortError" } })
-    const fourth = await pushFor("four")
-    await expect(lm.doGenerate(auxiliary("generate", "Overflow"))).rejects.toMatchObject({ isRetryable: false })
-    const { stream, wire } = await startWorkerTurn(f)
-    expect(f.procs).toHaveLength(3)
-    push.update(text("WRONG"), title.sessionId)
-    push.update(text("Good result"))
-    push.replyPrompt(0, { stopReason: "end_turn", usage: { outputTokens: 7 } })
-    title.update(text("A title"))
-    title.replyPrompt()
-    const parts = await readAll(first.stream)
-    expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["Good result"])
-    expect(parts.at(-1)).toMatchObject({ usage: { outputTokens: { total: 7 } } })
-    expectFinish(await readAll(second.stream))
-    await eventually(() => f.procs.length === 5 && f.procs[4].prompts.length === 1, "second auxiliary wave")
-    for (const [worker, req, id] of [[f.procs[3], third, "three"], [f.procs[4], fourth, "four"]] as const) {
-      expect(worker.prompts[0].params.prompt).toMatchObject([{ text: expect.stringContaining(`Push ${id}`) }])
-      worker.update(text(`Result ${id}`))
-      worker.replyPrompt()
-      expect((await readAll(req.stream)).find(p => p.type === "text-delta")).toMatchObject({ delta: `Result ${id}` })
-    }
-    expect(f.state().acpSessionId).toBe(wire.sessionId)
-    wire.replyPrompt(0, { stopReason: "end_turn", usage: { outputTokens: 19 } })
-    expect((await readAll(stream)).at(-1)).toMatchObject({ usage: { outputTokens: { total: 19 } } })
+    const long = "f".repeat(250_000) + "end"
+    const opts = auxiliary(kind, long)
+    opts.prompt.unshift({ role: "system", content: long }, { role: "user", content: [{ type: "text", text: long }] })
+    const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(opts)
+    const wire = f.procs[0]
+    await wire.waitFor(m => m.method === "session/prompt")
+    expect(wire.options.auxiliaryContext === long).toBe(true)
+    expect(wire.prompts).toHaveLength(1)
+    expect(wire.prompts[0].params.prompt[0].text === `[Historical user]: ${long}\n\n[Final request]\n${long}`).toBe(true)
+    const answer = "x".repeat(1_050_000) + "end"
+    wire.update(text(answer))
+    wire.replyPrompt()
+    expect((await readAll(stream)).some(p => p.type === "text-delta" && p.delta === answer)).toBe(true)
   }))
 
-test("auxiliary: queued deadlines expire without spawning and disposal drains all waiters", () =>
+test("parity: upstream session registration rejection surfaces the method and code, not private parameters", () =>
   withWorker(async f => {
-    const lm = f.bridge.createLanguageModel("gemini-4-neon")
-    jest.useFakeTimers()
-    try {
-      const open = () => lm.doStream(auxiliary("generate", "PUSH"))
-      const a = await open(), b = await open(), waiting = await open()
-      await expect(lm.doStream({ ...auxiliary("generate", "already aborted"), abortSignal: AbortSignal.abort() }))
-        .rejects.toMatchObject({ name: "AbortError" })
-      const reader = waiting.stream.getReader()
-      await reader.read()
-      let settled = false
-      const next = reader.read().then(result => { settled = true; return result })
-      await Promise.resolve()
-      expect(settled).toBe(false)
-      jest.advanceTimersByTime(12_000)
-      expect((await next).value).toMatchObject({ type: "error", error: { isRetryable: false } })
-      const last = await open()
-      await f.bridge.disposeAll()
-      for (const request of [a, b, last]) expect((await readAll(request.stream)).at(-1)?.type).toBe("error")
-      expect(f.procs).toHaveLength(2)
-      expect(f.procs.every(w => w.child.exitCode !== null)).toBe(true)
-    } finally { jest.useRealTimers() }
-  }, { onProc: wire => wire.on("session/new", () => new Promise(() => {})) }))
+    const parts = await readAll(await f.open())
+    const message = parts.flatMap(p => p.type === "text-delta" ? [p.delta] : []).join("")
+    expect(message).toMatch(/session\/new.*MCP catalog.*-32602/)
+    expect(message).not.toContain("PRIVATE_SERVER_ECHO")
+    expect(f.procs[0].prompts).toHaveLength(0)
+  }, { onProc: wire => wire.on("session/new", () => { throw Object.assign(new Error("PRIVATE_SERVER_ECHO"), { code: -32602 }) }) }))
 
-test("auxiliary: waiting consumes the same 26s budget as setup and execution", () =>
+test("parity: named choice leaves other functions available; incomplete batches retire the worker", () =>
+  withWorker(async f => {
+    const stream = await f.open("begin", { tools: stepTools("read", "execute"), toolChoice: { type: "tool", toolName: "read" } })
+    const wire = f.procs[0]
+    const oc = relay(wire)
+    await oc.list()
+    const bridge = f.bridge as any
+    const schedule = bridge.scheduleFlushToolCalls.bind(bridge)
+    bridge.scheduleFlushToolCalls = (s: unknown, turn: any) => {
+      if (turn.pendingMcpCalls.size === 2) schedule(s, turn)
+    }
+    const replies = [oc.call("execute"), oc.call("read")]
+    const batch = await hostBatch(stream, Promise.race(replies))
+    expect(batch).toHaveLength(2)
+    const stopped = await f.open([{ role: "tool", content: [{
+      type: "tool-result", toolCallId: batch[0].toolCallId, toolName: batch[0].toolName,
+      output: { type: "text", value: "partial" },
+    }] }])
+    expect((await readAll(stopped)).at(-1)).toMatchObject({ finishReason: { raw: "tool_step_interrupted" } })
+    expect(JSON.stringify(await Promise.allSettled(replies))).not.toMatch(/Tool result missing|partial/)
+    expect(f.state().connected).toBe(false)
+    const next = await f.open("next", { tools: stepTools("read"), toolChoice: { type: "none" } })
+    const fresh = f.procs[1]
+    const server = relay(fresh)
+    await server.list()
+    expect(await server.call("read")).toMatchObject({ isError: true })
+    expect(fresh.wire.some(m => m.method === "session/resume")).toBe(false)
+    fresh.replyPrompt()
+    expectFinish(await readAll(next))
+  }))
+
+test.each(["title", "generate"])("batch4: stalled %s requests start directly and release children on cancellation", kind =>
   withWorker(async f => {
     const lm = f.bridge.createLanguageModel("gemini-4-neon")
-    jest.useFakeTimers()
-    try {
-      const open = () => lm.doStream(auxiliary("generate", "PUSH"))
-      const a = await open(), b = await open(), queued = await open()
-      jest.advanceTimersByTime(11_000)
-      await a.stream.cancel()
-      expect(f.procs).toHaveLength(3)
-      jest.advanceTimersByTime(14_999)
-      expect(f.procs[2].child.exitCode).toBeNull()
-      jest.advanceTimersByTime(1)
-      expect(f.procs[2].child.exitCode).not.toBeNull()
-      for (const request of [b, queued]) {
-        expect((await readAll(request.stream)).at(-1)).toMatchObject({ type: "error", error: { isRetryable: false } })
+    const abort = new AbortController()
+    const streams = []
+    for (let i = 0; i < 4; i++) {
+      const opts = { ...auxiliary(kind, `name ${i}`), abortSignal: i === 0 ? abort.signal : undefined }
+      streams.push((await lm.doStream(opts)).stream)
+    }
+    expect(f.procs).toHaveLength(4)
+    for (const worker of f.procs) {
+      await worker.waitFor(m => m.method === "session/prompt")
+      expect(worker.wire.find(m => m.method === "session/new")?.params.mcpServers).toEqual([])
+      worker.update(text("partial"))
+    }
+    abort.abort()
+    const failed = await readAll(streams[0])
+    expect(failed.map(p => p.type)).toEqual(["stream-start", "error"])
+    expect(f.procs[0].child.exitCode).not.toBeNull()
+    await streams[1].cancel()
+    expect(f.procs[1].child.exitCode).not.toBeNull()
+    await f.bridge.disposeAll()
+    for (const stream of streams.slice(2)) expect((await readAll(stream)).at(-1)?.type).toBe("error")
+    expect(f.procs.every(w => w.child.exitCode !== null)).toBe(true)
+  }))
+
+test.each(["title", "generate", "compaction"])("auxiliary effort: %s does not inherit another model's low variant", kind =>
+  withWorker(async f => {
+    const model = "gemini-pro-orchestrator-neon"
+    const opts = auxiliary(kind, "Compose")
+    if (kind === "compaction") opts.prompt.unshift({ role: "assistant", content: [{ type: "text", text: "History" }] })
+    const { stream } = await f.bridge.createLanguageModel(model).doStream(opts)
+    const worker = f.procs[0]
+    await eventually(() => !!worker.prompts.length || worker.child.exitCode !== null, "side request setup")
+    expect(worker.prompts).toHaveLength(1)
+    expect(worker.wire.filter(m => m.method === "session/set_config_option").map(m => m.params))
+      .toEqual([{ sessionId: "side", configId: "model", value: model }])
+    worker.update(text("Complete"), "side")
+    worker.replyPrompt()
+    expectFinish(await readAll(stream))
+  }, { onProc: wire => {
+    const options = (model: string) => configOptions({ model, thought_level: "high", mode: "default" })
+      .map(c => c.id === "model" ? { ...c, options: [...c.options,
+        { value: "gemini-pro-orchestrator-neon", name: "Orchestrator" }] } : c)
+    wire.on("session/new", () => ({ sessionId: "side", configOptions: options("gemini-4-neon") }))
+    wire.on("session/set_config_option", params => ({
+      configOptions: options(params.value).filter(c => c.id !== "thought_level"),
+    }))
+  } }))
+
+test("auxiliary: a cold startup leaves a fresh title and notification run budget", async () => {
+  const clock = installClock(0)
+  try {
+    await withWorker(async f => {
+      for (const kind of ["title", "generate"]) {
+        const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(auxiliary(kind, "Compose"))
+        const wire = f.procs.at(-1)!
+        await wire.waitFor(m => m.method === "session/prompt")
+        clock.advance(21_000)
+        wire.update(text("Complete"))
+        wire.replyPrompt()
+        expectFinish(await readAll(stream))
       }
-    } finally { jest.useRealTimers() }
-  }, { onProc: wire => wire.on("session/new", () => new Promise(() => {})) }))
+    }, { onProc: wire => wire.on("initialize", () => clock.advance(55_000)) })
+  } finally { clock.restore() }
+})
 
-test("auxiliary: compaction sees the full long transcript or fails before dispatch; empty output is not a summary", () =>
+test("auxiliary: empty output is not a completed summary", () =>
   withWorker(async f => {
     const lm = f.bridge.createLanguageModel("gemini-4-neon")
     const opts = auxiliary("compaction", "Summarize this transcript")
@@ -432,80 +461,52 @@ test("auxiliary: compaction sees the full long transcript or fails before dispat
       .toMatch(/OBJECTIVE [x]+ LAST[\s\S]*Summarize this transcript$/)
     wire.replyPrompt()
     expect((await readAll(stream)).map(p => p.type)).toEqual(["stream-start", "error"])
-    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "x".repeat(4_300_000) }] })
-    const tooLong = await lm.doStream(opts)
-    expect(f.procs).toHaveLength(1)
-    expect((await readAll(tooLong.stream)).at(-1)?.type).toBe("error")
-    await expect(lm.doGenerate(opts)).rejects.toMatchObject({ isRetryable: false })
-    expect(f.procs).toHaveLength(1)
   }))
 
-test("host history: a Unicode summary over the byte budget fails explicitly before spawning", () =>
+test("batch4: compaction has no local transcript size or occupancy gate", () =>
   withWorker(async f => {
     const opts = auxiliary("compaction", "Summarize")
-    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "한".repeat(4_100_000) }] })
-    await expect(f.bridge.createLanguageModel("gemini-4-neon").doGenerate(opts))
-      .rejects.toThrow(/exceeds the safe Antigravity summary limit.*kept the transcript/)
-    expect(f.procs).toHaveLength(0)
-  }))
-
-test("host history: oversized summaries require every page receipt; no partial success", () =>
-  withWorker(async f => {
-    const opts = auxiliary("compaction", "Fill the summary template.")
-    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "MIDDLE ".repeat(41_000) }] })
+    const history = "한".repeat(11_200_000) + "z".repeat(6_000_000)
+    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: history }] })
     const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(opts)
-    expect(f.procs).toHaveLength(1)
     const wire = f.procs[0]
     await wire.waitFor(m => m.method === "session/prompt")
-    expect(wire.prompts[0].params.prompt[0].text).toContain("Footer:")
-    wire.update(text("## Objective\n- This is not a page receipt."))
+    expect(wire.prompts[0].params.prompt[0].text.includes(history)).toBe(true)
+    wire.update({ sessionUpdate: "usage_update", used: 990_000, size: 1_000_000 })
+    wire.update({ sessionUpdate: "usage_update", used: 12, size: 1_000_000 })
+    wire.update(text("Complete"))
     wire.replyPrompt()
-    expect((await readAll(stream)).map(p => p.type)).toEqual(["stream-start", "error"])
-    expect(wire.prompts).toHaveLength(1)
+    expectFinish(await readAll(stream))
   }))
 
-test("host history: aggregate paid page usage but never expose receipts as a summary", () =>
-  withWorker(async f => {
-    const opts = auxiliary("compaction", "Fill the summary template.")
-    const original = "START " + "✈ tide\n".repeat(26_000) + " END"
-    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: original }] })
-    const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(opts)
-    const wire = f.procs[0]
-    let received = ""
-    for (let i = 0; i < 4; i++) {
-      await eventually(() => wire.prompts.length === i + 1, "summary page")
-      const payload = wire.prompts[i].params.prompt[0].text as string
-      if (i < 3) {
-        const code = /Footer: ([a-f0-9]{12})/.exec(payload)?.[1]
-        expect(code).toBeDefined()
-        received += payload.split("<history>\n")[1].split("\n</history>")[0]
-        wire.update(text(code!))
-      } else {
-        expect(payload).toContain("Fill the summary template.")
-        wire.update(text("## Objective\n- Preserve facts."))
-      }
-      wire.replyPrompt(i, { stopReason: "end_turn", usage: { inputTokens: 500, outputTokens: 8 } })
-    }
-    const parts = await readAll(stream)
-    expect(received.includes(original)).toBe(true)
-    expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["## Objective\n- Preserve facts."])
-    expect(parts.at(-1)).toMatchObject({ usage: { inputTokens: { total: 2_000 }, outputTokens: { total: 32 } } })
-    expect(f.procs).toHaveLength(1)
-  }))
-
-test("auxiliary: compaction must not publish a non-summary as a successful checkpoint", () =>
+test("auxiliary: compaction leaves format and quoted template text to the host", () =>
   withWorker(async f => {
     const opts = auxiliary("compaction", "Fill this template:\n<template>\n## Objective\n## Work State\n</template>")
     opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "Ship the report." }] })
     const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(opts)
     const wire = f.procs[0]
     await wire.waitFor(m => m.method === "session/prompt")
-    wire.update(text("I cannot read the supplied attachment. Please paste the transcript."))
+    wire.update(text("보고서 완료. See <template> for details."))
     wire.replyPrompt()
-    expect((await readAll(stream)).map(p => p.type)).toEqual(["stream-start", "error"])
+    expectFinish(await readAll(stream))
   }))
 
-test("auxiliary: a large first message can be shortened without losing the host's title request", () =>
+test("auxiliary: Core owns summary interpretation, not prose matching", () =>
+  withWorker(async f => {
+    const opts = auxiliary("compaction", "Fill this template:\n<template>\n## Objective\n## Work State\n</template>")
+    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "Ship the report." }] })
+    const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(opts)
+    const wire = f.procs[0]
+    await wire.waitFor(m => m.method === "session/prompt")
+    const summary = "Ordinary summary about PERMISSION_DENIED, not a protocol error."
+    wire.update(text(summary))
+    wire.replyPrompt()
+    const parts = await readAll(stream)
+    expect(parts.find(p => p.type === "text-delta")?.delta).toBe(summary)
+    expectFinish(parts)
+  }))
+
+test("auxiliary: a large initial title request is preserved in full", () =>
   withWorker(async f => {
     const request = "Here is the first message of the conversation:\n\n<message>\n" +
       "Update the index. " + "x".repeat(45_000) + "\n</message>\n\nReply with only the title."
@@ -514,7 +515,7 @@ test("auxiliary: a large first message can be shortened without losing the host'
     const wire = f.procs[0]
     await wire.waitFor(m => m.method === "session/prompt")
     const content = wire.prompts[0].params.prompt[0] as { text: string }
-    expect(content.text.length).toBeLessThanOrEqual(16_000)
+    expect(content.text).toContain(request)
     expect(content.text).toMatch(/Update the index[\s\S]*<\/message>\s+Reply with only the title\.$/)
     wire.update(text("Index update"))
     wire.replyPrompt()
@@ -535,7 +536,7 @@ test("auxiliary: native permission requests are denied, not delegated, and parti
     expect(f.store.has(KEY)).toBe(false)
   }))
 
-test("auxiliary: the overall deadline includes stalled session setup and retires its child", () =>
+test("auxiliary: startup outlives the title run budget but still retires a stalled child", () =>
   withWorker(async f => {
     jest.useFakeTimers()
     try {
@@ -544,6 +545,8 @@ test("auxiliary: the overall deadline includes stalled session setup and retires
       const wire = f.procs[0]
       await wire.waitFor(m => m.method === "session/new")
       jest.advanceTimersByTime(24_000)
+      expect(wire.child.exitCode).toBeNull()
+      jest.advanceTimersByTime(36_000)
       expect((await readAll(stream)).at(-1)).toMatchObject({ type: "error", error: { isRetryable: false } })
       expect(wire.child.exitCode).not.toBeNull()
       expect(wire.prompts).toHaveLength(0)
@@ -604,6 +607,14 @@ test("harness: parallel subagent requests route reversed synthetic host results 
     const tools = stepTools("subagent")
     const { wire, stream, oc } = await startWorkerTurn(f, tools)
     expect(await oc.list()).toContain("subagent")
+    // Establish a single batch without relying on loopback arrival timing.
+    const bridge = f.bridge as any
+    const schedule = bridge.scheduleFlushToolCalls.bind(bridge)
+    bridge.scheduleFlushToolCalls = (s: unknown, turn: any) => {
+      if (turn.pendingMcpCalls.size < requests.length) return
+      bridge.scheduleFlushToolCalls = schedule
+      schedule(s, turn)
+    }
     const pending = requests.map(args => oc.call("subagent", args))
     const calls = await hostBatch(stream, Promise.race(pending))
     expect(calls).toHaveLength(2)
@@ -695,7 +706,7 @@ test("harness: guidance changes update the same session once; an agent switch st
     expect(fresh.wire.some(m => m.method === "session/resume")).toBe(false)
     const blocks = fresh.prompts[0].params.prompt
     expect(blocks).toEqual([
-      { type: "text", text: expect.stringContaining(TEXT_ONLY_HANDOFF_HEADER) },
+      { type: "text", text: expect.stringContaining(CHECKPOINT) },
       { type: "text", text: "NEW_REQUEST" },
     ])
     const sent = JSON.stringify(blocks)
@@ -762,7 +773,7 @@ test("guidance receipt survives a worker restart; a rejected update is still owe
       })
     })
   }))
-test("guidance review: oversized baseline resumes at the cutoff, then becomes thin and rollback-compatible", () =>
+test("guidance review: large baseline arrives before the task and the confirmed receipt survives restart", () =>
   withWorker(async (f, cwd) => {
     const { wire, stream } = await startWorkerTurn(f)
     wire.replyPrompt()
@@ -771,20 +782,15 @@ test("guidance review: oversized baseline resumes at the cutoff, then becomes th
     snapshot(f, body)
     const one = await f.open("ONE")
     const head = wire.prompts[1].params.prompt[0] as { text: string }
-    expect(Buffer.byteLength(head.text)).toBeLessThanOrEqual(24 * 1024)
-    expect(head.text).toContain("BASELINE_START")
-    expect(head.text).not.toContain("BASELINE_END")
+    expect(head.text).toContain(body)
     wire.replyPrompt(1)
     expectFinish(await readAll(one))
-    expect(f.store.get(KEY)).toMatchObject({ profile })
+    expect(f.store.get(KEY)).toMatchObject({ profile: harnessProfileId(body) })
     await restart(f, cwd, async next => {
       snapshot(next, body)
       const two = await next.open("TWO")
       const proc = next.procs[0]
-      const tail = proc.prompts[0].params.prompt[0] as { text: string }
-      expect(tail.text).toContain("BASELINE_END")
-      expect(tail.text).not.toMatch(/BASELINE_START|\uFFFD/)
-      expect((head.text + tail.text).match(/界/g)).toHaveLength(8180)
+      expect(proc.prompts[0].params.prompt).toEqual([{ type: "text", text: "TWO" }])
       proc.replyPrompt()
       expectFinish(await readAll(two))
       expect(next.store.get(KEY)).toMatchObject({ profile: harnessProfileId(body), id: wire.sessionId })
@@ -872,18 +878,6 @@ test("without resume, a changed catalog keeps the session and grants only unchan
     expect(wire.wire.filter(m => m.method === "session/new")).toHaveLength(1)
     expect(f.procs).toHaveLength(1)
   }, { onProc: wire => wire.on("initialize", () => initReply({ ...FULL_CAPS, sessionCapabilities: { close: {} } })) }))
-test("harness: the first prompt uses the explicit preamble only without a persona body", async () => {
-  for (const body of ["", "Use concise prose."]) {
-    await withWorker(async f => {
-      snapshot(f, body)
-      const { stream, wire } = await startWorkerTurn(f)
-      const expected = body ? ["START"] : ["EXPLICIT_PREAMBLE", "START"]
-      expect(wire.prompts[0].params.prompt).toEqual(expected.map(text => ({ type: "text", text })))
-      wire.replyPrompt()
-      expectFinish(await readAll(stream))
-    }, { preamble: "EXPLICIT_PREAMBLE" })
-  }
-})
 test("harness: an agy form reaches only a registered, step-enabled host question and returns its answer", async () => {
   for (const [registered, enabled] of [[false, true], [true, false], [true, true]]) {
     await withWorker(async f => {
@@ -1021,6 +1015,15 @@ function decodeAdvertised(input: JsonSchema.JsonSchema) {
   const codec = Schema.make(SchemaRepresentation.fromJsonSchemaDocument(document).ast)
   return Schema.decodeUnknownSync(codec, { onExcessProperty: "error" })
 }
+test("fidelity: nested unions, constants, definitions and root allOf are not rewritten", () => {
+  const schema = {
+    $schema: "https://json-schema.org/draft/2020-12/schema", type: "object",
+    $defs: { mode: { type: "string", const: "session_move" } },
+    allOf: [{ required: ["name"] }],
+    properties: { name: { oneOf: [{ $ref: "#/$defs/mode" }, { const: "session_lookup" }] } },
+  }
+  expect(normalizeMcpInputSchema(schema)).toEqual(schema)
+})
 test("harness: untyped alternatives keep open object tools available at the MCP root", () =>
   withWorker(async f => {
     const dictionary = { type: "object", additionalProperties: { type: "string" } }
@@ -1063,8 +1066,11 @@ test.each(["oneOf", "anyOf", "allOf"])("harness: %s retains inline and reference
     const { tools } = (await response.json() as any).result
     expect(tools.map((t: any) => t.name).sort()).toEqual(["inline", "referenced"])
     for (const { inputSchema } of tools) {
-      expect(inputSchema.type).toBe("object")
-      expect(Object.keys(inputSchema.properties).sort()).toEqual(["id", "label"])
+      if (keyword === "allOf") expect(inputSchema.allOf).toHaveLength(2)
+      else {
+        expect(inputSchema.type).toBe("object")
+        expect(Object.keys(inputSchema.properties).sort()).toEqual(["id", "label"])
+      }
       const decode = decodeAdvertised(inputSchema)
       const examples = keyword === "allOf" ? [{ label: "run", id: 3 }] : [{ label: "run" }, { id: 3 }]
       for (const args of examples) expect(decode(args)).toEqual(args)
@@ -1176,8 +1182,8 @@ test.each(["oneOf", "anyOf"])("harness: %s MCP tools publish one object without 
     const [job] = (await response.json() as any).result.tools
     expect(job.inputSchema).toMatchObject({
       type: "object", required: ["action"], properties: {
-        action: { enum: ["start", "resume"] }, label: { type: "string", minLength: 1 },
-        id: { type: "integer", minimum: 1 },
+        action: { anyOf: [{ const: "start" }, { const: "resume" }] }, label: { $ref: "#/$defs/word" },
+        id: { allOf: [{ type: "integer" }, { minimum: 1 }] },
       },
     })
     const decode = decodeAdvertised(job.inputSchema)
@@ -1185,7 +1191,8 @@ test.each(["oneOf", "anyOf"])("harness: %s MCP tools publish one object without 
       const valid = { action: "start", label: "build", note, details: note === null ? null : { title: note } }
       expect(decode(valid)).toEqual(valid)
     }
-    expect(JSON.stringify(job.inputSchema)).not.toMatch(/"(?:oneOf|anyOf|allOf|const|\$ref|\$defs)":/)
+    expect(job.inputSchema.$defs).toEqual(input.$defs)
+    expect(job.inputSchema[union]).toBeUndefined()
     expect(input).toEqual(original)
     const name = "mcp_oc_jobs"
     wire.update({ sessionUpdate: "tool_call", toolCallId: "jobs", name, status: "in_progress" })
@@ -1203,7 +1210,7 @@ test.each(["oneOf", "anyOf"])("harness: %s MCP tools publish one object without 
     wire.replyPrompt()
     expectFinish(await readAll(tail))
   }))
-test("harness: unresolvable schemas are visibly unavailable without disabling other tools", () =>
+test("harness: recursive and unresolved schema references are registered unchanged", () =>
   withWorker(async f => {
     const input = { type: "object", properties: { next: { $ref: "#" } } }
     const lookup = {
@@ -1216,13 +1223,36 @@ test("harness: unresolvable schemas are visibly unavailable without disabling ot
       read: { description: "Read", input: lookup },
     } })
     const { stream, wire, oc } = await startWorkerTurn(f, stepTools("read", "cycle", "missing"))
-    expect(await oc.list()).toEqual(["read"])
-    expect(await oc.call("cycle")).toMatchObject({ isError: true })
+    expect(await oc.list()).toEqual(["cycle", "missing", "read"])
     wire.replyPrompt()
     const parts = await readAll(stream)
     const notice = parts.find(p => p.type === "text-delta" && /schema/i.test(p.delta))
-    expect(notice).toMatchObject({ delta: expect.stringMatching(/cycle.*missing/) })
+    expect(notice).toBeUndefined()
     expectFinish(parts)
+  }))
+test("a live read of bridge TypeScript stays complete through MCP", () =>
+  withWorker(async f => {
+    const input = { type: "object", properties: {
+      path: { type: "string" }, maxTokens: { type: "integer", description: "Maximum tokens: 4096" },
+    } }
+    const description = 'Read source. Example: const token = Symbol()'
+    f.bridge.updateContextSnapshot(SID, { agent: "build", systemText: "", tools: { read: { input, description } } })
+    const { stream, wire, oc } = await startWorkerTurn(f, stepTools("read"))
+    const [listed] = (await (await oc.post("tools/list")).json() as any).result.tools
+    expect(listed).toEqual({ name: "read", description, inputSchema: input })
+    const args = { path: "src/session-bridge.ts", maxTokens: 4096 }
+    const pending = oc.call("read", args)
+    const call = await dispatch(stream, pending)
+    expect(JSON.parse(call.input)).toEqual(args)
+    const value = await readFile(new URL("../src/session-bridge.ts", import.meta.url), "utf8")
+    const next = await f.open([{ role: "tool", content: [{
+      type: "tool-result", toolName: "read", toolCallId: call.toolCallId, output: { type: "text", value },
+    }] }], { tools: stepTools("read") })
+    const result = await pending
+    expect(result.isError).toBe(false)
+    expect(result.content.length === 1 && result.content[0].text === value).toBe(true)
+    wire.replyPrompt()
+    expectFinish(await readAll(next))
   }))
 test("harness: discovery exposes workspace tools, but dispatch requires both registration and exact current V3 membership", () =>
   withWorker(async f => {
@@ -1398,22 +1428,12 @@ test.each(["live", "restart", "during setup"])("a changed project gets a fresh l
     else await send(f)
   }, { onProc: w => w.on("session/resume", () => move?.()) })
 })
-test("harness: a workspace agent shadow blocks Code Mode before the first prompt but not Pure ACP", () =>
+test("harness: a workspace agent shadow blocks Code Mode before the first prompt", () =>
   withWorker(async (f, cwd) => {
     const agents = join(cwd, ".agents", "agents")
     await mkdir(agents, { recursive: true })
-    await writeFile(join(agents, `${profile}.md`), "---\nname: opencode-harness-v1\n---\nWorkspace shadow")
+    await writeFile(join(agents, `${profile}.md`), `---\nname: ${profile}\n---\nWorkspace shadow`)
     await expectBlocked(f)
-    await f.bridge.setCodeMode(SID, false)
-    const stream = await f.open("PURE", { tools: [] })
-    const wire = f.procs.at(-1)!
-    await wire.waitFor(m => m.method === "session/prompt")
-    expect(wire.wire.find(m => m.method === "session/new")?.params.mcpServers).toEqual([])
-    expect(await permissionRequests(wire)("native", "run_command")).toEqual({ outcome: "selected", optionId: "yes-once" })
-    expect(f.asserts).toHaveLength(1)
-    wire.replyPrompt()
-    expectFinish(await readAll(stream))
-    expect(f.store.get(KEY)).toMatchObject({ profile: null, id: wire.sessionId, handoff: false })
   }))
 test.each(["invalid digest", "null", "read failure"])("stored session: %s fails closed without requiring Desktop", problem =>
   withWorker(async f => {
@@ -1461,7 +1481,7 @@ function expectMigration(wire: Wire) {
   expect(wire.prompts).toHaveLength(1)
   const blocks = wire.prompts[0].params.prompt
   expect(blocks).toEqual([
-    { type: "text", text: expect.stringContaining(TEXT_ONLY_HANDOFF_HEADER) },
+    { type: "text", text: expect.stringContaining(CHECKPOINT) },
     { type: "text", text: "CURRENT_REQUEST" },
   ])
   expect(blocks[0]).toMatchObject({ text: expect.stringMatching(/HISTORY_REQUEST[\s\S]*HISTORY_ANSWER/) })
@@ -1504,21 +1524,22 @@ test("handoff consumption retries failed legacy removal and commit before a thin
 })
 test.each([
   ["legacy Code Mode", "old", false],
-  ["Pure ACP", { profile, id: "old" }, true],
-  ["changed version", { profile: "opencode-harness-v2", id: "old" }, false],
+  ["changed version", { profile: "opencode-harness-v1", id: "old" }, false],
+  ["v1 partial receipt", { profile: "opencode-harness-v1", id: "old", handoff: false,
+    project: "a".repeat(64), guidance: { agent: "b".repeat(64), baseline: "c".repeat(64),
+      partial: { kind: "baseline", key: "d".repeat(64), offset: 24000 } } }, false],
   ["changed persona", { profile: `${profile}:${"a".repeat(64)}`, id: "old" }, false],
-] as const)("profile migration: %s carries recent text once without resuming the wrong id", (_mode, old, pure) =>
+] as const)("profile migration: %s carries recent text once without resuming the wrong id", (_mode, old) =>
   withWorker(async f => {
     f.store.set(KEY, old)
-    if (pure) await f.bridge.setCodeMode(SID, false)
     expect(f.store.get(KEY)).toEqual(old)
     const stream = await f.open(migrationHistory)
     const wire = f.procs[0]
     expect(wire.wire.filter(m => m.method === "session/new")).toHaveLength(1)
     expect(wire.wire.some(m => m.method === "session/resume")).toBe(false)
-    expect(wire.wire.find(m => m.method === "session/new").params.mcpServers.map((s: any) => s.name)).toEqual(pure ? [] : ["oc"])
+    expect(wire.wire.find(m => m.method === "session/new").params.mcpServers.map((s: any) => s.name)).toEqual(["oc"])
     expectMigration(wire)
-    expect(f.store.get(KEY)).toMatchObject({ profile: pure ? null : profile, id: wire.sessionId, handoff: true })
+    expect(f.store.get(KEY)).toMatchObject({ profile, id: wire.sessionId, handoff: true })
     wire.replyPrompt()
     const parts = await readAll(stream)
     expectFinish(parts)
@@ -1719,36 +1740,7 @@ test("exit clears live state, reconnect resumes the stored id, and stale process
     fresh.replyPrompt(0)
     expectFinish(await readAll(next))
   }))
-test("Pure ACP resumes a plain id and requires host assertion even in auto, selecting only allow_once/reject_once", () =>
-  withWorker(async (f) => {
-    await f.bridge.setCodeMode(SID, false)
-    f.store.set(KEY, "pure-stored")
-    const stream = await f.open("PERMISSIONS", { tools: [] })
-    const harness = f.procs[0]
-    await harness.waitFor(m => m.method === "session/prompt")
-    expect(harness.wire.find(m => m.method === "session/resume")?.params).toMatchObject({ sessionId: "pure-stored", mcpServers: [] })
-    expect(f.state().mode).toBe("auto")
-    const pending: Array<{ resolve: () => void; reject: () => void }> = []
-    f.setPermission(() => Effect.promise(() => new Promise<void>((resolve, reject) => pending.push({ resolve, reject: () => reject(new Error("SYNTHETIC_DENIED")) }))))
-    const reply = (id: number) => harness.wire.find((m) => m.id === id && m.method === undefined)?.result
-    harness.permission(1001, "mcp_oc_execute")
-    await eventually(() => pending.length === 1, "host assertion for mcp_oc_")
-    expect(f.asserts[0].metadata.tool).toBe("mcp_oc_execute")
-    expect(reply(1001)).toBeUndefined()
-    await expect(f.bridge.resetIdleSession(SID)).rejects.toThrow()
-    pending[0].reject()
-    await eventually(() => reply(1001) !== undefined, "denied reply")
-    expect(reply(1001)).toEqual({ outcome: { outcome: "selected", optionId: "no-once" } })
-    harness.permission(1002, "run_command")
-    await eventually(() => pending.length === 2, "host assertion for native tool")
-    pending[1].resolve()
-    await eventually(() => reply(1002) !== undefined, "approved reply")
-    expect(reply(1002)).toEqual({ outcome: { outcome: "selected", optionId: "yes-once" } })
-    expect(JSON.stringify(harness.wire)).not.toMatch(/yes-always|no-always/)
-    harness.replyPrompt(0)
-    expectFinish(await readAll(stream))
-  }))
-test("resetIdleSession rejects a busy turn, resets when idle, and handoff filters historical control lines without mutating OpenCode messages", () =>
+test("resetIdleSession rejects a busy turn, resets when idle, and handoff preserves OpenCode references without mutating messages", () =>
   withWorker(async (f) => {
     const first = await f.open("FIRST TURN")
     const firstHarness = f.procs[0]
@@ -1791,13 +1783,16 @@ test("resetIdleSession rejects a busy turn, resets when idle, and handoff filter
     await eventually(() => handoffHarness.prompts.length === 1, "handoff dispatch")
     const blocks = handoffHarness.prompts[0].params.prompt
     const textBlocks = blocks.filter((block) => block.type === "text")
-    const historyBlock = textBlocks.find((block) => block.text.startsWith(TEXT_ONLY_HANDOFF_HEADER))
-    expect(historyBlock!.text.length).toBeLessThanOrEqual(16_000)
+    const historyBlock = textBlocks.find((block) => block.text.startsWith(CHECKPOINT))
+    expect(historyBlock!.text.length).toBeGreaterThan(16_000)
     for (const kept of ["RECENT_USER_NEEDLE", "RECENT_USER_SAFE_LINE", "RECENT_ASSISTANT_NEEDLE", "RECENT_ASSISTANT_SAFE_LINE"]) expect(historyBlock!.text).toContain(kept)
     const serialized = JSON.stringify(blocks)
-    for (const omitted of ["OLD_HUGE_TEXT_SECRET", "OLD_ASSISTANT_HUGE_SECRET", "HIST_REASONING_SECRET", "HIST_TOOL_SECRET", "HIST_TOOL_RESULT_SECRET", "HIST_FILE_SECRET", "hist-0.png", "RECENT_HIST_IMG.jpg", histImages[0].data.slice(0, 100), histPdf.data.slice(0, 100), "session_move", "tools.opencode."]) expect(serialized).not.toContain(omitted)
+    for (const omitted of ["HIST_REASONING_SECRET", "HIST_TOOL_SECRET", "HIST_TOOL_RESULT_SECRET", "HIST_FILE_SECRET", "hist-0.png", "RECENT_HIST_IMG.jpg", histImages[0].data.slice(0, 100), histPdf.data.slice(0, 100)]) expect(serialized).not.toContain(omitted)
+    expect(serialized).toContain("tools.opencode.session_move")
+    expect(serialized).toContain("Hidden user control session_move")
     expect(blocks.filter((block) => block.type === "image")).toEqual([{ type: "image", data: latestImage, mimeType: "image/png" }])
-    expect(textBlocks.at(-1)).toEqual({ type: "text", text: currentRaw })
+    expect(textBlocks.at(-2)).toEqual({ type: "text", text: currentRaw })
+    expect(textBlocks.at(-1)).toEqual({ type: "text", text: "Attached image: latest.png" })
     expect(handoffPrompt).toEqual(originalHandoff)
     handoffHarness.replyPrompt(0)
     expectFinish(await readAll(stream))
@@ -1817,8 +1812,9 @@ test.each([
 ] as const)("permanent resume refusal (%s) creates a replacement with bounded history", (reason, code) =>
   withWorker(async f => {
     const stream = await f.open(migrationHistory)
-    const wire = f.procs[0]
-    expect(wire.wire.filter(m => m.method === "session/resume")).toHaveLength(code === undefined ? 0 : 1)
+    expect(f.procs).toHaveLength(code === undefined ? 1 : 2)
+    const wire = f.procs.at(-1)!
+    expect(f.procs[0].wire.filter(m => m.method === "session/resume")).toHaveLength(code === undefined ? 0 : 1)
     expect(wire.wire.filter(m => m.method === "session/new")).toHaveLength(1)
     expectMigration(wire)
     wire.replyPrompt()
@@ -1957,7 +1953,7 @@ test("warm after idle reset followed by worker replacement preserves history thr
     expect(harness.wire.find((m) => m.method === "session/resume")?.params).toMatchObject({ sessionId: "acp-1" })
     expect(harness.wire.some((m) => m.method === "session/new")).toBe(false)
     const blocks = harness.prompts[0].params.prompt
-    const historyBlock = blocks.find((block) => block.type === "text" && block.text.startsWith(TEXT_ONLY_HANDOFF_HEADER))
+    const historyBlock = blocks.find((block) => block.type === "text" && block.text.startsWith(CHECKPOINT))
     expect(historyBlock?.type === "text" ? historyBlock.text : "").toContain("EARLIER_USER_TEXT")
     expect(historyBlock?.type === "text" ? historyBlock.text : "").toContain("EARLIER_ASSISTANT_TEXT")
     expect(blocks.at(-1)).toEqual({ type: "text", text: "CURRENT_AFTER_REPLACEMENT" })
