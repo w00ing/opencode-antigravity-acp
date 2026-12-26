@@ -4,9 +4,6 @@ import {
   type LanguageModelV3StreamPart,
   type LanguageModelV3Usage,
 } from "@ai-sdk/provider"
-import fs from "node:fs"
-import os from "node:os"
-import path from "node:path"
 import {
   buildModelCatalog,
   resolveAcpModelTarget,
@@ -15,12 +12,16 @@ import {
   type AcpPromptResult,
 } from "./acp-client.js"
 import { AcpSessionConfig, findConfigOption, selectValues } from "./acp-config.js"
-import { API_ERROR_ABORT_PATTERN, auxiliaryPrompt, type AuxiliaryKind } from "./history-sanitizer.js"
+import { ACP_PROVIDER_ID, API_ERROR_ABORT_PATTERN, auxiliaryPrompt, type AuxiliaryKind } from "./history-sanitizer.js"
+import { leaseAuxiliaryWorkspace } from "./harness-profile.js"
 
-// No backlog: a slow auxiliary must not reserve another user's interactive
-// process, model selection, MCP provision, storage or cancellation barrier.
-const DEADLINE_MS = 22_000
+// Admission is shared only by side requests. Queued calls reserve no child,
+// workspace or primary resources. Keep 4s for the notification caller.
+const RUN_MS = 22_000
+const WAIT_MS = 12_000
+const TOTAL_MS = 26_000
 const MAX_WORKERS = 2
+const waiting: Array<() => void> = []
 let running = 0
 
 // Core's generic provider errors retry up to ten times. Report an explicit
@@ -47,20 +48,32 @@ export class AuxiliaryRequests {
   }
 
   stream(kind: AuxiliaryKind, model: string, variant: string | undefined, options: LanguageModelV3CallOptions) {
-    const deadline = performance.now() + DEADLINE_MS
+    const arrival = performance.now()
+    let deadline = arrival + WAIT_MS
     let cancel: (() => void) | undefined
     return new ReadableStream<LanguageModelV3StreamPart>({
       start: controller => {
         controller.enqueue({ type: "stream-start", warnings: [] })
+        const manual = kind === "compaction" ? options.providerOptions?.[ACP_PROVIDER_ID]?.acpManualCompact : undefined
         const error = (cause: unknown) => {
+          if (manual === "completed" && !options.abortSignal?.aborted) {
+            cause = failure("Antigravity completed /compact. OpenCode kept the original transcript because no safe host summary was available.")
+          }
           controller.enqueue({ type: "error", error: cause })
           controller.close()
         }
+        if (manual === "busy") return error(failure("Wait for the Antigravity turn to finish, then run /compact again."))
+        if (manual === "unavailable") return error(failure("No idle Antigravity session advertising /compact is available. OpenCode kept the transcript."))
+        if (manual === "failed") return error(failure("Antigravity compaction could not be confirmed. OpenCode kept the transcript."))
+        if (kind === "compaction" && options.providerOptions?.[ACP_PROVIDER_ID]?.acpSummaryOversize === true) {
+          return error(failure("The transcript exceeds the safe Antigravity summary limit. OpenCode kept the transcript."))
+        }
         if (this.disposed) return error(failure("Antigravity auxiliary worker is unavailable."))
-        if (running >= MAX_WORKERS) return error(failure("Antigravity auxiliary worker limit reached."))
+        if (waiting.length >= MAX_WORKERS) return error(failure("Antigravity auxiliary queue is full."))
 
         let proc: AcpProcess | undefined
-        let cwd: string | undefined
+        let workspace: ReturnType<typeof leaseAuxiliaryWorkspace> | undefined
+        let admitted = false
         let done = false
         const signal = options.abortSignal
         const finish = (cause?: unknown) => {
@@ -69,21 +82,24 @@ export class AuxiliaryRequests {
           clearTimeout(timer)
           signal?.removeEventListener("abort", abort)
           this.active.delete(stop)
-          running--
           if (proc && !proc.isClosed) {
             try { proc.killImmediate() } catch {}
           }
-          if (cwd) {
-            try { fs.rmSync(cwd, { recursive: true, force: true }) } catch {}
+          workspace?.release()
+          if (admitted) {
+            running--
+            waiting.shift()?.()
+          } else {
+            const index = waiting.indexOf(admit)
+            if (index >= 0) waiting.splice(index, 1)
           }
           if (cause !== undefined) error(cause)
         }
         const stop = () => finish(failure("Antigravity auxiliary worker stopped."))
         const abort = () => finish(signal?.reason ?? new DOMException("Aborted", "AbortError"))
         const timeout = () => finish(failure("Antigravity auxiliary request exceeded its deadline."))
-        const timer = setTimeout(timeout, DEADLINE_MS)
+        let timer = setTimeout(timeout, WAIT_MS)
         this.active.add(stop)
-        running++
         signal?.addEventListener("abort", abort, { once: true })
         cancel = () => finish()
 
@@ -96,7 +112,8 @@ export class AuxiliaryRequests {
           const prompt = auxiliaryPrompt(kind, options.prompt)
           if (!prompt) return finish(failure(`Antigravity ${kind} requires a text request within the auxiliary input limit.`))
           check()
-          cwd = fs.mkdtempSync(path.join(os.tmpdir(), "oc-aux-"))
+          workspace = leaseAuxiliaryWorkspace()
+          const cwd = workspace.directory
           let sessionId: string | undefined
           let config: AcpSessionConfig | undefined
           let accepting = false
@@ -164,7 +181,21 @@ export class AuxiliaryRequests {
           controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage: this.usage(result.usage) })
           controller.close()
         }
-        void run().catch(() => finish(failure(`Antigravity ${kind} could not complete.`)))
+        const admit = () => {
+          if (done) return
+          admitted = true
+          running++
+          if (this.disposed) return stop()
+          if (signal?.aborted) return abort()
+          const now = performance.now()
+          if (now >= deadline) return timeout()
+          clearTimeout(timer)
+          deadline = Math.min(now + RUN_MS, arrival + TOTAL_MS)
+          timer = setTimeout(timeout, deadline - now)
+          void run().catch(() => finish(failure(`Antigravity ${kind} could not complete.`)))
+        }
+        if (running < MAX_WORKERS) admit()
+        else waiting.push(admit)
       },
       cancel: () => cancel?.(),
     })

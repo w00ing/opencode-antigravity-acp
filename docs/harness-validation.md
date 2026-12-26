@@ -49,7 +49,7 @@ Pure ACP uses `mcpServers: []`, no harness persona or temp agent, and native `ag
 - There is no authenticated host proof that the selected agent, model, or tool set were honored; spawning or listing tools proves neither selection nor enforcement.
 - A `tools/list` result does not prove, bind, or pre-authorize a future HTTP `tools/call`.
 - The per-provision HTTP bearer survives across calls on the same session; stale or cross-owner/turn requests are denied, but it is not a per-call credential or protection against reuse wholly within a later live turn. Replays of the same `tools/call` JSON-RPC ID on a harness provision are rejected, and there is no shared call identity between ACP tool-call observations and HTTP JSON-RPC IDs.
-- Auxiliary requests in both modes use a fresh tool-less session, never the primary prompt or its agent. A bounded host summary does not compact agy's own conversation. Only reported usage can be attributed; there is no billing integration.
+- Auxiliary inference in both modes uses a fresh tool-less session and the verified `src/auxiliary-agent` bundle. A bounded host summary is separate from the manual command on an idle, connected primary. Only reported usage can be attributed; there is no billing integration.
 - For native calls or other protocol anomalies, the plugin can surface and deny what it observes, but it cannot guarantee prevention of upstream actions outside the protocol.
 
 ## Disposable live verification checklist
@@ -87,8 +87,10 @@ All items are pending execution. Run only in disposable fixtures; record sanitiz
 - [ ] Steering during a running turn goes through host dispatch and both gates, keeps turn ownership/fencing, and appears correctly in tool UI/history; queued messages remain ordered.
 - [ ] `agy` performs inference across the full agent loop: no raw inference proxy is used, OpenCode runs no inference between tool steps, and an intermediate `tool_calls` finish leaves one ACP prompt parked with results returning to that same prompt.
 - [ ] Use the notification plugin's actual JSON prompt against synthetic text while a primary tool result is parked. Check a separate new ID, no MCP or native calls, valid JSON inside 30 seconds and unchanged primary ownership/binding. Resume the primary with its real tool result.
-- [ ] Test an explicit model/effort and omitted effort, title generation, user cancellation, a stalled setup, two simultaneous workers and immediate rejection of excess work. Verify no child, agent file or temporary workspace remains.
-- [ ] For compaction, verify a structured summary recalls facts from both ends of a long transcript. Over-budget or malformed results must be errors, not empty or partially streamed checkpoints.
+- [ ] Test explicit and omitted effort, titles and four simultaneous sessions with distinct answers. At most two workers run; two wait FIFO, without spawning. Cancel a waiter, fill both spaces, check immediate overflow and exercise the 12 s wait, 22 s execution and 26 s total bounds.
+- [ ] Check the packaged tool-less agent without `getuid`, plus ordinary disposal and runtime exit. On POSIX, simulate a crash and verify that only an old, dead-owner, correctly marked empty workspace is reclaimed. Preserve live, substituted, linked, nonempty and unrelated paths.
+- [ ] Use history above the summary limit and repeated 940k usage samples. Verify ordinary ACP prompts continue on the same ID, the pill accepts a drop in occupancy, and switching to a smaller non-ACP model still permits automatic host compaction.
+- [ ] Verify a running manual control invokes advertised `/compact` only on its own idle primary. Busy or unsupported cases must not send it. A command with no text is not a checkpoint: get a structured summary in a separate worker and check facts from both ends. Over-budget or malformed results must not replace host history.
 
 ### 5. Full live snapshot, connected MCP, credentials, and question bridge
 

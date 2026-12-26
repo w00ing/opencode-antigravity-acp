@@ -851,11 +851,13 @@ export default Plugin.define({
           label = `ACP · ${MODE_LABELS[activeMode]} · Connected`
           tone = "success"
         }
+        const occupancy = state?.contextUsed != null && state.contextSize
+          ? ` · ${Math.round(100 * state.contextUsed / state.contextSize)}%` : ""
 
         return {
           icon: "brain",
-          label,
-          title: `Antigravity ${label}`,
+          label: label + occupancy,
+          title: `Antigravity ${label}${occupancy}`,
           tone,
         }
       },

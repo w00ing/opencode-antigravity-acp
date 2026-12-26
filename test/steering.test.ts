@@ -617,6 +617,8 @@ function lower(messages: Projected[]): LanguageModelV3CallOptions["prompt"] {
 
 interface Fixture {
   readonly bridge: SessionBridgeManager
+  readonly models: any[]
+  setStoredHistory(rows: Stored[]): void
   readonly regs: Reg[]
   readonly procs: FakeProc[]
   readonly lm: ReturnType<SessionBridgeManager["createLanguageModel"]>
@@ -654,6 +656,7 @@ async function withPluginFixture(
 ): Promise<void> {
   const regs: Reg[] = []
   const procs: FakeProc[] = []
+  const models: any[] = []
   const store = new Map<string, unknown>()
   const bus = eventBus()
   const sid = "ses-steer"
@@ -678,7 +681,10 @@ async function withPluginFixture(
       update: () => Effect.void,
       hook: (name: string, fn: any, opts?: any) => (regs.push({ name, fn, opts }), Effect.void),
     },
-    provider: { transform: () => Effect.void, reload: () => Effect.void },
+    provider: {
+      transform: (fn: Function) => Effect.sync(() => fn({ get: () => undefined, add: (record: any) => models.push(...record.models) })),
+      reload: () => Effect.void,
+    },
     aisdk: { hook: () => Effect.void },
     rpc: { register: () => Effect.void },
     event: bus,
@@ -694,6 +700,8 @@ async function withPluginFixture(
           const lm = b.createLanguageModel("gemini-4-neon")
           const fixture: Fixture = {
             bridge: b,
+            models,
+            setStoredHistory(rows) { rawMessages = rows },
             regs,
             procs,
             lm,
@@ -1306,6 +1314,128 @@ const stepLimits = [
 const persistedAnswer = { role: "assistant", id: "msg_answer", content: [
   { ...text("previous answer"), providerMetadata: { [providerID]: { acp: true } } },
 ] }
+
+test("external context: repeated over-threshold prompts retain actual usage; a provider switch keeps the long transcript", () =>
+  withPluginFixture(async f => {
+    const model = f.models.find(m => m.id === "gemini-4-neon")
+    const long = human("old", "history ".repeat(60_000))
+    const rows: Projected[] = [long, persistedAnswer]
+    const first = await f.primary([initial])
+    const proc = f.procs[0]
+    const answer = async (stream: ReadableStream<Part>) => {
+      proc.send({ sessionUpdate: "usage_update", used: 940_000, size: 1_048_576 })
+      proc.promptCalls.at(-1)!.resolve({ stopReason: "end_turn", usage: { inputTokens: 939_900, outputTokens: 100 } })
+      const parts = await readAll(stream)
+      expect(parts.at(-1)).toMatchObject({ type: "finish", usage: { inputTokens: { total: 939_900 }, outputTokens: { total: 100 } } })
+    }
+    await answer(first.stream)
+    for (const id of ["next", "again"]) {
+      // v2.6.7 uses input || context; only zero disables its finite pre-step
+      // ceiling. The host checks this BEFORE the context hook can thin rows.
+      expect(model.limit.input || model.limit.context).toBe(0)
+      expect(f.bridge.getState(f.sid)).toMatchObject({ contextUsed: 940_000, contextSize: 1_048_576 })
+      const request = await f.primary([...rows, human(id)])
+      expect(proc.promptCalls.at(-1)?.blocks).toEqual([text(id)])
+      await answer(request.stream)
+    }
+    expect(f.newSessionCalls).toBe(1)
+    const foreign: any = { sessionID: f.sid, model: { providerID: "other", id: "small" }, messages: structuredClone(rows) }
+    await Effect.runPromise(f.regs.find(r => r.name === "compaction")!.fn(foreign))
+    expect(foreign.result).toBeUndefined()
+    expect(foreign.messages[0]).toEqual(long)
+    expect(f.procs).toHaveLength(1)
+  }))
+
+test("external context: only an idle verified manual control runs advertised /compact on the bound ID", () =>
+  withPluginFixture(async f => {
+    const act = async (reason: string, id: string, stale = false) => {
+      f.setStoredHistory([{ type: "compaction", id, status: "running", reason } as Stored,
+        ...(stale ? [{ type: "user", id: "newer" }] : [])])
+      const input: any = { sessionID: f.sid, agent: "build", model: { providerID, id: "gemini-4-neon" },
+        messages: [human("prior", "x".repeat(200_000))], options: {} }
+      await Effect.runPromise(f.regs.find(r => r.name === "compaction")!.fn(input))
+      expect(input.result).toBeUndefined()
+      return input.options
+    }
+    const main = await f.primary([initial])
+    const proc = f.procs[0]
+    proc.send({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", description: "Compact" }] })
+    expect((await act("manual", "busy")).acpManualCompact).toBe("busy")
+    expect(proc.promptCalls).toHaveLength(1)
+    proc.send({ sessionUpdate: "usage_update", used: 960000, size: 1048576 })
+    ack(proc)
+    expectStop(await readAll(main.stream))
+    await act("auto", "automatic")
+    await act("manual", "old", true)
+    proc.send({ sessionUpdate: "available_commands_update", availableCommands: [] })
+    proc.send({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }] }, "other")
+    const unsupported = await act("manual", "unsupported")
+    await expect(f.lm.doGenerate({
+      headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": "compaction" },
+      providerOptions: { [providerID]: unsupported }, prompt: lower([human("prior"), human("summary")]),
+    })).rejects.toThrow(/advertising \/compact.*kept/i)
+    expect(proc.promptCalls).toHaveLength(1)
+    proc.send({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }] })
+    const previous = structuredClone([...f.store])
+    const pending = act("manual", "manual")
+    await waitFor(() => proc.promptCalls.length === 2, 500)
+    expect(proc.promptCalls[1]).toMatchObject({ sessionId: proc.promptCalls[0].sessionId, blocks: [text("/compact")] })
+    proc.send({ sessionUpdate: "usage_update", used: 966000, size: 1048576 })
+    proc.promptCalls[1].resolve({ stopReason: "end_turn", usage: { outputTokens: 50 } })
+    const options = await pending
+    expect((await act("manual", "manual")).acpManualCompact).toBe("unavailable")
+    expect(f.bridge.getState(f.sid).contextUsed).toBeUndefined()
+    expect([...f.store]).toEqual(previous)
+    const summary = await f.lm.doStream({
+      headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": "compaction" },
+      // Core may have shrunk the oversized original after the hook.
+      providerOptions: { [providerID]: options }, prompt: lower([human("tail"), human("summary")]),
+    })
+    expect(f.procs).toHaveLength(1)
+    const parts = await readAll(summary.stream)
+    expect(parts.map(p => p.type)).toEqual(["stream-start", "error"])
+    expect(parts.at(-1)).toMatchObject({ error: { isRetryable: false, message: expect.stringMatching(/Antigravity.*compact.*OpenCode.*kept/i) } })
+    const follow = await f.primary([human("after")])
+    proc.send({ sessionUpdate: "usage_update", used: 12500, size: 1048576 })
+    ack(proc)
+    expectStop(await readAll(follow.stream))
+    expect(f.bridge.getState(f.sid)).toMatchObject({ contextUsed: 12500, contextSize: 1048576 })
+  }))
+
+test("external context: a manual command serializes with the next user; only a separate worker supplies the host summary", () =>
+  withPluginFixture(async f => {
+    const main = await f.primary([initial])
+    const proc = f.procs[0]
+    proc.send({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }] })
+    ack(proc)
+    expectStop(await readAll(main.stream))
+    f.setStoredHistory([{ type: "compaction", id: "manual", status: "running", reason: "manual" } as Stored])
+    const input: any = { sessionID: f.sid, agent: "build", model: { providerID, id: "gemini-4-neon" },
+      messages: [initial, persistedAnswer], options: {} }
+    const hook = Effect.runPromise(f.regs.find(r => r.name === "compaction")!.fn(input))
+    await waitFor(() => proc.promptCalls.length === 2, 500)
+    const follow = f.primary([human("later")])
+    await tick()
+    expect(proc.promptCalls).toHaveLength(2)
+    proc.promptCalls[1].resolve({ stopReason: "end_turn", usage: { outputTokens: 51 } })
+    await hook
+    expect(input.result).toBeUndefined()
+    expect(input.options.acpManualCompact).toBe("completed")
+    const stream = (await follow).stream
+    expect(proc.promptCalls[2].blocks).toEqual([text("later")])
+    const summary = f.lm.doGenerate({
+      headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": "compaction" },
+      providerOptions: { [providerID]: input.options }, prompt: lower([...input.messages, human("summary")]),
+    })
+    await waitFor(() => !!f.procs[1]?.promptCalls.length, 500)
+    expect(f.procs[1].promptCalls[0].sessionId).not.toBe(proc.promptCalls[1].sessionId)
+    const body = "## Objective\n- Verify project totals."
+    f.procs[1].send({ sessionUpdate: "agent_message_chunk", content: text(body) })
+    ack(f.procs[1])
+    expect((await summary).content).toEqual([text(body)])
+    ack(proc)
+    expectStop(await readAll(stream))
+  }))
 
 test.each(["Code Mode", "Pure ACP"].flatMap(mode =>
   ["legacy string", "profile pair", "atomic persona", "atomic pure"].map(format => [mode, format]),

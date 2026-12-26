@@ -767,6 +767,10 @@ export class AcpProcess {
   private interactions = new Map<string | number, { sessionId: string; cancel: () => void }>()
   private capabilities?: { http: boolean; images: boolean; resume: boolean; close: boolean }
   private authMethodIds?: Set<string>
+  private compactSession?: string
+  canCompact(sessionId: string): boolean {
+    return !this.options.auxiliary && this.compactSession === sessionId
+  }
   private sentPrivateParams: boolean
 
   get supportsHttpMcp(): boolean { return this.capabilities?.http === true }
@@ -1051,6 +1055,12 @@ export class AcpProcess {
         record(msg.params.update) && nonblank(msg.params.update.sessionUpdate)) {
       const sid = msg.params.sessionId
       const update = msg.params.update as AcpSessionUpdate
+      if (update.sessionUpdate === "available_commands_update") {
+        const list = update.availableCommands
+        if (Array.isArray(list) && list.some(item => record(item) &&
+            (item.name === "compact" || item.name === "/compact"))) this.compactSession = sid
+        else if (this.compactSession === sid) this.compactSession = undefined
+      }
       if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
         markConfigReceipt(update.configOptions)
       }

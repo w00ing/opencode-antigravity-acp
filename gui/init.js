@@ -14,6 +14,8 @@ const eventType = `rpc.${id}.stateChanged`
  * @property {"preparing" | "waiting" | "started" | null} phase
  * @property {number | null} waitMs
  * @property {number | null} firstUpdateMs
+ * @property {number} [contextUsed]
+ * @property {number} [contextSize]
  * @property {number} modelCount
  * @property {number} relayedToolCount
  * @property {string | null} lastError
@@ -325,6 +327,9 @@ module.exports = plugin.defineWindow((ctx) => {
       })
     }
     if (s.firstUpdateMs != null) items.push({ id: "first", label: "First update", detail: `${(s.firstUpdateMs / 1000).toFixed(1)}s` })
+    if (s.contextUsed != null && s.contextSize) {
+      items.push({ id: "context", label: "agy context", detail: `${s.contextUsed} / ${s.contextSize}` })
+    }
     const slow = (s.phase === "waiting" && s.waitMs != null && s.waitMs >= 20000) || (s.firstUpdateMs != null && s.firstUpdateMs >= 20000)
     items.push(
       { id: "help", label: "What /agy-reset keeps", detail: slow ? "Slow start" : "Info", run: () =>
@@ -348,7 +353,9 @@ module.exports = plugin.defineWindow((ctx) => {
       if (session.id !== props.sessionId || session.directory !== props.directory) return
       const t = active && matches(active, session) ? active : attach(session)
       execution(t, session)
-      const label = ["ACP", t.state ? modes[t.state.mode] : undefined, status(t)].filter(Boolean).join(" · ")
+      const percent = t.state?.contextUsed != null && t.state.contextSize
+        ? `${Math.round(100 * t.state.contextUsed / t.state.contextSize)}%` : ""
+      const label = ["ACP", t.state ? modes[t.state.mode] : undefined, status(t), percent].filter(Boolean).join(" · ")
       return { label, title: `Antigravity ${label}`, rows: rows(t) }
     },
   })

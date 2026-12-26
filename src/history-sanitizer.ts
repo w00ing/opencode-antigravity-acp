@@ -593,7 +593,7 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
 }
 
 export type AuxiliaryKind = "title" | "generate" | "compaction"
-const auxiliaryLimits = { title: 16_000, generate: 32_000, compaction: 112_000 }
+export const auxiliaryLimits = { title: 16_000, generate: 32_000, compaction: 112_000 }
 
 /** No session lookup or thin-prompt assumptions. A host summary must not
  * silently replace a large transcript with a summary of just its tail. */

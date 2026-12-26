@@ -211,6 +211,8 @@ export interface SessionPublicState {
   readonly phase: "preparing" | "waiting" | "started" | null
   readonly waitMs: number | null
   readonly firstUpdateMs: number | null
+  readonly contextUsed?: number
+  readonly contextSize?: number
   readonly modelCount: number
   readonly relayedToolCount: number
   readonly lastError: string | null
@@ -434,6 +436,9 @@ interface BridgeSession {
   /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
   foregroundCount?: number
   lastContextUsed?: number
+  occupancy?: { contextUsed: number; contextSize: number }
+  manual?: { abort: AbortController; unexpected: boolean }
+  lastManualId?: string
   /** Last provisioned or successfully re-listed catalog, not a pending offer. */
   acpToolsSignature?: string
 }
@@ -717,7 +722,10 @@ function buildUsage(
     activeContextUsed > 0
       ? activeContextUsed
       : undefined
-  const inputTotal = rawInput ?? derivedInputFromTotal ?? fallbackContext
+  // agy can report uncached input and cache reads separately. Count them
+  // together only if the reported total confirms that interpretation.
+  const inputTotal = rawInput !== undefined && derivedInputFromTotal === rawInput + (rawCacheRead ?? 0) + (rawCacheWrite ?? 0)
+    ? derivedInputFromTotal : rawInput ?? derivedInputFromTotal ?? fallbackContext
   const cacheRead =
     rawCacheRead !== undefined && inputTotal !== undefined
       ? Math.min(rawCacheRead, inputTotal)
@@ -1549,6 +1557,7 @@ export class SessionBridgeManager {
       phase,
       waitMs: phase === "waiting" && dispatch !== undefined ? elapsed(dispatch) : null,
       firstUpdateMs: s?.firstUpdateMs ?? null,
+      ...(s?.proc && !s.proc.isClosed && s.acpSessionId ? s.occupancy : undefined),
       modelCount: this.catalog.length,
       relayedToolCount: s?.contextSnapshot?.mcpDescriptors.length ?? 0,
       lastError: s?.lastError ?? null,
@@ -1644,6 +1653,53 @@ export class SessionBridgeManager {
           residual.generation !== s.startGeneration || residual.acpSessionId !== s.acpSessionId))) {
       throw new Error("Antigravity ACP is busy. Wait until the session is idle before making changes.")
     }
+  }
+
+  /** Only called for a host-verified manual compaction. No start, resume,
+   * history replay or binding write. Serialize the bare command against all
+   * interactive setup. Its empty end_turn is NOT an OpenCode summary. */
+  async compactForHost(sessionID: string, controlID: string, model: string, agent: string, signal: AbortSignal) {
+    const s = this.sessions.get(sessionID)
+    if (!s || !nonBlank(controlID) || s.lastManualId === controlID) return "unavailable"
+    try { this.assertIdleForChange(sessionID) } catch { return "busy" }
+    const { proc, acpSessionId, startGeneration } = s
+    if (!proc || proc.isClosed || !this.activeProcs.has(proc) || !acpSessionId || !proc.canCompact?.(acpSessionId) ||
+        s.pristine || s.pendingFreshHandoff || s.lastDispatchedModel !== model ||
+        (s.contextSnapshot && s.contextSnapshot.agent !== agent)) return "unavailable"
+    const manual = { abort: new AbortController(), unexpected: false }
+    s.manual = manual
+    s.startProc = proc
+    let status = "unavailable"
+    const work = async () => {
+      const cancel = AbortSignal.any([signal, manual.abort.signal, AbortSignal.timeout(90_000)])
+      const info = await Effect.runPromise(this.ctx.session.get({ sessionID: sessionID as any }), { signal: cancel })
+      if (cancel.aborted || this.disposed || s.resetLock || s.proc !== proc || proc.isClosed || !this.activeProcs.has(proc) ||
+          s.startGeneration !== startGeneration || s.acpSessionId !== acpSessionId || !proc.canCompact(acpSessionId) ||
+          info.location.directory !== s.cwd || (info.agent && info.agent !== agent) ||
+          (info.model && (info.model.providerID !== ACP_PROVIDER_ID || info.model.id !== model))) return
+      s.lastManualId = controlID
+      status = "failed"
+      try {
+        const reply = await proc.prompt(acpSessionId, [{ type: "text", text: "/compact" }], {
+          signal: cancel, timeoutMs: 90_000,
+        })
+        if (!cancel.aborted && s.proc === proc && s.startGeneration === startGeneration && reply.stopReason === "end_turn" &&
+            !manual.unexpected && typeof reply.usage?.outputTokens === "number" && reply.usage.outputTokens > 0) status = "completed"
+      } catch {
+        // Do not steer the next user into a command of uncertain completion.
+        if (s.proc === proc) this.retireProc(s, proc, { acpSessionId, notice: "Antigravity compaction was interrupted." })
+      }
+      // The command reports processing usage, not post-checkpoint occupancy.
+      s.occupancy = undefined
+      s.lastContextUsed = undefined
+    }
+    try {
+      await this.trackStart(s, work().catch(() => {}))
+    } finally {
+      if (s.manual === manual) s.manual = undefined
+      this.notifyChanged(sessionID)
+    }
+    return status
   }
 
   async resetIdleSession(sessionID: string): Promise<SessionPublicState> {
@@ -1761,6 +1817,7 @@ export class SessionBridgeManager {
         s.settlingPrompt = undefined
         s.settlingOwner = undefined
         s.lastContextUsed = undefined
+        s.occupancy = undefined
         s.firstUpdateMs = undefined
         this.untrackWarmedIdle(sessionID)
         if (!keepStored) await this.runStorageRemove(sessionID)
@@ -1870,6 +1927,7 @@ export class SessionBridgeManager {
         s.settlingPrompt = undefined
         s.settlingOwner = undefined
         s.lastContextUsed = undefined
+        s.occupancy = undefined
         s.firstUpdateMs = undefined
         this.untrackWarmedIdle(sessionID)
         // Keep the old binding until a replacement can be published. Read
@@ -1950,6 +2008,7 @@ export class SessionBridgeManager {
       // A legacy reader owns its turn, not a prepared primary request.
       if (reader.request !== undefined) this.steering.invalidate(sessionID, reader.request)
     } else if (reason !== "Session reset for handoff" && reason !== "Session reset by user") {
+      s?.manual?.abort.abort()
       this.steering.invalidate(sessionID)
       if (s) s.pendingSteerFailure = undefined
       s?.stopSetup?.(new SetupSupersededError())
@@ -2037,6 +2096,7 @@ export class SessionBridgeManager {
     const snapshot = [...this.sessions.values()]
     for (const s of snapshot) {
       s.relayOwner = undefined
+      s.manual?.abort.abort()
       s.stopSetup?.(new PluginDisposedError())
       s.settlingOwner?.release()
       if (s.activeTurn) {
@@ -2508,6 +2568,7 @@ export class SessionBridgeManager {
         }
         s.proc = proc
         installed = proc
+        s.occupancy = undefined
         s.profile = resumedSessionId ? previous?.profile : profile && harnessProfileId(context)
         s.launchBody = identity ? context : undefined
         s.guidance = identity ? (resumedSessionId && previous?.guidance
@@ -3484,6 +3545,10 @@ export class SessionBridgeManager {
 
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
     const kind = update.sessionUpdate
+    if (s.manual && !isConfigUpdate(update)) {
+      if (kind === "agent_message_chunk" || kind === "tool_call" || kind === "tool_call_update") s.manual.unexpected = true
+      return
+    }
     if (isConfigUpdate(update)) {
       if (s.resetLock) return
       if (!s.config) return
@@ -3551,12 +3616,20 @@ export class SessionBridgeManager {
     }
 
     if (kind === "usage_update") {
+      const { used, size } = update
+      const measurement = typeof used === "number" && Number.isSafeInteger(used) && used >= 0 &&
+        typeof size === "number" && Number.isSafeInteger(size) && size > 0 && used <= size
+        ? { contextUsed: used, contextSize: size } : undefined
+      if (measurement?.contextUsed !== s.occupancy?.contextUsed || measurement?.contextSize !== s.occupancy?.contextSize) {
+        s.occupancy = measurement
+        this.notifyChanged(s.sessionID)
+      }
       if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
         s.lastContextUsed = update.used
       }
       const current = this.liveTurn(s)
       if (current) {
-        const { size, cost } = update
+        const { cost } = update
         const metadata: NonNullable<LanguageModelV3Usage["raw"]> = current.usageMetadata ?? {}
         if (typeof size === "number" && Number.isSafeInteger(size) && size >= 0) metadata.acpContextSize = size
         if (cost && typeof cost === "object" && "amount" in cost && "currency" in cost &&

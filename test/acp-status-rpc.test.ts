@@ -91,6 +91,13 @@ test("registered status snapshots and session-only invalidations use the public 
     expect(await state()).toMatchObject({ phase: null, waitMs: null, firstUpdateMs: null, mode: "plan" })
     const session = (bridge as any).sessions.get(sessionID)
     try {
+      session.proc = { isClosed: false }
+      session.acpSessionId = "test"
+      session.occupancy = { contextUsed: 937500, contextSize: 1000000 }
+      expect(await state()).toMatchObject(session.occupancy)
+      session.proc.isClosed = true
+      expect((await state()).contextUsed).toBeUndefined()
+      session.proc = session.acpSessionId = undefined
       session.stopSetup = () => {}
       expect(await state()).toMatchObject({ phase: "preparing", waitMs: null })
       session.stopSetup = undefined

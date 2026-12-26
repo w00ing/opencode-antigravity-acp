@@ -325,11 +325,15 @@ async function startWorkerTurn(f: Worker, tools = stepTools(...hostTools)) {
   await wire.waitFor(m => m.method === "session/prompt")
   return { stream, wire, oc: relay(wire) }
 }
-test("auxiliary: independent model, variant and usage while a primary runs; saturation cannot block it", () =>
+test("auxiliary: four sessions finish in two FIFO waves; cancellation and saturation cannot block a primary", () =>
   withWorker(async f => {
     const lm = f.bridge.createLanguageModel("gemini-4-neon")
-    const first = await lm.doStream(auxiliary("generate", "Push JSON"))
-    const second = await lm.doStream(auxiliary("title", "Title only", "medium"))
+    const pushFor = (id: string, variant = "", abortSignal?: AbortSignal) => {
+      const opts = auxiliary("generate", `Push ${id}`, variant)
+      return lm.doStream({ ...opts, headers: { ...opts.headers, "x-opencode-session-id": id }, abortSignal })
+    }
+    const first = await pushFor("one")
+    const second = await pushFor("two", "medium")
     expect(f.procs).toHaveLength(2)
     const [push, title] = f.procs
     for (const [wire, variant] of [[push, "low"], [title, "medium"]] as const) {
@@ -340,6 +344,12 @@ test("auxiliary: independent model, variant and usage while a primary runs; satu
     }
     expect(push.options.cwd).not.toBe(title.options.cwd)
     expect(f.store.has(KEY)).toBe(false)
+    const abort = new AbortController()
+    const never = await pushFor("cancelled", "", abort.signal)
+    const third = await pushFor("three")
+    abort.abort()
+    expect((await readAll(never.stream)).at(-1)).toMatchObject({ type: "error", error: { name: "AbortError" } })
+    const fourth = await pushFor("four")
     await expect(lm.doGenerate(auxiliary("generate", "Overflow"))).rejects.toMatchObject({ isRetryable: false })
     const { stream, wire } = await startWorkerTurn(f)
     expect(f.procs).toHaveLength(3)
@@ -352,10 +362,62 @@ test("auxiliary: independent model, variant and usage while a primary runs; satu
     expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["Good result"])
     expect(parts.at(-1)).toMatchObject({ usage: { outputTokens: { total: 7 } } })
     expectFinish(await readAll(second.stream))
+    await eventually(() => f.procs.length === 5 && f.procs[4].prompts.length === 1, "second auxiliary wave")
+    for (const [worker, req, id] of [[f.procs[3], third, "three"], [f.procs[4], fourth, "four"]] as const) {
+      expect(worker.prompts[0].params.prompt).toMatchObject([{ text: expect.stringContaining(`Push ${id}`) }])
+      worker.update(text(`Result ${id}`))
+      worker.replyPrompt()
+      expect((await readAll(req.stream)).find(p => p.type === "text-delta")).toMatchObject({ delta: `Result ${id}` })
+    }
     expect(f.state().acpSessionId).toBe(wire.sessionId)
     wire.replyPrompt(0, { stopReason: "end_turn", usage: { outputTokens: 19 } })
     expect((await readAll(stream)).at(-1)).toMatchObject({ usage: { outputTokens: { total: 19 } } })
   }))
+
+test("auxiliary: queued deadlines expire without spawning and disposal drains all waiters", () =>
+  withWorker(async f => {
+    const lm = f.bridge.createLanguageModel("gemini-4-neon")
+    jest.useFakeTimers()
+    try {
+      const open = () => lm.doStream(auxiliary("generate", "PUSH"))
+      const a = await open(), b = await open(), waiting = await open()
+      await expect(lm.doStream({ ...auxiliary("generate", "already aborted"), abortSignal: AbortSignal.abort() }))
+        .rejects.toMatchObject({ name: "AbortError" })
+      const reader = waiting.stream.getReader()
+      await reader.read()
+      let settled = false
+      const next = reader.read().then(result => { settled = true; return result })
+      await Promise.resolve()
+      expect(settled).toBe(false)
+      jest.advanceTimersByTime(12_000)
+      expect((await next).value).toMatchObject({ type: "error", error: { isRetryable: false } })
+      const last = await open()
+      await f.bridge.disposeAll()
+      for (const request of [a, b, last]) expect((await readAll(request.stream)).at(-1)?.type).toBe("error")
+      expect(f.procs).toHaveLength(2)
+      expect(f.procs.every(w => w.child.exitCode !== null)).toBe(true)
+    } finally { jest.useRealTimers() }
+  }, { onProc: wire => wire.on("session/new", () => new Promise(() => {})) }))
+
+test("auxiliary: waiting consumes the same 26s budget as setup and execution", () =>
+  withWorker(async f => {
+    const lm = f.bridge.createLanguageModel("gemini-4-neon")
+    jest.useFakeTimers()
+    try {
+      const open = () => lm.doStream(auxiliary("generate", "PUSH"))
+      const a = await open(), b = await open(), queued = await open()
+      jest.advanceTimersByTime(11_000)
+      await a.stream.cancel()
+      expect(f.procs).toHaveLength(3)
+      jest.advanceTimersByTime(14_999)
+      expect(f.procs[2].child.exitCode).toBeNull()
+      jest.advanceTimersByTime(1)
+      expect(f.procs[2].child.exitCode).not.toBeNull()
+      for (const request of [b, queued]) {
+        expect((await readAll(request.stream)).at(-1)).toMatchObject({ type: "error", error: { isRetryable: false } })
+      }
+    } finally { jest.useRealTimers() }
+  }, { onProc: wire => wire.on("session/new", () => new Promise(() => {})) }))
 
 test("auxiliary: compaction sees the full long transcript or fails before dispatch; empty output is not a summary", () =>
   withWorker(async f => {
@@ -803,6 +865,19 @@ test("harness: an agy form reaches only a registered, step-enabled host question
     })
   }
 })
+test("usage: agy reports uncached input separately when its total also includes cache reads", () =>
+  withWorker(async f => {
+    const { wire, stream } = await startWorkerTurn(f)
+    wire.update({ sessionUpdate: "usage_update", used: 4724, size: 1048576 })
+    wire.replyPrompt(0, { stopReason: "end_turn", usage: {
+      inputTokens: 2193, cachedReadTokens: 2503, outputTokens: 28, thoughtTokens: 21, totalTokens: 4724,
+    } })
+    expect((await readAll(stream)).at(-1)).toMatchObject({ usage: {
+      inputTokens: { total: 4696, noCache: 2193, cacheRead: 2503 },
+      outputTokens: { total: 28, reasoning: 21 },
+    } })
+    expect(f.state()).toMatchObject({ contextUsed: 4724, contextSize: 1048576 })
+  }))
 test("harness: cumulative credits and context size appear only on the owning turn's final finish", () =>
   withWorker(async f => {
     const { stream, wire, oc } = await startWorkerTurn(f)

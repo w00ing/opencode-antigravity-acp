@@ -713,6 +713,75 @@ async function inHarnessWorkspace(run: (cwd: string, root: string) => Promise<vo
 
 const profileFile = `.agents/agents/${profileId}.md`
 
+test("auxiliary agent remains tool-less without POSIX uid or a writable external profile parent", () =>
+  inHarnessWorkspace(async cwd => {
+    const modulePath = path.join(path.dirname(bundle), "harness-profile.ts")
+    const child = spawnSync(process.execPath, ["--no-env-file", "--no-install", "-e", `
+      import { leaseAuxiliaryProfile, leaseAuxiliaryWorkspace } from ${JSON.stringify(modulePath)}
+      import fs from "node:fs"
+      Object.defineProperty(process, "getuid", { value: undefined })
+      const work = leaseAuxiliaryWorkspace()
+      const lease = leaseAuxiliaryProfile(work.directory)
+      lease.verify()
+      const body = fs.readFileSync(lease.directory + "/.agents/agents/opencode-auxiliary-v1.md", "utf8")
+      if (!body.includes("tools: []") || !body.includes('commandExecutionPolicy: "off"') ||
+          !body.includes("excludeDefaultComponents: true")) process.exit(2)
+      lease.release()
+      work.release()
+      if (fs.existsSync(work.directory)) process.exit(3)
+    `], { cwd, env: { HOME: cwd, USERPROFILE: cwd, TMPDIR: cwd, TEMP: cwd, AGY_BIN: "/usr/bin/false" } })
+    expect(child.status).toBe(0)
+  }))
+
+test.skipIf(!process.getuid || !fs.constants.O_NOFOLLOW)("auxiliary workspaces: exit cleanup and stale-owner sweep spare unrelated, nonempty and linked directories", () =>
+  withRuntime(async (cwd, tmp) => {
+    const runner = path.join(path.dirname(bundle), "auxiliary.ts")
+    const start = (crash: boolean, later = false) => {
+      const child = spawnSync(process.execPath, ["--no-env-file", "--no-install", "-e", `
+        import { AuxiliaryRequests } from ${JSON.stringify(runner)}
+        import fs from 'node:fs'
+        if (${later}) { const now = Date.now(); Date.now = () => now + 86400000 }
+        const worker = new AuxiliaryRequests(options => {
+          fs.writeSync(1, options.cwd)
+          return { initialize: () => new Promise(() => {}) }
+        }, () => ({}))
+        worker.stream("generate","test",undefined,{prompt:[{role:"user",content:[{type:"text",text:"answer"}]}]})
+        if (${crash}) process.kill(process.pid,"SIGKILL")
+        process.exit(0)
+      `], { cwd, env: { HOME: cwd, TMPDIR: tmp, AGY_BIN: "/usr/bin/false" } })
+      const dir = child.stdout.toString()
+      expect(dir.startsWith(fs.realpathSync(tmp) + path.sep)).toBe(true)
+      return dir
+    }
+    expect(fs.existsSync(start(false))).toBe(false)
+    const stale = start(true)
+    const occupied = start(true)
+    const keep = path.join(occupied, "user-file")
+    fs.writeFileSync(keep, "keep")
+    const unknown = path.join(tmp, "oc-aux-999999-abcdef")
+    const link = path.join(tmp, "oc-aux-999999-uvwxyz")
+    fs.mkdirSync(unknown, { mode: 0o700 })
+    fs.symlinkSync(occupied, link)
+    expect(fs.existsSync(stale)).toBe(true)
+    start(false)
+    expect(fs.existsSync(stale)).toBe(true)
+    const { leaseAuxiliaryWorkspace } = await import("../src/harness-profile.js")
+    const live = leaseAuxiliaryWorkspace()
+    const replaced = start(true)
+    fs.renameSync(replaced, `${replaced}-old`)
+    fs.mkdirSync(replaced, { mode: 0o700 })
+    fs.rmdirSync(`${replaced}-old`)
+    try {
+      start(false, true)
+      expect(fs.existsSync(live.directory)).toBe(true)
+      expect(fs.existsSync(replaced)).toBe(true)
+    } finally { live.release() }
+    expect(fs.existsSync(stale)).toBe(false)
+    expect(fs.readFileSync(keep, "utf8")).toBe("keep")
+    expect(fs.existsSync(unknown)).toBe(true)
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true)
+  }))
+
 async function withRuntime(run: (cwd: string, tmp: string) => Promise<void>) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "acp-runtime-"))
   try {

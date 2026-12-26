@@ -153,6 +153,23 @@ test("native pill: only ACP warms, repeated renders coalesce, no idle polling", 
   expect(h.events.listeners.size + h.jobs.size).toBe(0)
 })
 
+test("native pill shows measured agy occupancy and accepts decreases after a checkpoint", async () => {
+  const h = host()
+  Object.assign(h.state, { contextUsed: 900000, contextSize: 1000000 })
+  h.show()
+  await h.flush()
+  expect(h.show().label).toContain("90%")
+  expect(h.row("context").detail).toContain("900000 / 1000000")
+  Object.assign(h.state, { contextUsed: 10000 })
+  h.emit()
+  await h.flush()
+  expect(h.show().label).toContain("1%")
+  Object.assign(h.state, { contextUsed: undefined, contextSize: undefined })
+  h.emit()
+  await h.flush()
+  expect(h.show().label).not.toContain("%")
+})
+
 test("early slash commands give retry guidance; explicit reload off-provider never warms or subscribes", async () => {
   const h = host()
   await h.commands["agy-reset"].run()

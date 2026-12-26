@@ -170,10 +170,11 @@ test("events are scoped, coalesced, and released on disconnect or provider switc
   f.emit("/mock", "other")
   await flush()
   expect(f.counts.reads).toBe(initial)
-  Object.assign(f.state, { phase: "preparing", waitMs: null })
+  Object.assign(f.state, { phase: "preparing", waitMs: null, contextUsed: 32768, contextSize: 131072 })
   for (let i = 0; i < 100; i++) f.emit()
   await flush()
   expect(f.show().label).toContain("Preparing")
+  expect(f.show().label).toContain("25%")
   expect(f.counts.reads).toBe(initial + 1)
   f.host.connected = false
   expect(f.show().label).toContain("Offline")

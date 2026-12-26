@@ -4,6 +4,7 @@ import { Effect, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
 import {
   ACP_PROVIDER_ID,
+  auxiliaryLimits,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
@@ -39,7 +40,10 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
     status: "active",
     enabled: true,
     limit: {
-      context: 1048576,
+      // OpenCode v2.6.7: unknown host input window = no estimate-based
+      // pre-step or background compaction. agy owns its separate window.
+      // Never substitute its occupancy for a limit on OpenCode's transcript.
+      context: 0,
       output: 65536,
     },
   }))
@@ -194,7 +198,34 @@ export default Plugin.define({
             return content.length ? [{ ...m, content }] : []
           })
         })
-      yield* ctx.session.hook("compaction", auxiliaryInput)
+      yield* ctx.session.hook("compaction", input =>
+        Effect.gen(function* () {
+          yield* auxiliaryInput(input)
+          if (input.model.providerID !== ACP_PROVIDER_ID || input.result) return
+          // Core can flatten/drop old exchanges *after* the hook, before
+          // appending its template. Do not summarize a silently shortened tail.
+          let length = 0
+          for (const message of input.messages) for (const part of message.content) {
+            if (part.type === "text") length += part.text.length
+          }
+          if (length > auxiliaryLimits.compaction) input.options.acpSummaryOversize = true
+          if (!ctx.session.context) return
+          // The hook itself has no reason. Only Core's durable running
+          // manual control can authorize a command on a real conversation.
+          const rows = yield* Effect.suspend(() => ctx.session.context({ sessionID: input.sessionID })).pipe(
+            Effect.catchCause(() => Effect.succeed(undefined)),
+          )
+          const control = rows?.at(-1)
+          if (control?.type !== "compaction" || control.status !== "running" || control.reason !== "manual" ||
+              ("sessionID" in control && control.sessionID !== undefined && control.sessionID !== input.sessionID)) return
+          const last = rows?.findLast(row => row.type === "assistant")
+          if (last?.type === "assistant" && last.model?.providerID !== ACP_PROVIDER_ID) {
+            input.options.acpManualCompact = "unavailable"
+            return
+          }
+          input.options.acpManualCompact = yield* Effect.promise(signal =>
+            bridge.compactForHost(input.sessionID, control.id, input.model.id, input.agent, signal))
+        }))
       yield* ctx.session.hook("generate", auxiliaryInput)
       yield* ctx.session.hook("title", auxiliaryInput)
 

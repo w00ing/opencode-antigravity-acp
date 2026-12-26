@@ -13,6 +13,8 @@ export interface AcpSessionState {
   readonly phase: "preparing" | "waiting" | "started" | null
   readonly waitMs: number | null
   readonly firstUpdateMs: number | null
+  readonly contextUsed?: number
+  readonly contextSize?: number
   readonly modelCount: number
   readonly relayedToolCount: number
   readonly lastError: string | null
@@ -41,6 +43,8 @@ const stateSchema = {
     phase: { anyOf: [{ type: "string", enum: ["preparing", "waiting", "started"] }, { type: "null" }] },
     waitMs: { anyOf: [{ type: "number", minimum: 0 }, { type: "null" }] },
     firstUpdateMs: { anyOf: [{ type: "number", minimum: 0 }, { type: "null" }] },
+    contextUsed: { type: "integer", minimum: 0 },
+    contextSize: { type: "integer", minimum: 1 },
     modelCount: { type: "number" },
     relayedToolCount: { type: "number" },
     lastError: { anyOf: [{ type: "string" }, { type: "null" }] },
