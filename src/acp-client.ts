@@ -5,6 +5,7 @@ import path from "node:path"
 import { performance as monotonicPerformance } from "node:perf_hooks"
 import { StringDecoder } from "node:string_decoder"
 import { findConfigOption, markConfigReceipt, selectValues } from "./acp-config.js"
+import { fingerprint, type Boundary } from "./history-sync.js"
 import { AUXILIARY_PROFILE_ID, HARNESS_PROFILE_ID, leaseAuxiliaryProfile, leaseHarnessProfile } from "./harness-profile.js"
 
 const protocolMessages = {
@@ -669,7 +670,9 @@ export function buildAgySpawnOptions(
   return {
     cwd: options.cwd,
     stdio: ["pipe", "pipe", "pipe"],
-    env: buildAgySpawnEnv(),
+    // Highest documented per-model threshold, not an "off" switch. Never
+    // change the caller's environment or the CLI's persisted settings.
+    env: { ...buildAgySpawnEnv(), AGY_CLI_AUTO_COMPACT_OVERRIDE: "100%" },
     detached: platform !== "win32",
     windowsHide: true,
   }
@@ -765,11 +768,11 @@ export class AcpProcess {
   private pending = new Map<number, PendingRpc>()
   private pendingWrites = new Set<PendingWrite>()
   private interactions = new Map<string | number, { sessionId: string; cancel: () => void }>()
-  private capabilities?: { http: boolean; images: boolean; resume: boolean; close: boolean }
+  private capabilities?: { http: boolean; images: boolean; resume: boolean; close: boolean; fork: boolean }
   private authMethodIds?: Set<string>
-  private compactSession?: string
-  canCompact(sessionId: string): boolean {
-    return !this.options.auxiliary && this.compactSession === sessionId
+  private replay?: { id: string; observe: (update: AcpSessionUpdate) => void }
+  get supportsVerifiedFork(): boolean {
+    return !this.options.auxiliary && this.capabilities?.fork === true && this.supportsClose
   }
   private sentPrivateParams: boolean
 
@@ -1055,12 +1058,7 @@ export class AcpProcess {
         record(msg.params.update) && nonblank(msg.params.update.sessionUpdate)) {
       const sid = msg.params.sessionId
       const update = msg.params.update as AcpSessionUpdate
-      if (update.sessionUpdate === "available_commands_update") {
-        const list = update.availableCommands
-        if (Array.isArray(list) && list.some(item => record(item) &&
-            (item.name === "compact" || item.name === "/compact"))) this.compactSession = sid
-        else if (this.compactSession === sid) this.compactSession = undefined
-      }
+      if (this.replay?.id === sid) return this.replay.observe(update)
       if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
         markConfigReceipt(update.configOptions)
       }
@@ -1087,13 +1085,14 @@ export class AcpProcess {
         images: caps?.promptCapabilities?.image === true,
         resume: record(caps?.sessionCapabilities?.resume),
         close: record(caps?.sessionCapabilities?.close),
+        fork: caps?.loadSession === true && record(caps?.sessionCapabilities?.fork),
       }
     } else if (entry.method === "authenticate") {
       if (!record(result)) return new AcpProtocolError("auth")
     } else if (entry.method.startsWith("session/")) {
       if (!record(result)) return new AcpProtocolError()
-      if (entry.method === "session/new") {
-        if (!nonblank(result.sessionId)) return new AcpProtocolError()
+      if (entry.method === "session/new" || entry.method === "session/fork") {
+        if (!nonblank(result.sessionId) || result.sessionId === entry.sessionId) return new AcpProtocolError()
       } else if ("sessionId" in result && result.sessionId !== entry.sessionId) return new AcpProtocolError()
       if (entry.method === "session/prompt" &&
           (!["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"].includes(result.stopReason) ||
@@ -1433,6 +1432,61 @@ export class AcpProcess {
     const startedAt = this.timingEnabled ? monotonicNow() : 0
     const pending = this.request("session/new", payload, 30_000)
     return this.observe(pending, () => this.reportTiming("session/new", startedAt))
+  }
+
+  /** A fork is immediately active but doesn't replay. Reopen it with
+   * session/load, suppressing all replay from the live output path, and
+   * verify the entire copied text prefix before accepting the new ID.
+   * Never trust the point hint alone: older peers can copy the full tail. */
+  async verifiedFork(source: string, cwd: string, servers: readonly AcpMcpServerHttp[], proof: readonly Boundary[]) {
+    const session = this.sessionPayload(cwd, servers)
+    const messageId = proof.at(-1)?.messageId
+    if (!session || !this.supportsVerifiedFork || !messageId || this.replay) return
+    const fork = await this.request<{ sessionId: string }>("session/fork", {
+      sessionId: source, cwd, mcpServers: [], _meta: { jetbrains: { air: { fork: { messageId } } } },
+    }, 20_000)
+    const id = fork.sessionId
+    if (!nonblank(id) || id === source) throw new AcpProtocolError()
+    const turns: Boundary[] = []
+    let input = "", output = "", last = "", invalid = false
+    const flush = () => {
+      if (!input && !output) return
+      if (!input || !output || !last) invalid = true
+      turns.push({ input: fingerprint(input), output: fingerprint(output), messageId: last })
+      input = output = last = ""
+    }
+    const observe = (update: AcpSessionUpdate) => {
+      if (invalid) return
+      const kind = update.sessionUpdate
+      if (kind === "user_message_chunk" || kind === "agent_message_chunk") {
+        const part: unknown = update.content
+        if (!record(part) || part.type !== "text" || typeof part.text !== "string") return void (invalid = true)
+        if (kind === "user_message_chunk") {
+          if (output) flush()
+          input += part.text
+        } else {
+          output += part.text
+          if (nonblank(update.messageId)) last = update.messageId
+        }
+        if (input.length + output.length > 1_000_000 || turns.length >= proof.length) invalid = true
+      } else if (!["agent_thought_chunk", "usage_update", "available_commands_update", "session_info_update",
+        "current_mode_update", "config_option_update"].includes(kind)) invalid = true
+    }
+    let adopted = false
+    try {
+      await this.closeSession(id)
+      this.replay = { id, observe }
+      const loaded = await this.request<Record<string, unknown>>("session/load", { ...session, sessionId: id }, 30_000)
+      flush()
+      if (!invalid && turns.length === proof.length &&
+          turns.every((t, i) => t.input === proof[i].input && t.output === proof[i].output)) {
+        adopted = true
+        return { session: { ...loaded, sessionId: id }, turns }
+      }
+    } finally {
+      this.replay = undefined
+      if (!adopted) await this.closeSession(id).catch(() => {})
+    }
   }
 
   resumeSession(params: {

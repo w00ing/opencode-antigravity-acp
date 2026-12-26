@@ -7,6 +7,7 @@ import path from "node:path"
 import { PassThrough, Writable } from "node:stream"
 import { setImmediate as tick } from "node:timers/promises"
 import { AcpProcess, AcpProtocolError, AcpTransportClosedError, AgyNotFoundError } from "../src/acp-client.js"
+import { fingerprint } from "../src/history-sync.js"
 
 const payload = "private-test-payload"
 const reply = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { stopReason: "end_turn" } }) + "\n"
@@ -540,6 +541,69 @@ async function initializeObserved({ proc, child, stdin }: Ctx, agentCapabilities
   stdin.writes[0].done()
   child.stdout.write(rpc(request.id, { protocolVersion, agentCapabilities }))
   await withinTick(init)
+}
+
+for (const scenario of ["exact", "extra turn", "changed text", "tool event", "missing point"]) {
+  const updates: unknown[] = []
+  testObserved(`host history: fork replay is silent and checked against every witness (${scenario})`, async ctx => {
+    const { proc, child, stdin } = ctx
+    await initializeObserved(ctx, { loadSession: true, sessionCapabilities: { fork: {}, close: {} } })
+    const answer = async (method: string, response: object) => {
+      const write = stdin.writes.at(-1)!
+      const frame = JSON.parse(write.line)
+      expect(frame.method).toBe(method)
+      write.done()
+      child.stdout.write(rpc(frame.id, response))
+      await tick()
+      return frame.params
+    }
+    const pending = proc.verifiedFork("source", "/nonexistent", [], [
+      { input: fingerprint("question"), output: fingerprint("answer"), messageId: "point" },
+    ])
+    expect(await answer("session/fork", { sessionId: "branch" })).toMatchObject({
+      sessionId: "source", _meta: { jetbrains: { air: { fork: { messageId: "point" } } } },
+    })
+    await answer("session/close", {})
+    const send = (sessionUpdate: string, value: string) => child.stdout.write(notify({
+      sessionUpdate, content: { type: "text", text: value }, messageId: scenario === "missing point" ? null : "copied",
+    }, "branch"))
+    send("user_message_chunk", "question")
+    send("agent_message_chunk", scenario === "changed text" ? "wrong" : "answer")
+    if (scenario === "extra turn") send("user_message_chunk", "later")
+    if (scenario === "tool event") send("tool_call", "unexpected")
+    await answer("session/load", {})
+    if (scenario !== "exact") await answer("session/close", {})
+    const result = await pending
+    expect(result?.turns[0]?.messageId).toBe(scenario === "exact" ? "copied" : undefined)
+    expect(updates).toHaveLength(0)
+  }, { onUpdate: (_, u) => updates.push(u) })
+}
+
+for (const failed of ["session/close", "session/load"]) {
+  testObserved(`host history: ${failed} failure releases the unverified branch`, async ctx => {
+    const { proc, child, stdin } = ctx
+    await initializeObserved(ctx, { loadSession: true, sessionCapabilities: { fork: {}, close: {} } })
+    const pending = proc.verifiedFork("source", "/nonexistent", [], [
+      { input: fingerprint("q"), output: fingerprint("a"), messageId: "point" },
+    ]).then(() => false, () => true)
+    const respond = async (method: string, error = false, result = {}) => {
+      const write = stdin.writes.at(-1)!
+      const frame = JSON.parse(write.line)
+      expect(frame.method).toBe(method)
+      if (method !== "session/fork") expect(frame.params.sessionId).toBe("branch")
+      write.done()
+      child.stdout.write(error ? JSON.stringify({ jsonrpc: "2.0", id: frame.id,
+        error: { code: -32603, message: "synthetic" } }) + "\n" : rpc(frame.id, result))
+      await tick()
+    }
+    await respond("session/fork", false, { sessionId: "branch" })
+    if (failed === "session/load") await respond("session/close")
+    await respond(failed, true)
+    expect(stdin.writes.length).toBe(failed === "session/load" ? 5 : 4)
+    await respond("session/close")
+    expect(await pending).toBe(true)
+    expect(proc["replay"]).toBeUndefined()
+  })
 }
 
 testObserved("startup ENOENT rejects a later prompt and its onWrite with the original error", async (ctx) => {

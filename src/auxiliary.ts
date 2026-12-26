@@ -12,14 +12,17 @@ import {
   type AcpPromptResult,
 } from "./acp-client.js"
 import { AcpSessionConfig, findConfigOption, selectValues } from "./acp-config.js"
-import { ACP_PROVIDER_ID, API_ERROR_ABORT_PATTERN, auxiliaryPrompt, type AuxiliaryKind } from "./history-sanitizer.js"
+import { ACP_PROVIDER_ID, API_ERROR_ABORT_PATTERN, auxiliaryPrompt, SummaryOversize, type AuxiliaryKind } from "./history-sanitizer.js"
 import { leaseAuxiliaryWorkspace } from "./harness-profile.js"
+import { historyPages, PAGE_BYTES, PAGE_CONTEXT_LIMIT } from "./history-sync.js"
 
 // Admission is shared only by side requests. Queued calls reserve no child,
 // workspace or primary resources. Keep 4s for the notification caller.
 const RUN_MS = 22_000
 const WAIT_MS = 12_000
 const TOTAL_MS = 26_000
+const SUMMARY_MS = 900_000
+const OVERSIZE = "The transcript exceeds the safe Antigravity summary limit. OpenCode kept the transcript."
 const MAX_WORKERS = 2
 const waiting: Array<() => void> = []
 let running = 0
@@ -54,19 +57,12 @@ export class AuxiliaryRequests {
     return new ReadableStream<LanguageModelV3StreamPart>({
       start: controller => {
         controller.enqueue({ type: "stream-start", warnings: [] })
-        const manual = kind === "compaction" ? options.providerOptions?.[ACP_PROVIDER_ID]?.acpManualCompact : undefined
         const error = (cause: unknown) => {
-          if (manual === "completed" && !options.abortSignal?.aborted) {
-            cause = failure("Antigravity completed /compact. OpenCode kept the original transcript because no safe host summary was available.")
-          }
           controller.enqueue({ type: "error", error: cause })
           controller.close()
         }
-        if (manual === "busy") return error(failure("Wait for the Antigravity turn to finish, then run /compact again."))
-        if (manual === "unavailable") return error(failure("No idle Antigravity session advertising /compact is available. OpenCode kept the transcript."))
-        if (manual === "failed") return error(failure("Antigravity compaction could not be confirmed. OpenCode kept the transcript."))
         if (kind === "compaction" && options.providerOptions?.[ACP_PROVIDER_ID]?.acpSummaryOversize === true) {
-          return error(failure("The transcript exceeds the safe Antigravity summary limit. OpenCode kept the transcript."))
+          return error(failure(OVERSIZE))
         }
         if (this.disposed) return error(failure("Antigravity auxiliary worker is unavailable."))
         if (waiting.length >= MAX_WORKERS) return error(failure("Antigravity auxiliary queue is full."))
@@ -109,7 +105,7 @@ export class AuxiliaryRequests {
         }
         const run = async () => {
           check()
-          const prompt = auxiliaryPrompt(kind, options.prompt)
+          let prompt = auxiliaryPrompt(kind, options.prompt)
           if (!prompt) return finish(failure(`Antigravity ${kind} requires a text request within the auxiliary input limit.`))
           check()
           workspace = leaseAuxiliaryWorkspace()
@@ -119,6 +115,7 @@ export class AuxiliaryRequests {
           let accepting = false
           let invalid = false
           let answer = ""
+          let used = 0
           proc = this.createProc({
             cwd, auxiliary: true, dangerouslySkipPermissions: false,
             onPermissionRequest: async () => { invalid = true; return { outcome: "cancelled" } },
@@ -126,6 +123,10 @@ export class AuxiliaryRequests {
             onUpdate: (id, update) => {
               if (done || id !== sessionId) return
               const type = update.sessionUpdate
+              if (kind === "compaction" && type === "usage_update" && typeof update.used === "number") {
+                if (update.used < used || update.used > PAGE_CONTEXT_LIMIT) invalid = true
+                used = update.used
+              }
               if (type === "tool_call" || type === "tool_call_update") invalid = true
               if (type === "config_option_update" && config) {
                 try { if (config.update(update.configOptions) && accepting) invalid = true } catch { invalid = true }
@@ -158,6 +159,25 @@ export class AuxiliaryRequests {
           check()
           if (invalid) throw new Error("Invalid auxiliary setup")
           accepting = true
+          const receipts: NonNullable<AcpPromptResult["usage"]>[] = []
+          // agy can silently cut one oversized user message at ~100k
+          // tokens. Feed only the isolated, tool-less summary session,
+          // requiring a fresh end-of-page witness before sending more.
+          if (kind === "compaction" && Buffer.byteLength(prompt) > PAGE_BYTES) {
+            const final = auxiliaryPrompt("generate", [options.prompt.at(-1)!])
+            if (!final || !prompt.endsWith(final) || Buffer.byteLength(final) > PAGE_BYTES) throw new SummaryOversize()
+            for (const { message, code } of historyPages(prompt.slice(0, -final.length))) {
+              const reply = await proc.prompt(sessionId, [{ type: "text", text: message }], { signal })
+              check()
+              if (used > PAGE_CONTEXT_LIMIT) throw new SummaryOversize()
+              if (invalid || reply.stopReason !== "end_turn" || answer.trim() !== code) {
+                return finish(failure("Antigravity did not confirm the full history. OpenCode kept the transcript."))
+              }
+              if (reply.usage) receipts.push(reply.usage)
+              answer = ""
+            }
+            prompt = final
+          }
           const result = await proc.prompt(sessionId, [{ type: "text", text: prompt }], { signal })
           accepting = false
           check()
@@ -178,7 +198,17 @@ export class AuxiliaryRequests {
           controller.enqueue({ type: "text-start", id })
           controller.enqueue({ type: "text-delta", id, delta: answer })
           controller.enqueue({ type: "text-end", id })
-          controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage: this.usage(result.usage) })
+          const usage = this.usage(result.usage)
+          for (const receipt of receipts) {
+            const page = this.usage(receipt)
+            for (const key of ["total", "noCache", "cacheRead", "cacheWrite"] as const) {
+              if (page.inputTokens[key] !== undefined) usage.inputTokens[key] = (usage.inputTokens[key] ?? 0) + page.inputTokens[key]
+            }
+            for (const key of ["total", "text", "reasoning"] as const) {
+              if (page.outputTokens[key] !== undefined) usage.outputTokens[key] = (usage.outputTokens[key] ?? 0) + page.outputTokens[key]
+            }
+          }
+          controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage })
           controller.close()
         }
         const admit = () => {
@@ -190,9 +220,9 @@ export class AuxiliaryRequests {
           const now = performance.now()
           if (now >= deadline) return timeout()
           clearTimeout(timer)
-          deadline = Math.min(now + RUN_MS, arrival + TOTAL_MS)
+          deadline = kind === "compaction" ? arrival + SUMMARY_MS : Math.min(now + RUN_MS, arrival + TOTAL_MS)
           timer = setTimeout(timeout, deadline - now)
-          void run().catch(() => finish(failure(`Antigravity ${kind} could not complete.`)))
+          void run().catch(err => finish(failure(err instanceof SummaryOversize ? OVERSIZE : `Antigravity ${kind} could not complete.`)))
         }
         if (running < MAX_WORKERS) admit()
         else waiting.push(admit)

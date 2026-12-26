@@ -52,7 +52,7 @@ const eventType = `rpc.${id}.stateChanged`
 /** @type {Record<AcpMode, string>} */
 const modes = { auto: "Auto", default: "Ask", "accept-edits": "Accept edits", plan: "Plan" }
 const checks = [1, 3, 6, 10, 20, 40, 60]
-const resetHelp = "Next prompt: fresh native ACP session with up to 16k characters of recent text and current supported attachments. OpenCode transcript kept; prior media, tool results and reasoning excluded. Reattach any media you need."
+const resetHelp = "The next prompt starts a fresh ACP session from OpenCode history and current supported attachments. The transcript stays intact; prior media and reasoning are excluded. Tool results are historical text only. Reattach old media if needed. Run /compact first for long histories."
 
 /**
  * @param {Session | null | undefined} session
@@ -333,8 +333,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const slow = (s.phase === "waiting" && s.waitMs != null && s.waitMs >= 20000) || (s.firstUpdateMs != null && s.firstUpdateMs >= 20000)
     items.push(
       { id: "help", label: "What /agy-reset keeps", detail: slow ? "Slow start" : "Info", run: () =>
-        Toast.Info("Continue lighter with /agy-reset when idle, or stop the turn first.", resetHelp) },
-      { id: "reset", label: "Continue with recent text", ...(idle(t)
+        Toast.Info("Use /agy-reset when idle, or stop the turn first.", resetHelp) },
+      { id: "reset", label: "Restart from OpenCode history", ...(idle(t)
         ? { detail: "/agy-reset", run: () => action(t, "resetSession") } : { detail: "Idle only" }) },
       { id: "reload", label: "Reload models", detail: `${s.modelCount}`, run: () => action(t, "reloadModels") },
       { id: "refresh", label: "Refresh ACP status", run: () => refresh(t) },

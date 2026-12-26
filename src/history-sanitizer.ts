@@ -593,7 +593,12 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
 }
 
 export type AuxiliaryKind = "title" | "generate" | "compaction"
-export const auxiliaryLimits = { title: 16_000, generate: 32_000, compaction: 112_000 }
+// Allow the whole nominal host window at Core's four UTF-16 units/token
+// estimate, plus framing. A separate allocation bound allows CJK headroom.
+export const auxiliaryLimits = { title: 16_000, generate: 32_000, compaction: 4_194_304 }
+export const historyOversize = (units: number, bytes: number) =>
+  units > auxiliaryLimits.compaction || bytes > 12_000_000
+export class SummaryOversize extends Error {}
 
 /** No session lookup or thin-prompt assumptions. A host summary must not
  * silently replace a large transcript with a summary of just its tail. */
@@ -616,6 +621,7 @@ export function auxiliaryPrompt(kind: AuxiliaryKind, prompt: LanguageModelV3Prom
     final = final.slice(0, keep).replace(/[\uD800-\uDBFF]$/, "") + suffix
   }
   let room = auxiliaryLimits[kind] - final.length
+  if (kind === "compaction" && room < 0) throw new SummaryOversize()
   if (room < 0) return
   const history: string[] = []
   for (let i = end - 1; i >= 0; i--) {
@@ -626,7 +632,7 @@ export function auxiliaryPrompt(kind: AuxiliaryKind, prompt: LanguageModelV3Prom
     const label = `[Historical ${row.role}]: `
     const cost = label.length + body.length + 2
     if (cost > room) {
-      if (kind === "compaction") return
+      if (kind === "compaction") throw new SummaryOversize()
       const prefix = `${label}[earlier text omitted] `
       const keep = room - prefix.length - 2
       if (keep > 0) history.push(prefix + body.slice(-keep).replace(/^[\uDC00-\uDFFF]/, "") + "\n\n")
@@ -636,7 +642,9 @@ export function auxiliaryPrompt(kind: AuxiliaryKind, prompt: LanguageModelV3Prom
     room -= cost
   }
   if (kind === "compaction" && !history.length) return
-  return history.reverse().join("") + final
+  const rendered = history.reverse().join("") + final
+  if (kind === "compaction" && historyOversize(rendered.length, Buffer.byteLength(rendered))) throw new SummaryOversize()
+  return rendered
 }
 
 /**

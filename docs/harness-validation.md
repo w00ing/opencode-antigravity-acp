@@ -19,7 +19,7 @@
 
 - **Packaged agent:** Ship `src/harness/.agents/agents/opencode-harness-v1.md` inside the package, verify its exact bytes, and launch with `--agent opencode-harness-v1` plus `--add-dir`. The agent declares `tools: []`.
 - **Add-dir target:** Without a persona body, `--add-dir` is the verified plugin `src/harness` bundle. With a persona body, it is a private temp agent directory containing the verified packaged bytes plus the bounded persona; generated copies require POSIX ownership checks, a safe private temp directory outside HOME/config/repositories, and no-follow opens, and are removed on disposal/exit. Generated personas are not supported on Windows; prefer Pure ACP. Never write to the user's workspace or global agent/config folders.
-- **Eager `oc`:** Attach only the `oc` MCP server eagerly via `session/new` and `session/resume`; do not add MCP servers lazily or mid-session.
+- **Eager `oc`:** Attach only the `oc` MCP server eagerly via `session/new`, `session/resume` or the verifying `session/load` of an isolated fork; do not add MCP servers lazily or mid-session.
 - **Bounded persona sources:** Build it only from the selected string-typed OpenCode `agent.system` and allowlisted instruction metadata: `core/instructions`, `core/skill-guidance` (including the skill index), `core/mcp-guidance`, and `core/codemode` via metadata only. Raw system prose and unallowlisted sources are excluded.
 - **Sanitize, cap, hash:** Sanitize the persona, cap it at 24 KiB, keep generated copies private, and bind its content hash into the harness profile. Sanitization is best-effort: arbitrary prose in included sources is delivered to `agy`, and its secrecy is not guaranteed.
 - **Live guidance:** Pin the original persona to the session. Deliver changes in a labelled, sanitized block of at most 24 KiB on the next verified input. Match chronological notices to host instruction records and require every source to be allowlisted. Store only receipt fingerprints.
@@ -49,7 +49,7 @@ Pure ACP uses `mcpServers: []`, no harness persona or temp agent, and native `ag
 - There is no authenticated host proof that the selected agent, model, or tool set were honored; spawning or listing tools proves neither selection nor enforcement.
 - A `tools/list` result does not prove, bind, or pre-authorize a future HTTP `tools/call`.
 - The per-provision HTTP bearer survives across calls on the same session; stale or cross-owner/turn requests are denied, but it is not a per-call credential or protection against reuse wholly within a later live turn. Replays of the same `tools/call` JSON-RPC ID on a harness provision are rejected, and there is no shared call identity between ACP tool-call observations and HTTP JSON-RPC IDs.
-- Auxiliary inference in both modes uses a fresh tool-less session and the verified `src/auxiliary-agent` bundle. A bounded host summary is separate from the manual command on an idle, connected primary. Only reported usage can be attributed; there is no billing integration.
+- Auxiliary inference uses a fresh tool-less session and the verified `src/auxiliary-agent` bundle. OpenCode owns both manual and automatic compaction. Neither invokes a native command. Only reported usage can be attributed; there is no billing integration.
 - For native calls or other protocol anomalies, the plugin can surface and deny what it observes, but it cannot guarantee prevention of upstream actions outside the protocol.
 
 ## Disposable live verification checklist
@@ -82,15 +82,17 @@ All items are pending execution. Run only in disposable fixtures; record sanitiz
 
 ### 4. Eager `oc`, default model/variant, steering, and agent loop
 
-- [ ] `oc` is attached eagerly at `session/new` and `session/resume` only, with no lazy or mid-session registration and no extra MCP servers.
+- [ ] Attach `oc` at setup only (new, resume or verified fork load), with no lazy or mid-session registration and no extra MCP servers.
 - [ ] Default model and variant selection are applied at `session/new`, verified after resume, and shown correctly in the host; unsupported selections fail before dispatch.
 - [ ] Steering during a running turn goes through host dispatch and both gates, keeps turn ownership/fencing, and appears correctly in tool UI/history; queued messages remain ordered.
 - [ ] `agy` performs inference across the full agent loop: no raw inference proxy is used, OpenCode runs no inference between tool steps, and an intermediate `tool_calls` finish leaves one ACP prompt parked with results returning to that same prompt.
 - [ ] Use the notification plugin's actual JSON prompt against synthetic text while a primary tool result is parked. Check a separate new ID, no MCP or native calls, valid JSON inside 30 seconds and unchanged primary ownership/binding. Resume the primary with its real tool result.
-- [ ] Test explicit and omitted effort, titles and four simultaneous sessions with distinct answers. At most two workers run; two wait FIFO, without spawning. Cancel a waiter, fill both spaces, check immediate overflow and exercise the 12 s wait, 22 s execution and 26 s total bounds.
+- [ ] Test explicit and omitted effort, titles and four simultaneous sessions with distinct answers. At most two workers run; two wait FIFO, without spawning. Cancel a waiter, fill both spaces, check immediate overflow and exercise the 12 s wait, 22 s execution and 26 s total bounds for titles and generation. Summaries alone have a 15-minute overall deadline.
 - [ ] Check the packaged tool-less agent without `getuid`, plus ordinary disposal and runtime exit. On POSIX, simulate a crash and verify that only an old, dead-owner, correctly marked empty workspace is reclaimed. Preserve live, substituted, linked, nonempty and unrelated paths.
-- [ ] Use history above the summary limit and repeated 940k usage samples. Verify ordinary ACP prompts continue on the same ID, the pill accepts a drop in occupancy, and switching to a smaller non-ACP model still permits automatic host compaction.
-- [ ] Verify a running manual control invokes advertised `/compact` only on its own idle primary. Busy or unsupported cases must not send it. A command with no text is not a checkpoint: get a structured summary in a separate worker and check facts from both ends. Over-budget or malformed results must not replace host history.
+- [ ] Verify catalog context/input (1,000,000 / 872,000), default host threshold (741,200) and child-only `100%` agy threshold. Lower the model limit through Core's configuration overlay for synthetic lead trials. Exercise real Core input buckets and the measured prompt anchor. Check full inline reports, constraints, exact facts and final answer across the automatic checkpoint. Measure native occupancy separately from cumulative input.
+- [ ] Rebuild a Korean checkpoint larger than 96,000 bytes and switch agents in that session. Verify each footer, no tool dispatch, and that the old durable binding survives until every receipt. Reject a partial sequence on interruption, an unexpected permission or a missing receipt.
+- [ ] Verify manual `/compact` uses a separate worker and the next prompt receives the host checkpoint and tail. Check page receipts, cancellation and malformed output. A failed summary must not replace the transcript. An oversized rebuild must not clip missing facts silently.
+- [ ] Revert an answered turn. Verify the copied prefix by loading the fork, not by accepting the requested message ID. Reject changed or extra rows, missing IDs, and unresolved tool pairs. Test catch-up, restart and migration of a pre-sync binding. Never execute historical tools or re-emit historical text as a new reply.
 
 ### 5. Full live snapshot, connected MCP, credentials, and question bridge
 

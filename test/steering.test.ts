@@ -1315,7 +1315,7 @@ const persistedAnswer = { role: "assistant", id: "msg_answer", content: [
   { ...text("previous answer"), providerMetadata: { [providerID]: { acp: true } } },
 ] }
 
-test("external context: repeated over-threshold prompts retain actual usage; a provider switch keeps the long transcript", () =>
+test("host history: all models declare the host window; a provider switch keeps the long transcript", () =>
   withPluginFixture(async f => {
     const model = f.models.find(m => m.id === "gemini-4-neon")
     const long = human("old", "history ".repeat(60_000))
@@ -1330,9 +1330,8 @@ test("external context: repeated over-threshold prompts retain actual usage; a p
     }
     await answer(first.stream)
     for (const id of ["next", "again"]) {
-      // v2.6.7 uses input || context; only zero disables its finite pre-step
-      // ceiling. The host checks this BEFORE the context hook can thin rows.
-      expect(model.limit.input || model.limit.context).toBe(0)
+      expect(model.limit).toEqual({ context: 1_000_000, input: 872_000, output: 65_536 })
+      expect(f.models.every(m => m.limit.context === 1_000_000 && m.limit.input === 872_000)).toBe(true)
       expect(f.bridge.getState(f.sid)).toMatchObject({ contextUsed: 940_000, contextSize: 1_048_576 })
       const request = await f.primary([...rows, human(id)])
       expect(proc.promptCalls.at(-1)?.blocks).toEqual([text(id)])
@@ -1346,95 +1345,255 @@ test("external context: repeated over-threshold prompts retain actual usage; a p
     expect(f.procs).toHaveLength(1)
   }))
 
-test("external context: only an idle verified manual control runs advertised /compact on the bound ID", () =>
+function durable(rows: Projected[]): Stored[] {
+  return rows.filter(row => row.id).map(row => ({
+    id: row.id!, type: row.role, time: { created: 1 }, text: row.content[0]?.text,
+  }))
+}
+
+test.each([false, true])("host history: edited input with a reused ID replaces the old turn, pure=%s", pure =>
   withPluginFixture(async f => {
-    const act = async (reason: string, id: string, stale = false) => {
-      f.setStoredHistory([{ type: "compaction", id, status: "running", reason } as Stored,
-        ...(stale ? [{ type: "user", id: "newer" }] : [])])
-      const input: any = { sessionID: f.sid, agent: "build", model: { providerID, id: "gemini-4-neon" },
-        messages: [human("prior", "x".repeat(200_000))], options: {} }
-      await Effect.runPromise(f.regs.find(r => r.name === "compaction")!.fn(input))
-      expect(input.result).toBeUndefined()
-      return input.options
+    if (pure) await f.bridge.setCodeMode(f.sid, false)
+    const send = async (rows: Projected[]) => {
+      const response = await f.lm.doStream(await f.context(rows, durable(rows)))
+      const proc = f.procs.at(-1)!
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text("answer") })
+      ack(proc)
+      expectStop(await readAll(response.stream))
     }
-    const main = await f.primary([initial])
-    const proc = f.procs[0]
-    proc.send({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", description: "Compact" }] })
-    expect((await act("manual", "busy")).acpManualCompact).toBe("busy")
-    expect(proc.promptCalls).toHaveLength(1)
-    proc.send({ sessionUpdate: "usage_update", used: 960000, size: 1048576 })
-    ack(proc)
-    expectStop(await readAll(main.stream))
-    await act("auto", "automatic")
-    await act("manual", "old", true)
-    proc.send({ sessionUpdate: "available_commands_update", availableCommands: [] })
-    proc.send({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }] }, "other")
-    const unsupported = await act("manual", "unsupported")
-    await expect(f.lm.doGenerate({
-      headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": "compaction" },
-      providerOptions: { [providerID]: unsupported }, prompt: lower([human("prior"), human("summary")]),
-    })).rejects.toThrow(/advertising \/compact.*kept/i)
-    expect(proc.promptCalls).toHaveLength(1)
-    proc.send({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }] })
-    const previous = structuredClone([...f.store])
-    const pending = act("manual", "manual")
-    await waitFor(() => proc.promptCalls.length === 2, 500)
-    expect(proc.promptCalls[1]).toMatchObject({ sessionId: proc.promptCalls[0].sessionId, blocks: [text("/compact")] })
-    proc.send({ sessionUpdate: "usage_update", used: 966000, size: 1048576 })
-    proc.promptCalls[1].resolve({ stopReason: "end_turn", usage: { outputTokens: 50 } })
-    const options = await pending
-    expect((await act("manual", "manual")).acpManualCompact).toBe("unavailable")
-    expect(f.bridge.getState(f.sid).contextUsed).toBeUndefined()
-    expect([...f.store]).toEqual(previous)
-    const summary = await f.lm.doStream({
-      headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": "compaction" },
-      // Core may have shrunk the oversized original after the hook.
-      providerOptions: { [providerID]: options }, prompt: lower([human("tail"), human("summary")]),
-    })
-    expect(f.procs).toHaveLength(1)
-    const parts = await readAll(summary.stream)
-    expect(parts.map(p => p.type)).toEqual(["stream-start", "error"])
-    expect(parts.at(-1)).toMatchObject({ error: { isRetryable: false, message: expect.stringMatching(/Antigravity.*compact.*OpenCode.*kept/i) } })
-    const follow = await f.primary([human("after")])
-    proc.send({ sessionUpdate: "usage_update", used: 12500, size: 1048576 })
-    ack(proc)
-    expectStop(await readAll(follow.stream))
-    expect(f.bridge.getState(f.sid)).toMatchObject({ contextUsed: 12500, contextSize: 1048576 })
+    await send([human("same_id", "first value")])
+    await send([human("same_id", "edited value")])
+    const sent = f.procs.flatMap(p => p.promptCalls)
+    expect(sent).toHaveLength(2)
+    expect(sent[1].sessionId).not.toBe(sent[0].sessionId)
+    expect(sent[1].blocks).toEqual([text("edited value")])
+    await send([human("same_id", "edited value")])
+    expect(f.procs.flatMap(p => p.promptCalls)).toHaveLength(2)
   }))
 
-test("external context: a manual command serializes with the next user; only a separate worker supplies the host summary", () =>
+test("host history: a rebuild never clips an impossible history or replaces the last good binding", () =>
   withPluginFixture(async f => {
-    const main = await f.primary([initial])
+    const first = await f.lm.doStream(await f.context([initial], durable([initial])))
+    ack(f.procs[0])
+    await readAll(first.stream)
+    const key = `antigravity-acp:session:${f.sid}`
+    const old = f.store.get(key)
+    const rows = [human("huge", "history ".repeat(550_000)), persistedAnswer, human("now")]
+    const request = await f.lm.doStream(await f.context(rows, durable(rows)))
+    expect(f.procs.flatMap(p => p.promptCalls)).toHaveLength(1)
+    expect(hasStatus(await readAll(request.stream), /compact/)).toBe(true)
+    expect(f.store.get(key)).toEqual(old)
+  }))
+
+test.each(["ok", "wrong", "tool", "abort"])("host history: Korean checkpoint paging is atomic and silent (%s)", mode =>
+  withPluginFixture(async f => {
+    const first = await f.lm.doStream(await f.context([initial], durable([initial])))
+    const proc = f.procs[0]
+    proc.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
+    ack(proc)
+    await readAll(first.stream)
+    const key = `antigravity-acp:session:${f.sid}`
+    const old = structuredClone(f.store.get(key))
+    const tail = "이전 기록입니다. 🧭 ".repeat(4_300)
+    const body = `<conversation-checkpoint>\n<summary>\nSummary\n</summary>\n<recent-context>\n${tail}\n</recent-context>\n</conversation-checkpoint>`
+    const opts = await f.context([human("cp", body)], [{ id: "cp", type: "compaction", reason: "auto",
+      status: "completed", summary: "Summary" } as Stored])
+    const abort = new AbortController()
+    const pending = Promise.resolve(f.lm.doStream({ ...opts, abortSignal: abort.signal }))
+    let reconstructed = ""
+    for (const n of [1, 2]) {
+      await waitFor(() => proc.promptCalls.length === n + 1, 500)
+      const call = proc.promptCalls[n]
+      expect(call.sessionId).not.toBe(proc.promptCalls[0].sessionId)
+      expect(f.store.get(key)).toEqual(old)
+      const payload = (call.blocks[0] as any).text
+      const code = /Footer: ([a-f0-9]{12})/.exec(payload)?.[1]
+      expect(code).toBeDefined()
+      reconstructed += payload.slice(payload.indexOf("<history>\n") + 10, payload.lastIndexOf("\n</history>"))
+      if (n === 2 && mode === "abort") {
+        abort.abort()
+        await expect(pending).rejects.toMatchObject({ name: "AbortError" })
+        expect(f.store.get(key)).toEqual(old)
+        return
+      }
+      if (n === 2 && mode === "tool") proc.send({ sessionUpdate: "tool_call", toolCallId: "fake", name: "execute" })
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text(n === 2 && mode === "wrong" ? "fake" : code!) })
+      ack(proc)
+    }
+    expect(reconstructed).toContain(body)
+    const result = await pending
+    if (mode !== "ok") {
+      expect(hasStatus(await readAll(result.stream), /history/)).toBe(true)
+      expect(f.store.get(key)).toEqual(old)
+      expect(proc.promptCalls).toHaveLength(3)
+      return
+    }
+    expect(f.store.get(key)).toMatchObject({ id: proc.promptCalls[1].sessionId, sync: { interrupted: true } })
+    expect(JSON.stringify(proc.promptCalls[3].blocks)).toContain("Continue only the outstanding")
+    proc.send({ sessionUpdate: "agent_message_chunk", content: text("finished") })
+    ack(proc)
+    const parts = await readAll(result.stream)
+    expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["finished"])
+    expectStop(parts)
+  }))
+
+test.each(["catch-up", "mode switch", "pending warm"])("host history: long %s never pages into the stored conversation", scenario =>
+  withPluginFixture(async f => {
+    const key = `antigravity-acp:session:${f.sid}`
+    if (scenario === "pending warm") {
+      await f.bridge.setCodeMode(f.sid, false)
+      f.store.set(key, { id: "warmed", profile: null, handoff: true,
+        project: createHash("sha256").update(cwd).digest("hex") })
+    } else {
+      const call = await f.lm.doStream(await f.context([initial], durable([initial])))
+      f.procs[0].send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
+      ack(f.procs[0])
+      await readAll(call.stream)
+      if (scenario === "mode switch") await f.bridge.setCodeMode(f.sid, false)
+    }
+    const before = structuredClone(f.store.get(key)) as { id: string }
+    const rows = [initial, persistedAnswer, human("later", "inert history ".repeat(10_000)),
+      { ...persistedAnswer, id: "later-answer" }, human("current")]
+    const pending = f.lm.doStream(await f.context(rows, durable(rows)))
+    if (scenario === "mode switch") await waitFor(() => f.procs.length === 2, 500)
+    const first = scenario === "catch-up" ? 1 : 0
+    const prompts = () => f.procs.at(-1)?.promptCalls.slice(first) ?? []
+    for (let page = 0; page < 2; page++) {
+      await waitFor(() => prompts().length > page, 500)
+      const p = f.procs.at(-1)!
+      const prompt = prompts()[page]
+      expect(prompt.sessionId).not.toBe(before.id)
+      expect(f.store.get(key)).toEqual(before)
+      const body = (prompt.blocks[0] as any).text
+      const code = /Footer: ([a-f0-9]{12})/.exec(body)?.[1]
+      expect(code).toBeDefined()
+      if (!page) expect(body).toContain("previous answer")
+      p.send({ sessionUpdate: "agent_message_chunk", content: text(code!) })
+      ack(p)
+    }
+    const request = await pending
+    expect(prompts()[2].blocks).toEqual([text("current")])
+    expect(f.store.get(key)).toMatchObject({ id: prompts()[2].sessionId })
+    ack(f.procs.at(-1)!)
+    expectStop(await readAll(request.stream))
+  }))
+
+test("host history: a completed automatic checkpoint can replace a parked tool step without replay", () =>
+  withPluginFixture(async f => {
+    const step = await detached(f)
+    const row = human("cp", "<conversation-checkpoint>\n<summary>\nRead succeeded. Finish the answer.\n</summary>\n</conversation-checkpoint>")
+    const opts = await f.context([row], [{ id: "cp", type: "compaction", reason: "auto",
+      status: "completed", summary: "Read succeeded. Finish the answer." } as Stored])
+    const pending = f.lm.doStream(opts)
+    await waitFor(() => step.proc.cancelCalls.length > 0, 500)
+    step.proc.promptCalls[0].resolve({ stopReason: "cancelled" })
+    const stream = await within(Promise.resolve(pending), 500, "checkpoint handoff")
+    expect((await step.relay).isError).toBe(true)
+    expect(f.newSessionCalls).toBe(2)
+    expect(step.proc.promptCalls).toHaveLength(2)
+    const prompt = JSON.stringify(step.proc.promptCalls[1].blocks)
+    expect(prompt).toContain("Read succeeded. Finish the answer.")
+    expect(prompt).not.toMatch(/execute|tool-call|inspect/)
+    ack(step.proc)
+    expectStop(await readAll(stream.stream))
+  }))
+
+test("host history: an unconfirmed dispatch cannot survive a restart as a settled prefix", () =>
+  withPluginFixture(async f => {
+    const key = `antigravity-acp:session:${f.sid}`
+    const main = await f.lm.doStream(await f.context([initial], durable([initial])))
+    expect(f.store.get(key)).toMatchObject({ sync: { interrupted: true } })
+    const proc = f.procs[0]
+    proc.send({ sessionUpdate: "agent_message_chunk", messageId: "point", content: text("partial") })
+    proc.promptCalls[0].resolve({ stopReason: "cancelled" })
+    await readAll(main.stream)
+    const binding = f.store.get(key) as any
+    expect(binding.sync.interrupted).toBe(true)
+    expect(binding.sync.groups.some((g: any) => g.boundary)).toBe(false)
+  }))
+
+test("host history: compaction retains settled tool evidence as data, not executable calls", () =>
+  withPluginFixture(async f => {
+    const input: any = {
+      sessionID: f.sid, agent: "build", model: { providerID, id: "gemini-4-neon" }, options: {},
+      tools: hostTools, system: [text("PRIVATE_SYSTEM")], messages: [
+        initial,
+        { role: "assistant", content: [{ type: "tool-call", id: "call", name: "execute", input: { code: "PRIVATE_ARGS" } }] },
+        { role: "tool", content: [{ type: "tool-result", id: "call", name: "execute",
+          result: { type: "content", value: [text("verified fact"), { type: "file", uri: "PRIVATE_BYTES" }] } }] },
+      ],
+    }
+    await Effect.runPromise(f.regs.find(r => r.name === "compaction")!.fn(input))
+    expect(input.tools).toEqual({})
+    expect(JSON.stringify(input.messages)).toContain("verified fact")
+    expect(JSON.stringify(input.messages)).not.toMatch(/PRIVATE|tool-call|tool-result/)
+  }))
+
+test("host history: unchanged prefixes continue, missed groups catch up, a reverted turn is not replayed", () =>
+  withPluginFixture(async f => {
+    const call = async (rows: Projected[], answer: string) => {
+      const stream = await f.lm.doStream(await f.context(rows, durable(rows)))
+      const p = f.procs.at(-1)!
+      p.send({ sessionUpdate: "agent_message_chunk", messageId: `step-${rows.length}`, content: text(answer) })
+      ack(p)
+      expectStop(await readAll(stream.stream))
+      return p.promptCalls.at(-1)!
+    }
+    const first = await call([initial], "previous answer")
+    const entry = f.store.get(`antigravity-acp:session:${f.sid}`) as any
+    expect(entry.sync.groups).toHaveLength(2)
+    expect(JSON.stringify(entry)).not.toMatch(/previous answer|inspect/)
+    const rows = [initial, persistedAnswer]
+    const second = await call([...rows, human("two", "red")], "discard")
+    expect(second.sessionId).toBe(first.sessionId)
+    expect(second.blocks).toEqual([text("red")])
+    const revised = await call([...rows, human("rev", "green")], "kept")
+    expect(revised.sessionId).not.toBe(first.sessionId)
+    expect(JSON.stringify(revised.blocks)).toMatch(/inspect.*previous answer.*green/)
+    expect(JSON.stringify(revised.blocks)).not.toMatch(/red|discard/)
+    const assistant = (id: string, s: string) => ({ ...persistedAnswer, id, content: [text(s)] })
+    const missed = await call([...rows, human("rev", "green"), assistant("ok", "kept"),
+      human("unseen", "missed input"), assistant("more", "missed reply"), human("now")], "done")
+    expect(missed.sessionId).toBe(revised.sessionId)
+    expect(JSON.stringify(missed.blocks)).toMatch(/missed input.*missed reply.*now/)
+    expect(JSON.stringify(missed.blocks)).not.toContain("previous answer")
+  }))
+
+test.each(["manual", "auto"])("host history: %s checkpoint is authoritative, never a runtime /compact", reason =>
+  withPluginFixture(async f => {
+    const main = await f.lm.doStream(await f.context([initial], durable([initial])))
     const proc = f.procs[0]
     proc.send({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }] })
+    proc.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
     ack(proc)
     expectStop(await readAll(main.stream))
-    f.setStoredHistory([{ type: "compaction", id: "manual", status: "running", reason: "manual" } as Stored])
+    f.setStoredHistory([{ type: "compaction", id: "checkpoint", status: "running", reason } as Stored])
     const input: any = { sessionID: f.sid, agent: "build", model: { providerID, id: "gemini-4-neon" },
       messages: [initial, persistedAnswer], options: {} }
-    const hook = Effect.runPromise(f.regs.find(r => r.name === "compaction")!.fn(input))
-    await waitFor(() => proc.promptCalls.length === 2, 500)
-    const follow = f.primary([human("later")])
-    await tick()
-    expect(proc.promptCalls).toHaveLength(2)
-    proc.promptCalls[1].resolve({ stopReason: "end_turn", usage: { outputTokens: 51 } })
-    await hook
+    await within(Effect.runPromise(f.regs.find(r => r.name === "compaction")!.fn(input)), 500, "host hook")
     expect(input.result).toBeUndefined()
-    expect(input.options.acpManualCompact).toBe("completed")
-    const stream = (await follow).stream
-    expect(proc.promptCalls[2].blocks).toEqual([text("later")])
+    expect(proc.promptCalls).toHaveLength(1)
     const summary = f.lm.doGenerate({
       headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": "compaction" },
       providerOptions: { [providerID]: input.options }, prompt: lower([...input.messages, human("summary")]),
     })
     await waitFor(() => !!f.procs[1]?.promptCalls.length, 500)
-    expect(f.procs[1].promptCalls[0].sessionId).not.toBe(proc.promptCalls[1].sessionId)
+    expect(f.procs[1].promptCalls[0].sessionId).not.toBe(proc.promptCalls[0].sessionId)
     const body = "## Objective\n- Verify project totals."
     f.procs[1].send({ sessionUpdate: "agent_message_chunk", content: text(body) })
     ack(f.procs[1])
     expect((await summary).content).toEqual([text(body)])
+    const checkpoint = human("checkpoint", `<conversation-checkpoint>\n<summary>\n${body}\n</summary>\n<recent-context>\n${"tail ".repeat(5000)}END\n</recent-context>\n</conversation-checkpoint>`)
+    const extra = reason === "auto" ? [] : [human("later")]
+    const raw = [{ id: checkpoint.id, type: "compaction", reason, status: "completed", summary: body }, ...durable(extra)]
+    const follow = await f.lm.doStream(await f.context([checkpoint, ...extra], raw))
+    const newCall = proc.promptCalls[1]
+    expect(newCall.sessionId).not.toBe(proc.promptCalls[0].sessionId)
+    expect(JSON.stringify(newCall.blocks)).toMatch(/Verify project totals.*END/)
+    expect(JSON.stringify(newCall.blocks)).not.toMatch(/\/compact|previous answer/)
+    if (extra.length) expect(newCall.blocks.at(-1)).toEqual(text("later"))
     ack(proc)
-    expectStop(await readAll(stream))
+    expectStop(await readAll(follow.stream))
   }))
 
 test.each(["Code Mode", "Pure ACP"].flatMap(mode =>

@@ -22,7 +22,7 @@ import { AcpRpc, type AcpMode, type AcpSessionState } from "./rpc.js"
 
 const ACP_PROVIDER_ID = "antigravity-acp"
 const CHECK_DELAYS_MS = [1000, 3000, 6000, 10_000, 20_000, 40_000, 60_000]
-const RESET_DETAIL = "The next prompt starts a fresh native ACP session with up to 16k characters of recent text and current supported attachments. OpenCode history stays intact. Reattach old media and recreate tool results as needed."
+const RESET_DETAIL = "The next prompt starts a fresh ACP session from OpenCode history and current supported attachments. Reattach old media if needed. Run /compact first for long histories."
 const RESET_HELP = `Use /agy-reset after the turn finishes, or stop it first. ${RESET_DETAIL}`
 
 function activity(state?: AcpSessionState) {

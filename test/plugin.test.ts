@@ -279,6 +279,11 @@ describe("resolveAgyBinary & missing binary handling", () => {
 })
 
 describe("buildAgySpawnOptions", () => {
+  test("host history: agy's child-only maximum threshold does not change the host environment", () => {
+    const before = process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE
+    expect(buildAgySpawnOptions({ cwd: directory }, "darwin").env?.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("100%")
+    expect(process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe(before)
+  })
   test("hides the Windows console window and keeps stdio piped", () => {
     const opts = buildAgySpawnOptions({ cwd: directory }, "win32")
     expect(opts.windowsHide).toBe(true)

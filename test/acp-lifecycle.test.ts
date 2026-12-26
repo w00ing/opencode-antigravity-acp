@@ -423,7 +423,7 @@ test("auxiliary: compaction sees the full long transcript or fails before dispat
   withWorker(async f => {
     const lm = f.bridge.createLanguageModel("gemini-4-neon")
     const opts = auxiliary("compaction", "Summarize this transcript")
-    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "OBJECTIVE " + "x".repeat(100_000) + " LAST" }] })
+    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "OBJECTIVE " + "x".repeat(80_000) + " LAST" }] })
     const { stream } = await lm.doStream(opts)
     expect(f.procs).toHaveLength(1)
     const wire = f.procs[0]
@@ -432,11 +432,64 @@ test("auxiliary: compaction sees the full long transcript or fails before dispat
       .toMatch(/OBJECTIVE [x]+ LAST[\s\S]*Summarize this transcript$/)
     wire.replyPrompt()
     expect((await readAll(stream)).map(p => p.type)).toEqual(["stream-start", "error"])
-    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "x".repeat(140_000) }] })
+    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "x".repeat(4_300_000) }] })
     const tooLong = await lm.doStream(opts)
     expect(f.procs).toHaveLength(1)
     expect((await readAll(tooLong.stream)).at(-1)?.type).toBe("error")
     await expect(lm.doGenerate(opts)).rejects.toMatchObject({ isRetryable: false })
+    expect(f.procs).toHaveLength(1)
+  }))
+
+test("host history: a Unicode summary over the byte budget fails explicitly before spawning", () =>
+  withWorker(async f => {
+    const opts = auxiliary("compaction", "Summarize")
+    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "한".repeat(4_100_000) }] })
+    await expect(f.bridge.createLanguageModel("gemini-4-neon").doGenerate(opts))
+      .rejects.toThrow(/exceeds the safe Antigravity summary limit.*kept the transcript/)
+    expect(f.procs).toHaveLength(0)
+  }))
+
+test("host history: oversized summaries require every page receipt; no partial success", () =>
+  withWorker(async f => {
+    const opts = auxiliary("compaction", "Fill the summary template.")
+    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "MIDDLE ".repeat(41_000) }] })
+    const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(opts)
+    expect(f.procs).toHaveLength(1)
+    const wire = f.procs[0]
+    await wire.waitFor(m => m.method === "session/prompt")
+    expect(wire.prompts[0].params.prompt[0].text).toContain("Footer:")
+    wire.update(text("## Objective\n- This is not a page receipt."))
+    wire.replyPrompt()
+    expect((await readAll(stream)).map(p => p.type)).toEqual(["stream-start", "error"])
+    expect(wire.prompts).toHaveLength(1)
+  }))
+
+test("host history: aggregate paid page usage but never expose receipts as a summary", () =>
+  withWorker(async f => {
+    const opts = auxiliary("compaction", "Fill the summary template.")
+    const original = "START " + "✈ tide\n".repeat(26_000) + " END"
+    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: original }] })
+    const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(opts)
+    const wire = f.procs[0]
+    let received = ""
+    for (let i = 0; i < 4; i++) {
+      await eventually(() => wire.prompts.length === i + 1, "summary page")
+      const payload = wire.prompts[i].params.prompt[0].text as string
+      if (i < 3) {
+        const code = /Footer: ([a-f0-9]{12})/.exec(payload)?.[1]
+        expect(code).toBeDefined()
+        received += payload.split("<history>\n")[1].split("\n</history>")[0]
+        wire.update(text(code!))
+      } else {
+        expect(payload).toContain("Fill the summary template.")
+        wire.update(text("## Objective\n- Preserve facts."))
+      }
+      wire.replyPrompt(i, { stopReason: "end_turn", usage: { inputTokens: 500, outputTokens: 8 } })
+    }
+    const parts = await readAll(stream)
+    expect(received.includes(original)).toBe(true)
+    expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["## Objective\n- Preserve facts."])
+    expect(parts.at(-1)).toMatchObject({ usage: { inputTokens: { total: 2_000 }, outputTokens: { total: 32 } } })
     expect(f.procs).toHaveLength(1)
   }))
 
@@ -865,6 +918,31 @@ test("harness: an agy form reaches only a registered, step-enabled host question
     })
   }
 })
+test("host history: one model step counts the measured window, not every repeated cached prefix", () =>
+  withWorker(async f => {
+    const { wire, stream } = await startWorkerTurn(f)
+    for (const used of [12_000, 17_000, 22_000]) wire.update({ sessionUpdate: "usage_update", used, size: 1048576 })
+    wire.replyPrompt(0, { stopReason: "end_turn", usage: {
+      inputTokens: 25_700, cachedReadTokens: 25_000, outputTokens: 300, thoughtTokens: 90, totalTokens: 51_000,
+    } })
+    const last = (await readAll(stream)).at(-1)
+    expect(last).toMatchObject({ usage: {
+      inputTokens: { total: 21_700 }, outputTokens: { total: 300 },
+      raw: { acpContextUsed: 22_000, acpAggregateInput: 50_700, acpAggregateCacheRead: 25_000 },
+    } })
+    if (last?.type !== "finish") throw new Error("Missing finish")
+    // Core 2.6.7 maps the breakdown, not inputTokens.total, into the
+    // SessionUsage.tokens stored on the assistant. No prompt => no anchor.
+    const { inputTokens: input, outputTokens: output } = last.usage
+    const prompt = (input.noCache ?? 0) + (input.cacheRead ?? 0) + (input.cacheWrite ?? 0)
+    const reasoning = output.reasoning ?? 0
+    const visible = Math.max(0, (output.total ?? 0) - reasoning)
+    const measured = prompt > 0 ? prompt + visible + reasoning : 0
+    expect(measured).toBe(22_000)
+    expect(input).toMatchObject({ noCache: 21_700, cacheRead: 0, cacheWrite: 0 })
+    expect(measured + 12 >= 22_010).toBe(true)
+  }))
+
 test("usage: agy reports uncached input separately when its total also includes cache reads", () =>
   withWorker(async f => {
     const { wire, stream } = await startWorkerTurn(f)

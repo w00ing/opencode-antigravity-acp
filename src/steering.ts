@@ -2,6 +2,7 @@ import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/
 import type { SessionRequestMessage } from "@opencode/plugin/effect/session"
 import { createHash } from "node:crypto"
 import { guidanceNotices, type GuidanceNotice } from "./harness-persona.js"
+import { Projection, type Frame } from "./history-sync.js"
 import {
   ACP_PROVIDER_ID,
   hasAcpMarker,
@@ -13,6 +14,10 @@ import {
 type RawMessage = {
   readonly id: string
   readonly type: string
+  readonly text?: string
+  readonly status?: string
+  readonly reason?: string
+  readonly summary?: string
   readonly sessionID?: string
   readonly description?: string
   readonly metadata?: Record<string, unknown>
@@ -42,6 +47,8 @@ const SENT_LIMIT = 4096
 
 interface Request {
   number: number
+  frame?: Frame
+  revisions?: Map<string, string>
   projected: Map<string, "text" | "parts" | false>
   candidates: Set<string>
   pending: Set<string>
@@ -60,6 +67,7 @@ interface Session {
   current?: Request
   output?: { lost: boolean }
   sent: Set<string>
+  revisions?: Map<string, string>
   refused: Set<string>
   carry: Set<string>
 }
@@ -78,6 +86,7 @@ interface Admission {
 
 type Delivery = {
   request: number
+  frame?: Frame
   stale: boolean
   steered: boolean
   unverified: boolean
@@ -240,7 +249,7 @@ function resultStart(text: string, shell: boolean, raw: RawMessage) {
 }
 
 // The scoped raw row proves the type and identity only. Parse the *projected*
-// notice, discard the host's command/description, and retain no report text.
+// notice and discard the host's command/description. Only hashes persist.
 function backgroundResult(sessionID: string, raw: RawMessage, row: Extract<SessionRequestMessage, { role: "user" }>) {
   const meta = raw.metadata
   const part = row.content[0]
@@ -418,7 +427,7 @@ export class Steering {
     this.sessions.delete(sessionID)
     this.sessions.set(sessionID, session)
     bound(this.sessions, SESSION_LIMIT)
-    return { request: session.current.number, verify: candidates.size > 0 }
+    return { request: session.current.number, verify: candidates.size > 0 || messages.some(m => m.role === "tool") }
   }
 
   leave(sessionID: string, messages: readonly SessionRequestMessage[]) {
@@ -450,11 +459,17 @@ export class Steering {
         // later step that appeared only while the context read was in flight.
         if (owner.projected.has(m.id)) rawBoundary = lastAssistant
         const local = m.sessionID === undefined || m.sessionID === sessionID
-        const eligible = local && (m.type === "user" || m.type === "synthetic")
+        const eligible = local && (m.type === "user" || m.type === "synthetic" ||
+          (m.type === "compaction" && m.status === "completed" && typeof m.summary === "string" && m.summary.trim()))
         stored.set(m.id, eligible && !stored.has(m.id) ? i : -1)
       }
     }
     const ids: string[] = []
+    // Older SDKs can expose only delivery IDs. Never infer a rewind from
+    // that partial view. Core 2.6.7 supplies the durable text and checkpoints.
+    const projection = raw?.some(r => ((r.type === "user" || r.type === "synthetic") && typeof r.text === "string") ||
+      (r.type === "compaction" && r.status === "completed")) ? new Projection() : undefined
+    let automatic: string | undefined
     let kept = 0
     for (const m of messages) {
       if (m.role === "system") continue
@@ -465,26 +480,50 @@ export class Steering {
         if (index === undefined || index < 0) continue
         stored.delete(id)
         const source = raw?.[index]
+        if (source?.type === "compaction") {
+          const part = m.content[0]
+          if (part?.type !== "text" || m.content.length !== 1 ||
+              !part.text.startsWith("<conversation-checkpoint>") || !part.text.endsWith("</conversation-checkpoint>") ||
+              !part.text.includes(`<summary>\n${source.summary}\n</summary>`)) continue
+          projection?.input(id, "Checkpoint", part.text)
+          if (source.reason === "auto" && index > lastAssistant && !session.sent.has(id)) automatic = id
+          continue
+        }
+        if (source?.type === "user") projection?.input(id, "User",
+          m.content.flatMap(part => part.type === "text" ? [part.text] : []).join(""),
+          m.content.flatMap(part => part.type === "media" ? [part.media] : []))
         // Reports before even an unprojected, already stored assistant are
         // history, unless we explicitly owe this superseded setup's result.
         const boundary = source?.type === "synthetic" ? lastAssistant : rawBoundary
         const live = session.carry.has(id) || (owner.candidates.has(id) && index > boundary)
-        if (live && session.sent.has(id)) continue
         if (source?.type === "synthetic") {
-          if (!live || owner.projected.get(id) !== "text") continue
+          if (owner.projected.get(id) !== "text") continue
           const text = backgroundResult(sessionID, source, m)
           if (!text) continue
+          projection?.input(id, "Background", text)
+          if (!live || session.sent.has(id)) continue
           ids.push(id)
           owner.slots.push({ role: "user", id, live, parts: 1, resemblesMedia: false, resultDigest: resultDigest(text) })
           messages[kept++] = { role: "user", id, content: [{ type: "text", text }] }
           continue
         }
+        // A genuine edit can retain the original durable message ID. Only
+        // release the duplicate fence for a changed, corroborated human row.
+        if (live && source?.type === "user" && typeof source.text === "string" &&
+            m.content.length === 1 && m.content[0].type === "text" && m.content[0].text === source.text) {
+          const hash = resultDigest(source.text)
+          const prior = session.revisions?.get(id)
+          if (prior && prior !== hash) session.sent.delete(id)
+          ;(owner.revisions ??= new Map()).set(id, hash)
+        }
+        if (live && session.sent.has(id)) continue
         if (live) {
           ids.push(id)
           owner.userIds.push(id)
         }
         owner.slots.push({ role: "user", id, live, parts: m.content.length, resemblesMedia: mediaEnvelope(m.content) })
       } else if (m.role === "tool") {
+        projection?.response(m)
         const media: ToolMedia[] = []
         for (const [result, p] of m.content.entries()) {
           if (p.type !== "tool-result" || p.result?.type !== "content") continue
@@ -494,11 +533,22 @@ export class Steering {
         }
         owner.slots.push({ role: "tool", media, results: resultIds(m.content) })
       } else {
+        projection?.response(m)
         owner.slots.push({ role: "assistant", results: resultIds(m.content) })
       }
       messages[kept++] = m
     }
     messages.length = kept
+    // Core may compact *after* admitting the user's input, leaving just
+    // the checkpoint as the whole next prompt. Never promote a manual
+    // control, a failed summary or a user-written lookalike into a turn.
+    if (automatic && !ids.length && projection?.groups.at(-1)?.checkpoint) {
+      const text = "Continue only the outstanding request in the OpenCode checkpoint. Do not repeat completed work."
+      owner.slots.push({ role: "user", id: automatic, live: true, parts: 1, resemblesMedia: false, resultDigest: resultDigest(text) })
+      messages.push({ role: "user", id: automatic, content: [{ type: "text", text }] })
+      ids.push(automatic)
+    }
+    owner.frame = projection?.frame(ids, !!automatic && ids.includes(automatic))
     const step = currentToolStep(messages)
     const rows: ToolStep["rows"][number][] = []
     const toolErrors = new Set<string>()
@@ -559,8 +609,11 @@ export class Steering {
     // releases its matching results before yielding to the next admission.
     if (!owner.started && owner.pending.size) owner.steered = true
     owner.started = true
+    const frame = owner.frame
+    if (!owner.ids?.length) owner.frame = undefined
     return {
       request, stale: false, steered: owner.steered, unverified: false, ...verified,
+      frame,
       toolErrorIds: new Set(owner.toolStep?.errorIds ?? []),
       ...(owner.harnessContext !== undefined ? { harnessContext: owner.harnessContext } : {}),
     }
@@ -600,12 +653,16 @@ export class Steering {
   sent(sessionID: string, ids: readonly string[]): void {
     const session = this.sessions.get(sessionID)
     if (!session) return
+    if (session.current?.started) session.current.frame = undefined
     for (const id of ids) {
+      const hash = session.current?.revisions?.get(id)
+      if (hash) (session.revisions ??= new Map()).set(id, hash)
       session.sent.add(id)
       session.refused.delete(id)
       session.carry.delete(id)
     }
     bound(session.sent, SENT_LIMIT)
+    if (session.revisions) bound(session.revisions, SENT_LIMIT)
   }
 
   /** A queue may predate the first model call. Keep only bounded IDs and

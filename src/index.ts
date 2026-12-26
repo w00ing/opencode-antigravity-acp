@@ -4,7 +4,7 @@ import { Effect, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
 import {
   ACP_PROVIDER_ID,
-  auxiliaryLimits,
+  historyOversize,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
@@ -12,6 +12,7 @@ import { harnessPersona } from "./harness-persona.js"
 import { AcpRpc } from "./rpc.js"
 import type { HarnessContext } from "./steering.js"
 import { SessionBridgeManager } from "./session-bridge.js"
+import { HOST_WINDOW, toolEvidence } from "./history-sync.js"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => ({
@@ -40,10 +41,8 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
     status: "active",
     enabled: true,
     limit: {
-      // OpenCode v2.6.7: unknown host input window = no estimate-based
-      // pre-step or background compaction. agy owns its separate window.
-      // Never substitute its occupancy for a limit on OpenCode's transcript.
-      context: 0,
+      // Core applies explicit per-model config after external plugins.
+      ...HOST_WINDOW,
       output: 65536,
     },
   }))
@@ -200,31 +199,26 @@ export default Plugin.define({
         })
       yield* ctx.session.hook("compaction", input =>
         Effect.gen(function* () {
+          if (input.model.providerID === ACP_PROVIDER_ID) {
+            // Preserve completed host results for the tool-less worker.
+            // Do not expose executable arguments or attached media.
+            input.messages = input.messages.map(m => m.role === "tool" ? {
+              role: "assistant" as const, id: m.id,
+              content: toolEvidence(m).map(text => ({ type: "text" as const, text })),
+            } : m)
+          }
           yield* auxiliaryInput(input)
           if (input.model.providerID !== ACP_PROVIDER_ID || input.result) return
           // Core can flatten/drop old exchanges *after* the hook, before
           // appending its template. Do not summarize a silently shortened tail.
-          let length = 0
+          let length = 0, bytes = 0
           for (const message of input.messages) for (const part of message.content) {
-            if (part.type === "text") length += part.text.length
+            if (part.type === "text") {
+              length += part.text.length
+              bytes += Buffer.byteLength(part.text)
+            }
           }
-          if (length > auxiliaryLimits.compaction) input.options.acpSummaryOversize = true
-          if (!ctx.session.context) return
-          // The hook itself has no reason. Only Core's durable running
-          // manual control can authorize a command on a real conversation.
-          const rows = yield* Effect.suspend(() => ctx.session.context({ sessionID: input.sessionID })).pipe(
-            Effect.catchCause(() => Effect.succeed(undefined)),
-          )
-          const control = rows?.at(-1)
-          if (control?.type !== "compaction" || control.status !== "running" || control.reason !== "manual" ||
-              ("sessionID" in control && control.sessionID !== undefined && control.sessionID !== input.sessionID)) return
-          const last = rows?.findLast(row => row.type === "assistant")
-          if (last?.type === "assistant" && last.model?.providerID !== ACP_PROVIDER_ID) {
-            input.options.acpManualCompact = "unavailable"
-            return
-          }
-          input.options.acpManualCompact = yield* Effect.promise(signal =>
-            bridge.compactForHost(input.sessionID, control.id, input.model.id, input.agent, signal))
+          if (historyOversize(length, bytes)) input.options.acpSummaryOversize = true
         }))
       yield* ctx.session.hook("generate", auxiliaryInput)
       yield* ctx.session.hook("title", auxiliaryInput)
