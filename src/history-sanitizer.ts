@@ -255,14 +255,14 @@ function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
   }
 }
 
-function hasAcpMarker(msg: LanguageModelV3Prompt[number]): boolean {
-  if (msg.role !== "assistant") return false
+export function hasAcpMarker(msg: LanguageModelV3Prompt[number]): boolean {
+  if (msg.role !== "assistant" || isLocalStatusMessage(msg)) return false
   const msgOpts = (msg as any).providerOptions
   if (msgOpts && ACP_PROVIDER_ID in msgOpts) return true
   const msgMeta = (msg as any).providerMetadata
   if (msgMeta && ACP_PROVIDER_ID in msgMeta) return true
   return (msg.content as any[]).some((part) => {
-    if (!part || typeof part !== "object") return false
+    if (!part || typeof part !== "object" || isLocalStatusPart(part)) return false
     const partOpts = (part as any).providerOptions
     if (partOpts && ACP_PROVIDER_ID in partOpts) return true
     const partMeta = (part as any).providerMetadata
@@ -502,10 +502,20 @@ export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpCont
 export function hasNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolean {
   for (const msg of prompt) {
     if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue
-    if (msg.content.length === 0) continue
+    if (msg.content.length === 0 || isLocalStatusMessage(msg)) continue
     if (!hasAcpMarker(msg)) return true
   }
   return false
+}
+
+export function isLocalStatusPart(holder: unknown): boolean {
+  if (!holder || typeof holder !== "object") return false
+  const { providerMetadata, providerOptions } = holder as {
+    providerMetadata?: Record<string, { localStatus?: unknown }>
+    providerOptions?: Record<string, { localStatus?: unknown }>
+  }
+  return providerMetadata?.[ACP_PROVIDER_ID]?.localStatus === true ||
+    providerOptions?.[ACP_PROVIDER_ID]?.localStatus === true
 }
 
 /**
@@ -515,22 +525,20 @@ export function hasNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolea
  * turns nor foreign model turns and must be skipped when scanning history.
  */
 export function isLocalStatusMessage(msg: LanguageModelV3Prompt[number]): boolean {
-  const check = (holder: any): boolean => {
-    if (!holder || typeof holder !== "object") return false
-    const meta = holder.providerMetadata?.[ACP_PROVIDER_ID] ?? holder.providerOptions?.[ACP_PROVIDER_ID]
-    return !!meta && typeof meta === "object" && (meta as any).localStatus === true
-  }
-  if (check(msg)) return true
-  if (check((msg as any).providerOptions)) return true
-  if (check((msg as any).providerMetadata)) return true
-  const content = (msg as any).content
-  if (Array.isArray(content)) {
-    for (const part of content) {
-      if (!part || typeof part !== "object") continue
-      if (check(part)) return true
+  if (msg.role !== "assistant") return false
+  if (isLocalStatusPart(msg)) return true
+  if (isLocalStatusPart((msg as any).providerOptions)) return true
+  if (isLocalStatusPart((msg as any).providerMetadata)) return true
+  if (!Array.isArray(msg.content)) return false
+  let hasStatus = false
+  for (const part of msg.content) {
+    if (isLocalStatusPart(part)) {
+      hasStatus = true
+    } else if (part?.type === "text" && typeof part.text === "string" && part.text.trim()) {
+      return false
     }
   }
-  return false
+  return hasStatus
 }
 
 /**
@@ -574,13 +582,14 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
   const chunks: string[] = []
   for (const part of msg.content) {
     if (!part || typeof part !== "object") continue
+    if (msg.role === "assistant" && isLocalStatusPart(part)) continue
     if (part.type === "text" && typeof (part as any).text === "string" && (part as any).text.trim()) {
       chunks.push((part as any).text.trim())
     }
     // Deliberately dropped: file, image, tool-call, tool-result, reasoning,
     // and any other non-text parts (no tool/reasoning replay, no attachments).
   }
-  return chunks.join("\n").trim()
+  return stripUnsafeInternalLines(chunks.join("\n"))
 }
 
 /**

@@ -21,7 +21,19 @@ import {
 import { AcpRpc, type AcpMode, type AcpSessionState } from "./rpc.js"
 
 const ACP_PROVIDER_ID = "antigravity-acp"
-const ERROR_BACKOFF_MS = 10_000
+const CHECK_DELAYS_MS = [1000, 3000, 6000, 10_000, 20_000, 40_000, 60_000]
+const RESET_DETAIL = "The next prompt starts a fresh native ACP session with up to 16k characters of recent text and current supported attachments. OpenCode history stays intact. Reattach old media and recreate tool results as needed."
+const RESET_HELP = `Use /agy-reset after the turn finishes, or stop it first. ${RESET_DETAIL}`
+
+function activity(state?: AcpSessionState) {
+  if (state?.phase === "preparing") return "Preparing"
+  if (state?.phase === "waiting") {
+    if (state.waitMs == null) return "Waiting"
+    return `${state.waitMs >= 20_000 ? "Slow start" : "Waiting"} · ${Math.floor(state.waitMs / 1000)}s+`
+  }
+  if (state?.phase === "started" || state?.busy) return "Running"
+  if (state?.starting) return "Starting…"
+}
 
 const MODE_LABELS: Record<AcpMode, string> = {
   auto: "Auto",
@@ -35,7 +47,7 @@ const MODE_OPTIONS: ReadonlyArray<{
   readonly label: string
   readonly detail: string
 }> = [
-  { id: "auto", label: "Auto", detail: "Approves edits and shell commands automatically." },
+  { id: "auto", label: "Auto", detail: "AGY may still ask for permission in Auto mode." },
   {
     id: "accept-edits",
     label: "Accept edits",
@@ -323,6 +335,12 @@ interface RpcCallOptions {
 }
 
 interface AcpRpcClient {
+  events?: {
+    on(name: "stateChanged", handler: (event: {
+      location?: { directory?: string }
+      data?: { sessionID?: string }
+    }) => void): () => void
+  }
   getState(input: { readonly sessionID: string }, options?: RpcCallOptions): Promise<AcpSessionState>
   setMode(
     input: { readonly sessionID: string; readonly mode: AcpMode },
@@ -349,19 +367,26 @@ export default Plugin.define({
 
     const getRpc = () => ctx.client.rpc(AcpRpc) as unknown as AcpRpcClient
     const signals = new Map<string, [Accessor<AcpSessionState | undefined>, Setter<AcpSessionState | undefined>]>()
-    const loaded = new Set<string>()
-    const inFlight = new Set<string>()
-    const failedAt = new Map<string, number>()
-    const warmedSessions = new Set<string>()
-    const startingPollTimers = new Map<string, ReturnType<typeof setTimeout>>()
-    const startingPollAttempts = new Map<string, number>()
+    interface Watch {
+      directory: string
+      client: typeof ctx.client
+      running: boolean
+      refs: number
+      dirty: boolean
+      reading: boolean
+      attempt: number
+      thresholdChecked: boolean
+      lastRead: number
+      controller: AbortController
+      timer?: ReturnType<typeof setTimeout>
+      off?: () => void
+    }
+    const watches = new Map<string, Watch>()
     // Per-session request ordering: every state-changing RPC captures a
     // generation at issue time; only the newest generation may install state.
-    // This stops an older getState arriving after a newer warm/setMode from
-    // overwriting Starting/Connected with stale Standby.
+    // A late response cannot overwrite a newer change or a reconnected visit.
     const requestGen = new Map<string, number>()
     const appliedGen = new Map<string, number>()
-    const fetchStatePromises = new Map<string, Promise<void>>()
 
     const nextGen = (sessionID: string): number => {
       const g = (requestGen.get(sessionID) ?? 0) + 1
@@ -383,137 +408,119 @@ export default Plugin.define({
       signal: ctx.signal,
     })
 
-    const updateSessionState = (sessionID: string, next: AcpSessionState, gen?: number) => {
-      if (gen !== undefined) {
-        const applied = appliedGen.get(sessionID) ?? 0
-        if (gen < applied) return
-        appliedGen.set(sessionID, gen)
-      } else {
-        appliedGen.set(sessionID, requestGen.get(sessionID) ?? 0)
-      }
-      const [readState, setState] = getSessionSignal(sessionID)
-      const prev = untrack(readState)
-      loaded.add(sessionID)
-      failedAt.delete(sessionID)
+    const updateSessionState = (sessionID: string, next: AcpSessionState, gen: number) => {
+      const watch = watches.get(sessionID)
+      if (!watch || ctx.signal.aborted || next.sessionID !== sessionID || gen < (appliedGen.get(sessionID) ?? 0)) return
+      appliedGen.set(sessionID, gen)
+      const [, setState] = getSessionSignal(sessionID)
       setState(next)
-      if (prev?.starting && !next.starting && !next.connected) {
-        // A previously-starting session settled without connecting (warm failed
-        // quietly or the proc died on arrival): clear the warm marker so a
-        // later selection retries instead of pinning the miss forever.
-        warmedSessions.delete(sessionID)
-      }
-      if (!next.starting) startingPollAttempts.delete(sessionID)
-      // Keep polling while the session is still starting so the pill animates
-      // Standby -> Starting... -> Connected even for slow cold spawns.
-      if (next.starting && !ctx.signal.aborted) {
-        // Directory is best-effort here; the poll's force-fetch works without it.
-        untrack(() => scheduleStartingPoll(sessionID, undefined))
-      }
     }
 
-    const fetchState = (
-      sessionID: string,
-      directory?: string,
-      force = false,
-    ): Promise<void> => {
-      if (!sessionID || ctx.signal.aborted) return Promise.resolve()
-      if (!force) {
-        if (loaded.has(sessionID) || inFlight.has(sessionID)) return Promise.resolve()
-        const lastFail = failedAt.get(sessionID)
-        if (lastFail !== undefined && Date.now() - lastFail < ERROR_BACKOFF_MS)
-          return Promise.resolve()
-      }
+    // At most one snapshot in flight and one trailing read for invalidations
+    // received during it. No periodic requests for an idle, connected session.
+    const fetchState = (sessionID: string, directory?: string) => {
+      const watch = watches.get(sessionID)
+      if (!watch || watch.directory !== directory || ctx.signal.aborted || watch.dirty) return
+      watch.attempt = 0
+      watch.thresholdChecked = false
+      watch.dirty = true
+      clearTimeout(watch.timer)
+      if (!watch.reading) queueMicrotask(() => read(sessionID, watch))
+    }
+
+    const read = async (sessionID: string, watch: Watch) => {
+      if (watches.get(sessionID) !== watch || ctx.signal.aborted) return
+      watch.dirty = false
+      watch.reading = true
+      watch.timer = undefined
+      watch.lastRead = performance.now()
       const gen = nextGen(sessionID)
-      inFlight.add(sessionID)
-      const p: Promise<void> = getRpc()
-        .getState({ sessionID }, buildOpts(directory))
-        .then((next: AcpSessionState) => {
-          if (ctx.signal.aborted) return
-          updateSessionState(sessionID, next, gen)
+      try {
+        const next = await getRpc().getState({ sessionID }, {
+          location: { directory: watch.directory },
+          signal: watch.controller.signal,
         })
-        .catch(() => {
-          failedAt.set(sessionID, Date.now())
-        })
-        .finally(() => {
-          inFlight.delete(sessionID)
-        })
-      fetchStatePromises.set(sessionID, p)
-      void p.finally(() => {
-        if (fetchStatePromises.get(sessionID) === p) fetchStatePromises.delete(sessionID)
-      })
-      return p
-    }
-
-    const scheduleInitialFetch = (sessionID: string, directory?: string) => {
-      if (!sessionID || loaded.has(sessionID) || inFlight.has(sessionID)) return
-      const lastFail = failedAt.get(sessionID)
-      if (lastFail !== undefined && Date.now() - lastFail < ERROR_BACKOFF_MS) return
-      queueMicrotask(() => {
-        untrack(() => fetchState(sessionID, directory, false))
-      })
-    }
-
-    // Pre-warm `agy acp` the moment an Antigravity model is selected so the
-    // first turn doesn't pay a cold spawn. Server-side deduplicated; quiet on failure.
-    // Poll scheduling happens from the warm result, not the (necessarily stale)
-    // synchronous state read in show().
-    const warmAcpSession = (sessionID: string, directory?: string) => {
-      if (!sessionID || ctx.signal.aborted) return
-      if (warmedSessions.has(sessionID)) {
-        // An evicted/disconnected session may re-warm when reselected: a stale
-        // warm marker must not pin the miss forever.
-        const cur = untrack(() => getSessionSignal(sessionID)[0]())
-        if (cur?.connected || cur?.starting) return
-        warmedSessions.delete(sessionID)
+        if (!watch.dirty && watches.get(sessionID) === watch) updateSessionState(sessionID, next, gen)
+      } catch {
+        if (watches.get(sessionID) === watch && gen >= (appliedGen.get(sessionID) ?? 0)) {
+          getSessionSignal(sessionID)[1](undefined)
+        }
+      } finally {
+        watch.reading = false
+        if (watches.get(sessionID) !== watch || ctx.signal.aborted) return
+        const state = untrack(getSessionSignal(sessionID)[0])
+        if (watch.dirty) watch.timer = setTimeout(() => read(sessionID, watch), 100)
+        else if ((!state || watch.running || activity(state)) && watch.attempt < CHECK_DELAYS_MS.length) {
+          // A missed event gets a finite recovery window. The threshold check
+          // uses one of those reads; only a server snapshot can confirm a slow start.
+          let delay = CHECK_DELAYS_MS[watch.attempt++]
+          if (!watch.thresholdChecked && state?.phase === "waiting" && state.waitMs != null && state.waitMs < 20_000) {
+            const remaining = 20_000 - state.waitMs
+            if (remaining <= delay) {
+              delay = Math.max(250, remaining)
+              watch.thresholdChecked = true
+            }
+          }
+          watch.timer = setTimeout(() => read(sessionID, watch), delay)
+        }
       }
-      warmedSessions.add(sessionID)
-      const gen = nextGen(sessionID)
-      void getRpc()
-        .warmSession({ sessionID }, buildOpts(directory))
-        .then((next: AcpSessionState) => {
-          if (ctx.signal.aborted) return
-          if (!next.starting && !next.connected) {
-            // Quiet no-op (circuit open / disposed): allow a later retry.
-            warmedSessions.delete(sessionID)
-          }
-          updateSessionState(sessionID, next, gen)
-        })
-        .catch(() => {
-          warmedSessions.delete(sessionID)
-        })
     }
 
-    // While a session reports starting, re-fetch with backoff until it settles
-    // to Connected/Error (or the plugin unloads). Attempts reset on settle.
-    const scheduleStartingPoll = (sessionID: string, directory?: string) => {
-      if (!sessionID || ctx.signal.aborted || startingPollTimers.has(sessionID)) return
-      const attempts = startingPollAttempts.get(sessionID) ?? 0
-      startingPollAttempts.set(sessionID, attempts + 1)
-      const delay = Math.min(1500 * Math.pow(2, attempts), 12000)
-      startingPollTimers.set(
-        sessionID,
-        setTimeout(() => {
-          startingPollTimers.delete(sessionID)
-          if (ctx.signal.aborted) return
-          const cur = untrack(() => getSessionSignal(sessionID)[0]())
-          if (!cur?.starting) {
-            startingPollAttempts.delete(sessionID)
-            return
-          }
-          // Wait for the current fetchState promise to settle before
-          // scheduling the next poll so polls never overlap or reorder.
-          const run = () => fetchState(sessionID, directory, true)
-          const inFlightPoll = fetchStatePromises.get(sessionID)
-          const after: Promise<void> = inFlightPoll
-            ? inFlightPoll.then(run, run)
-            : run()
-          void after.finally(() => {
-            if (ctx.signal.aborted) return
-            const latest = untrack(() => getSessionSignal(sessionID)[0]())
-            if (latest?.starting) untrack(() => scheduleStartingPoll(sessionID, directory))
+    function release(sessionID: string, watch: Watch) {
+      if (watches.get(sessionID) !== watch) return
+      watches.delete(sessionID)
+      watch.controller.abort()
+      clearTimeout(watch.timer)
+      watch.off?.()
+      appliedGen.set(sessionID, nextGen(sessionID))
+      getSessionSignal(sessionID)[1](undefined)
+    }
+
+    function observe(session: ComposerPillMenuProps["session"]) {
+      const { id: sessionID, directory } = session
+      const client = ctx.client
+      const status = session.server?.data?.session?.status?.(sessionID)
+      const running = status === "running"
+      let watch = watches.get(sessionID)
+      if (!watch || watch.directory !== directory || watch.client !== client) {
+        if (watch) release(sessionID, watch)
+        watch = {
+          directory, client, running, refs: 0, reading: false, dirty: false,
+          attempt: 0, thresholdChecked: false, lastRead: performance.now(), controller: new AbortController(),
+        }
+        watches.set(sessionID, watch)
+        const rpc = getRpc()
+        const refresh = () => {
+          if (watches.get(sessionID) === watch) fetchState(sessionID, directory)
+        }
+        try {
+          watch.off = rpc.events?.on?.("stateChanged", (event) => {
+            if (event?.location?.directory === directory && event.data?.sessionID === sessionID) refresh()
           })
-        }, delay),
-      )
+        } catch {
+          // Older clients still refresh on host execution edges and menu open.
+        }
+        void rpc.warmSession({ sessionID }, { location: { directory }, signal: watch.controller.signal })
+          .then(refresh, refresh)
+        refresh()
+      } else if (watch.running !== running) {
+        watch.running = running
+        fetchState(sessionID, directory)
+      } else if (!status && !watch.off && !watch.reading && !watch.timer &&
+          watch.attempt < CHECK_DELAYS_MS.length && performance.now() - watch.lastRead >= 2000) {
+        // A later show() can refresh old hosts, but never restart exhausted checks.
+        fetchState(sessionID, directory)
+      }
+      // Solid cleans up before rerunning show(). A synchronous rerender
+      // retains the subscription without another RPC.
+      const current = watch
+      current.refs++
+      onCleanup(() => {
+        current.refs--
+        queueMicrotask(() => {
+          if (!current.refs) release(sessionID, current)
+        })
+      })
     }
 
     function AcpControlsPopover(input: ComposerPillMenuProps) {
@@ -527,12 +534,15 @@ export default Plugin.define({
       const sessionID = () => input.session.id
       const directory = () => input.session.directory
       const state = () => getSessionSignal(sessionID())[0]()
+      const modeChangeDisabled = () =>
+        !state() || !!activity(state()) || modeSaving() !== null || codeModeSaving() ||
+        input.session.server?.data?.session?.status?.(sessionID()) === "running"
 
       // Refresh live status each time the popover opens or navigates to another session
       createEffect(() => {
         const sid = sessionID()
         const dir = directory()
-        untrack(() => fetchState(sid, dir, true))
+        untrack(() => fetchState(sid, dir))
       })
 
       // Live countdown ticker only while popover is open AND cooldown is active
@@ -561,8 +571,7 @@ export default Plugin.define({
 
       const dotState = () => {
         const st = state()
-        if (st?.busy) return "busy"
-        if (st?.starting) return "busy"
+        if (activity(st)) return "busy"
         if (cooldownSeconds() > 0) return "cooldown"
         if (st?.lastError) return "error"
         if (st?.connected) return "connected"
@@ -571,8 +580,8 @@ export default Plugin.define({
 
       const statusText = () => {
         const st = state()
-        if (st?.busy) return "Running"
-        if (st?.starting) return "Starting..."
+        const active = activity(st)
+        if (active) return active
         const secs = cooldownSeconds()
         if (secs > 0) return `Cooldown · ${secs}s`
         if (st?.lastError) return "Error"
@@ -605,7 +614,7 @@ export default Plugin.define({
       }
 
       const selectMode = async (mode: AcpMode) => {
-        if (modeSaving() !== null || activeMode() === mode) return
+        if (modeChangeDisabled() || activeMode() === mode) return
         const sid = sessionID()
         const dir = directory()
         setActionError(null)
@@ -622,7 +631,7 @@ export default Plugin.define({
       }
 
       const selectCodeMode = async (nextCodeMode: boolean) => {
-        if (codeModeSaving() || codeModeEnabled() === nextCodeMode) return
+        if (modeChangeDisabled() || codeModeEnabled() === nextCodeMode) return
         const sid = sessionID()
         const dir = directory()
         setActionError(null)
@@ -656,7 +665,7 @@ export default Plugin.define({
         setReloading(true)
         try {
           const res = await getRpc().reloadModels({}, buildOpts(dir))
-          void fetchState(sid, dir, true)
+          fetchState(sid, dir)
           ctx.toast.show({
             title: "Antigravity models refreshed",
             description: `${res.modelCount} models available`,
@@ -686,6 +695,12 @@ export default Plugin.define({
             </div>
           </div>
 
+          <Show when={state()?.firstUpdateMs != null}>
+            <p class="agy-hint">
+              First activity: {((state()?.firstUpdateMs ?? 0) / 1000).toFixed(1)}s after dispatch.
+            </p>
+          </Show>
+          <p class="agy-hint">{RESET_HELP}</p>
           <Show when={alertInfo()}>
             {(info) => (
               <div role="alert" class="agy-alert" data-tone={info().tone} title={info().text}>
@@ -717,7 +732,7 @@ export default Plugin.define({
                       class="agy-seg-btn"
                       aria-pressed={selected()}
                       aria-describedby={modeHintId}
-                      disabled={modeSaving() !== null}
+                      disabled={modeChangeDisabled()}
                       onClick={() => void selectMode(opt.id)}
                     >
                       <span>{opt.label}</span>
@@ -754,7 +769,7 @@ export default Plugin.define({
                 class="agy-bridge-btn"
                 aria-pressed={!codeModeEnabled()}
                 aria-describedby={bridgeHintId}
-                disabled={codeModeSaving()}
+                disabled={modeChangeDisabled()}
                 onClick={() => void selectCodeMode(false)}
               >
                 <Show when={codeModeSaving() && codeModeEnabled()}>
@@ -767,7 +782,7 @@ export default Plugin.define({
                 class="agy-bridge-btn"
                 aria-pressed={codeModeEnabled()}
                 aria-describedby={bridgeHintId}
-                disabled={codeModeSaving()}
+                disabled={modeChangeDisabled()}
                 onClick={() => void selectCodeMode(true)}
               >
                 <Show when={codeModeSaving() && !codeModeEnabled()}>
@@ -807,28 +822,25 @@ export default Plugin.define({
         if (model?.providerID !== ACP_PROVIDER_ID) return undefined
 
         const sessionID = input.session.id
-        const directory = input.session.directory
+        if (!sessionID || ctx.signal.aborted) return undefined
+        if (input.session.server?.connected === false) {
+          const watch = watches.get(sessionID)
+          if (watch) release(sessionID, watch)
+          return { icon: "brain", label: "ACP · Offline" }
+        }
+        observe(input.session)
         const [readState] = untrack(() => getSessionSignal(sessionID))
-        scheduleInitialFetch(sessionID, directory)
-        // Pre-warm `agy acp` on selection/mount and on session switches while
-        // an Antigravity model stays selected — pill goes Standby -> Starting... -> Connected.
-        untrack(() => warmAcpSession(sessionID, directory))
 
         const state = readState()
         const activeMode: AcpMode = state?.mode ?? "auto"
         const cooldownActive = Boolean(state?.cooldownUntil && state.cooldownUntil > Date.now())
 
-        if (state?.starting) {
-          untrack(() => scheduleStartingPoll(sessionID, directory))
-        }
-
         let label = `ACP · ${MODE_LABELS[activeMode]}`
         let tone: ComposerPillTone | undefined
-        if (state?.busy) {
-          label = `ACP · ${MODE_LABELS[activeMode]} · Running`
-          tone = "success"
-        } else if (state?.starting) {
-          label = `ACP · ${MODE_LABELS[activeMode]} · Starting...`
+        const active = activity(state)
+        if (active) {
+          label = `ACP · ${active}`
+          if (state?.phase === "waiting" && (state.waitMs ?? 0) >= 20_000) tone = "warning"
         } else if (cooldownActive) {
           label = "ACP · Cooldown"
           tone = "warning"
@@ -843,7 +855,7 @@ export default Plugin.define({
         return {
           icon: "brain",
           label,
-          title: "Antigravity ACP",
+          title: `Antigravity ${label}`,
           tone,
         }
       },
@@ -854,7 +866,7 @@ export default Plugin.define({
       const cur = ctx.sessions.current()
       if (!cur) return undefined
       const directory = (cur as { readonly directory?: string }).directory ?? cur.location?.directory
-      return { sessionID: cur.id, directory }
+      return { sessionID: cur.id, directory, running: cur.server?.data?.session?.status?.(cur.id) === "running" }
     }
 
     ctx.add(
@@ -862,21 +874,30 @@ export default Plugin.define({
       (): Command => ({
         id: "reset",
         title: "Antigravity ACP: Reset Session",
+        description: RESET_HELP,
         section: "session",
         slash: { name: "agy-reset" },
         run: async () => {
           const target = currentSessionTarget()
           if (!target) return
+          if (target.running || activity(getSessionSignal(target.sessionID)[0]())) {
+            ctx.toast.show({ title: "Wait for the turn to finish or stop it first.", variant: "default" })
+            return
+          }
           // Capture the generation BEFORE the reset RPC: only this reset may
           // install its result, so a late reset response cannot overwrite a
           // newer setCodeMode update that landed mid-flight.
           const gen = nextGen(target.sessionID)
-          const next = await getRpc().resetSession(
-            { sessionID: target.sessionID },
-            buildOpts(target.directory),
-          )
-          updateSessionState(target.sessionID, next, gen)
-          ctx.toast.show({ title: "Antigravity ACP session reset", variant: "success" })
+          try {
+            const next = await getRpc().resetSession(
+              { sessionID: target.sessionID },
+              buildOpts(target.directory),
+            )
+            updateSessionState(target.sessionID, next, gen)
+            ctx.toast.show({ title: "Antigravity ACP session reset", description: RESET_DETAIL, variant: "success" })
+          } catch {
+            ctx.toast.show({ title: "ACP reset unavailable", description: "Wait until idle, then try /agy-reset again.", variant: "error" })
+          }
         },
       }),
     )
@@ -891,7 +912,7 @@ export default Plugin.define({
         run: async () => {
           const target = currentSessionTarget()
           const res = await getRpc().reloadModels({}, buildOpts(target?.directory))
-          if (target) void fetchState(target.sessionID, target.directory, true)
+          if (target) fetchState(target.sessionID, target.directory)
           ctx.toast.show({
             title: "Antigravity models refreshed",
             description: `${res.modelCount} models available`,
@@ -901,18 +922,14 @@ export default Plugin.define({
       }),
     )
 
-    return () => {
+    const dispose = () => {
+      ctx.signal.removeEventListener?.("abort", dispose)
+      for (const [id, watch] of watches) release(id, watch)
       signals.clear()
-      loaded.clear()
-      inFlight.clear()
-      failedAt.clear()
-      warmedSessions.clear()
       requestGen.clear()
       appliedGen.clear()
-      fetchStatePromises.clear()
-      for (const t of startingPollTimers.values()) clearTimeout(t)
-      startingPollTimers.clear()
-      startingPollAttempts.clear()
     }
+    ctx.signal.addEventListener?.("abort", dispose, { once: true })
+    return dispose
   },
 })

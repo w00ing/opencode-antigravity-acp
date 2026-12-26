@@ -17,6 +17,9 @@ export interface McpCallToolResult {
 }
 
 export interface McpRelayHandlers {
+  // Fresh per provision, even when reusing the same OpenCode session ID.
+  readonly sessionOwner?: (sessionID: string) => object | undefined
+  readonly turnOwner?: (sessionID: string) => object | undefined
   readonly getTools: (sessionID: string) => McpToolDescriptor[]
   readonly callTool: (
     sessionID: string,
@@ -43,6 +46,7 @@ export function normalizeMcpInputSchema(schema: any): Record<string, any> {
 
 export class McpRelayServer {
   readonly token: string
+  private ownerAuth = new WeakMap<object, string>()
   private server?: http.Server
   private port = 0
   private started = false
@@ -59,7 +63,7 @@ export class McpRelayServer {
 
     const gen = ++this.generation
     const server = http.createServer((req, res) => {
-      void this.handleHttp(req, res)
+      void this.handleHttp(req, res, gen)
     })
     this.server = server
 
@@ -141,12 +145,21 @@ export class McpRelayServer {
     return `http://127.0.0.1:${this.port}/mcp/${encodeURIComponent(sessionID)}`
   }
 
-  authHeaders(): ReadonlyArray<{ readonly name: string; readonly value: string }> {
-    return [{ name: "Authorization", value: `Bearer ${this.token}` }]
+  authHeaders(sessionID?: string): ReadonlyArray<{ readonly name: string; readonly value: string }> {
+    const owner = sessionID === undefined ? undefined : this.handlers.sessionOwner?.(sessionID)
+    if (!owner) return [{ name: "Authorization", value: `Bearer ${this.token}` }]
+
+    let value = this.ownerAuth.get(owner)
+    if (!value) {
+      value = `Bearer ${crypto.randomBytes(24).toString("hex")}`
+      this.ownerAuth.set(owner, value)
+    }
+    return [{ name: "Authorization", value }]
   }
 
   async stop(): Promise<void> {
     this.generation++
+    this.ownerAuth = new WeakMap()
     const server = this.server
     this.started = false
     this.port = 0
@@ -177,15 +190,13 @@ export class McpRelayServer {
     })
   }
 
-  private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    try {
-      const auth = req.headers["authorization"]
-      if (auth !== `Bearer ${this.token}`) {
-        res.writeHead(401, { "Content-Type": "application/json" })
-        res.end(JSON.stringify({ error: "Unauthorized" }))
-        return
-      }
+  private unauthorized(res: http.ServerResponse): void {
+    res.writeHead(401, { "Content-Type": "application/json" })
+    res.end(JSON.stringify({ error: "Unauthorized" }))
+  }
 
+  private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse, gen: number): Promise<void> {
+    try {
       const rawUrl = req.url ?? "/"
       const pathname = new URL(rawUrl, "http://127.0.0.1").pathname
       const match = /^\/mcp\/([^/]+)$/.exec(pathname)
@@ -195,6 +206,11 @@ export class McpRelayServer {
         return
       }
       const sessionID = decodeURIComponent(match[1])
+      const owner = this.handlers.sessionOwner?.(sessionID)
+      const expected = owner ? this.ownerAuth.get(owner) : `Bearer ${this.token}`
+      if (gen !== this.generation || !expected || req.headers.authorization !== expected) {
+        return this.unauthorized(res)
+      }
 
       if (req.method === "DELETE" || req.method === "GET") {
         // Session teardown / unsupported SSE GET -> 200/405 clean response
@@ -209,6 +225,8 @@ export class McpRelayServer {
         return
       }
 
+      // The body may arrive after a handoff, or even in a different turn.
+      const turn = this.handlers.turnOwner?.(sessionID)
       const chunks: Buffer[] = []
       for await (const chunk of req) {
         chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)
@@ -226,6 +244,17 @@ export class McpRelayServer {
       const id = msg.id
       const method = String(msg.method ?? "")
       const params = msg.params ?? {}
+
+      if (gen !== this.generation || owner !== this.handlers.sessionOwner?.(sessionID)) {
+        return this.unauthorized(res)
+      }
+      // Discovery can precede a live turn. A bridged call requires both
+      // identities at receipt and dispatch; the root credential never suffices.
+      if (method === "tools/call" && (this.handlers.sessionOwner || this.handlers.turnOwner)) {
+        if (!owner || !turn || turn !== this.handlers.turnOwner?.(sessionID)) {
+          return this.unauthorized(res)
+        }
+      }
 
       // Notification
       if (id === undefined || id === null) {

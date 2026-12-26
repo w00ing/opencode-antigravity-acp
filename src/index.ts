@@ -64,7 +64,8 @@ export default Plugin.define({
   effect: (ctx) =>
     Effect.gen(function* () {
       const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-      const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
+      let notify: ((sessionID: string) => void) | undefined
+      const bridge = new SessionBridgeManager(ctx, ctx.location.directory, (id) => notify?.(id), {
         onCatalogChanged: () => {
           Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
         },
@@ -117,27 +118,39 @@ export default Plugin.define({
       // `mcp_oc_*` round-trips are permitted, cleared (`{}`) in Pure ACP
       // opt-out (schemas are never injected either way).
       yield* ctx.session.hook("context", (input) =>
-        Effect.sync(() => {
-          if (input.model.providerID === ACP_PROVIDER_ID) {
-            sanitizeForAcpModel(input.messages as any[])
-            bridge.updateContextSnapshot(input.sessionID, {
-              systemText: "",
-              agent: input.agent,
-              tools: input.tools,
-            })
-            input.system = []
-            // Only clear OpenCode's request tool allowlist in Pure ACP mode;
-            // when + Code Mode is enabled, OpenCode needs `input.tools` intact
-            // so `mcp_oc_*` tool-call round-trips (e.g. `execute`) are permitted
-            // (our `doStream` ignores `options.tools` and never injects schemas).
-            // Pure ACP still keeps `question` so agy's ask_question can be answered.
-            if (!bridge.getState(input.sessionID).codeModeEnabled) {
-              const question = input.tools.question
-              input.tools = question ? { question } : {}
-            }
-          } else {
-            sanitizeForNonAcpModel(input.messages as any[])
+        Effect.gen(function* () {
+          const { sessionID, messages } = input
+          if (input.model.providerID !== ACP_PROVIDER_ID) {
+            bridge.steering.leave(sessionID, messages)
+            sanitizeForNonAcpModel(messages)
+            return
           }
+
+          // Claim the request before the context read: an inbox commit can race
+          // both that read and the subsequent handoff to LanguageModelV3.
+          const { request, verify } = bridge.steering.begin(sessionID, messages)
+          input.options ??= {}
+          input.options.acpRequest = request
+          input.options.acpDeliveredUserIds = []
+          sanitizeForAcpModel(messages)
+          bridge.updateContextSnapshot(sessionID, {
+            systemText: "",
+            agent: input.agent,
+            tools: input.tools,
+          })
+          input.system = []
+          // Pure ACP still keeps `question` so agy's ask_question can be answered.
+          if (!bridge.getState(sessionID).codeModeEnabled) {
+            const question = input.tools.question
+            input.tools = question ? { question } : {}
+          }
+
+          const raw = verify
+            ? yield* Effect.suspend(() => ctx.session.context({ sessionID })).pipe(
+                Effect.catchCause(() => Effect.succeed(undefined)),
+              )
+            : []
+          input.options.acpDeliveredUserIds = bridge.steering.project(sessionID, request, messages, raw)
         }),
       )
 
@@ -181,7 +194,7 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
-      yield* ctx.rpc.register(AcpRpc, {
+      const registration = yield* (ctx.rpc?.register?.(AcpRpc, {
         getState: (input) => {
           const { sessionID } = input as { sessionID: string }
           return Effect.sync(() => bridge.getState(sessionID))
@@ -193,16 +206,35 @@ export default Plugin.define({
           }
           return Effect.promise(() => bridge.setMode(sessionID, mode))
         },
-        setCodeMode: (input) => {
+        setCodeMode: (input, context) => {
           const { sessionID, codeModeEnabled } = input as {
             sessionID: string
             codeModeEnabled: boolean
           }
-          return Effect.promise(() => bridge.setCodeMode(sessionID, codeModeEnabled))
+          return Effect.tryPromise({
+            try: () => {
+              // Switching the relay resets ACP. Check at execution time, with
+              // no async gap before setCodeMode publishes the reset lock.
+              bridge.assertIdleForChange(sessionID)
+              return bridge.setCodeMode(sessionID, codeModeEnabled)
+            },
+            catch: () => context.error(
+              "unavailable",
+              "ACP mode change unavailable. Wait for the turn to finish or stop it first.",
+              {},
+            ),
+          })
         },
-        resetSession: (input) => {
+        resetSession: (input, context) => {
           const { sessionID } = input as { sessionID: string }
-          return Effect.promise(() => bridge.resetSession(sessionID))
+          return Effect.tryPromise({
+            try: () => bridge.resetIdleSession(sessionID),
+            catch: () => context.error(
+              "unavailable",
+              "ACP reset unavailable. Wait for the turn to finish or stop it first.",
+              {},
+            ),
+          })
         },
         warmSession: (input) => {
           const { sessionID } = input as { sessionID?: string }
@@ -214,7 +246,22 @@ export default Plugin.define({
             yield* ctx.provider.reload()
             return { modelCount: models.length }
           }).pipe(Effect.orDie),
-      })
+      }) ?? Effect.succeed(undefined))
+
+      if (typeof registration?.events?.emit === "function") {
+        const lifetime = new AbortController()
+        notify = (sessionID) => {
+          // Status is best effort: a disconnected subscriber must never affect a turn.
+          Effect.runFork(
+            Effect.suspend(() => registration.events.emit("stateChanged", { sessionID })).pipe(Effect.ignoreCause),
+            { signal: lifetime.signal },
+          )
+        }
+        yield* Effect.addFinalizer(() => Effect.sync(() => {
+          notify = undefined
+          lifetime.abort()
+        }))
+      }
 
       if (cacheStatus.stale) {
         yield* Effect.forkScoped(
@@ -224,31 +271,40 @@ export default Plugin.define({
         )
       }
 
-      // Ensure Stop / Esc / failures / session deletion interrupt or dispose `agy acp` cleanly
+      // `prompt` is an editable draft. Only the committed inbox can authorize
+      // a yield. Keep consuming admissions while a previous cancel settles.
+      const yieldToUser = (sessionID: string) => bridge.handleAcceptedSteer(sessionID)
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({
-            types: ["session.execution.interrupted", "session.execution.failed", "session.deleted"],
+            types: [
+              "session.inbox.enqueued", "session.inbox.delivery.changed",
+              "session.inbox.delivered", "session.inbox.cancelled",
+              "session.execution.interrupted", "session.execution.failed", "session.deleted",
+            ],
           })
           .pipe(
-            Stream.runForEach((evt: any) => {
+            Stream.runForEach((evt) => Effect.sync(() => {
               const sid = evt?.data?.sessionID
-              if (typeof sid !== "string" || sid.length === 0 || !bridge.hasSession(sid)) {
-                return Effect.void
+              if (typeof sid !== "string" || !sid.trim()) return
+              if (evt.type !== "session.deleted" && evt.type !== "session.execution.failed" &&
+                  evt.type !== "session.execution.interrupted") {
+                if (evt.durable?.aggregateID !== sid || !Number.isSafeInteger(evt.durable.seq)) return
+                bridge.steering.observe(evt.type, evt.data, evt.durable.seq, bridge.hasActiveTurn(sid), yieldToUser)
+                return
               }
-              return Effect.promise(async () => {
-                if (evt.type === "session.deleted") {
-                  await bridge.deleteSession(sid)
-                  return
-                }
-                await bridge.handleInterrupt(
-                  sid,
-                  evt.type === "session.execution.interrupted"
+              if (evt.durable?.aggregateID !== undefined && evt.durable.aggregateID !== sid) return
+              if (evt.type === "session.execution.interrupted" && evt.data.reason === "superseded") return
+              if (evt.type === "session.deleted") bridge.steering.clear(sid)
+              else bridge.steering.invalidate(sid)
+              if (!bridge.hasSession(sid)) return
+              const cleanup = evt.type === "session.deleted"
+                ? bridge.deleteSession(sid)
+                : bridge.handleInterrupt(sid, evt.type === "session.execution.interrupted"
                     ? "Interrupted by user"
-                    : "Session execution failed",
-                )
-              })
-            }),
+                    : "Session execution failed")
+              void cleanup.catch(() => {})
+            })),
             Effect.catch(() => Effect.void),
           ),
       )

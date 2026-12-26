@@ -12,7 +12,7 @@ Use your **Antigravity subscription models** inside **OpenCode Desktop & CLI** t
 
 ## Terms of Service & Compliance — Read First
 
-This plugin drives **only** the official local `agy acp --stdio --process-per-session` Agent Client Protocol server installed by Google. It never extracts OAuth tokens, never spoofs IDE/API headers, and never replays private HTTP endpoints.
+This plugin drives **only** the official local `agy acp --stdio` Agent Client Protocol server installed by Google. It never extracts OAuth tokens, never spoofs IDE/API headers, and never replays private HTTP endpoints.
 
 - Antigravity Terms: https://antigravity.google/terms
 - Why third-party clients are restricted: https://antigravity.google/docs/faq#why-cant-i-use-third-party-software-such-as-claude-code-openclaw-or-opencode-with-my-antigravity-login
@@ -21,10 +21,12 @@ This plugin drives **only** the official local `agy acp --stdio --process-per-se
 
 ### Auth boundary: `oauth-personal` vs `GEMINI_API_KEY` vs `agent-platform`
 
+For conversational sessions, explicit authentication after `initialize` is required before session setup. Model-catalog discovery only runs `initialize` → `session/new` and relies on cached `agy` sign-in; it does not authorize a conversational turn. If the agent advertises `authMethods`, the chosen method must be advertised as a non-terminal method; terminal methods require interactive `agy` sign-in and are not invoked by the plugin. Auth errors are never treated as success, and an unavailable or unsupported method fails safely without sending the prompt.
+
 - **Consumer default (`oauth-personal`):** thin personal Google sign-in via your local `agy` CLI. After `initialize`, the plugin calls official `authenticate` with `{ methodId: "oauth-personal" }`. Use this for normal personal Antigravity usage.
-- **`GEMINI_API_KEY` (`gemini-api-key`):** if `GEMINI_API_KEY` is set (or `ANTIGRAVITY_ACP_AUTH_METHOD=gemini-api-key`), the plugin authenticates with `{ methodId: "gemini-api-key" }` using the Developer API key path documented for ACP. Benign already-authenticated responses are ignored so cached/env auth keeps working.
+- **`GEMINI_API_KEY` (`gemini-api-key`):** if `GEMINI_API_KEY` is set (or `ANTIGRAVITY_ACP_AUTH_METHOD=gemini-api-key`), the plugin authenticates with `{ methodId: "gemini-api-key" }` using the Developer API key path documented for ACP.
 - **`agent-platform`:** set `ANTIGRAVITY_ACP_AUTH_METHOD=agent-platform` (with `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_LOCATION` + Application Default Credentials) for Gemini Enterprise Agent Platform usage.
-- You can force a method explicitly with `ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal|oauth-business|gemini-api-key|agent-platform`.
+- You can force a method explicitly with `ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal|oauth-business|gemini-api-key|agent-platform`; an unknown or empty value falls through to `gemini-api-key` when `GEMINI_API_KEY` is set, otherwise `oauth-personal`.
 
 You are responsible for complying with the Antigravity Terms of Service, quota limits, and any Google policy changes. Every request runs against your real Antigravity account and shares your quota.
 
@@ -39,24 +41,24 @@ This plugin follows the same official-harness architecture used by tools like **
 | Aspect | OAuth / Proxy Plugins | `opencode-antigravity-acp` (Code Mode default, Pure ACP opt-out) |
 | :--- | :--- | :--- |
 | **Auth & headers** | Extracts OAuth tokens; spoofs IDE/API headers | None — spawns your local signed-in `agy acp` binary directly + official `authenticate` |
-| **Protocol** | Unofficial private HTTP API emulation | Official stdio JSON-RPC Agent Client Protocol (`agy acp --stdio --process-per-session`) |
+| **Protocol** | Unofficial private HTTP API emulation | Official stdio JSON-RPC Agent Client Protocol v1 (`agy acp --stdio`, single-process by default) |
 | **Prompt injection** | Raw outer-harness system prompts / tool schemas leak upstream | Zero system injection — `input.system = []`, no `<workspace_tools_bridge>` / `<workspace_context>` (tool schemas never injected; `input.tools` reduced to `question` in Pure ACP opt-out, allowlist preserved in Code Mode default only for `mcp_oc_*` round-trips) — unless you create a [preamble file](#optional-preamble), which is prepended to the first prompt as a user-supplied prompt block. |
-| **History replay** | Replays foreign model turns verbatim (incl. tool calls) | Never replays tool/reasoning state — cross-model switches send a plain-text-only handoff (`[Historical user/assistant]`, 16k cap) + latest prompt |
+| **History replay** | Replays foreign model turns verbatim (incl. tool calls) | Only ACP-bound handoffs exclude tool/reasoning replay — they send a bounded plain-text-only handoff (`[Historical user/assistant]`) + newly delivered messages and supported attachments, and old media is never replayed. Non-ACP models keep normal Code Mode; their existing history sanitizer converts hosted ACP tool entries to text. |
 | **429 / Quota error handling** | Often retries repeatedly in tight loops | Fail-fast circuit breaker halts on attempt #1 and trips a 60s persisted cooldown |
 
 ---
 
 ## Features
 
-- **Seamless cross-model & fast same-process switching (T3-Code-style `create_with_handoff`):** switch freely between Antigravity ACP and normal OpenCode models—or between different Antigravity models on the same `agy acp` process—in the same session with no lock-outs and no lost context. By default, the normal ACP-to-ACP flow sends only the raw latest human prompt + image attachments via `buildThinAcpPromptBlocks`. Switching models or returning from normal-model turns starts a fresh `agy acp` session (`session/new`) and restores the earlier conversation via a plain-text-only handoff (`buildTextOnlyHandoffPromptBlocks`: ONLY `[Historical user]` / `[Historical assistant]` text, 16k cap, dropping all reasoning, tool calls, tool results, schemas, todos, approvals) followed by the latest prompt. No tool/reasoning replay, ever. Toggling ACP modes reconnects automatically with the same seamless restore.
-- **Code Mode by default + Pure ACP opt-out:** attaches only the single `oc` Code Mode MCP server (`execute`, `subagent`, etc.) without injecting tool schemas (switch via the ACP popover: `+ Code Mode` vs `Pure ACP`). Pure ACP opt-out uses `mcpServers: []` (zero bridged MCPs, 100% native `agy acp`).
+- **Seamless cross-model & same-process switching (T3-Code-style `create_with_handoff`):** switch freely between Antigravity ACP and normal OpenCode models—or between different Antigravity models on the same `agy acp` process—in the same session with no lock-outs. Normal ACP-to-ACP turns send newly delivered messages and supported attachments; fresh ACP sessions after model/mode switches or normal-model turns restore earlier turns only via a bounded plain-text handoff followed by newly delivered messages and supported attachments (details and limits: [lighter continuation](#slow-first-activity-and-lighter-continuation)). In ACP-bound handoffs, old media, reasoning, tool calls/results, schemas, todos, and approvals are never replayed, and the OpenCode transcript stays unchanged. Requests sent to non-ACP models keep normal Code Mode; their existing history sanitizer converts hosted ACP tool entries to text.
+- **Code Mode by default + Pure ACP opt-out:** attaches only the single `oc` Code Mode MCP server (`execute`, `subagent`, etc.) without injecting tool schemas (switch via the ACP pill: `+ Code Mode` vs `Pure ACP`). Pure ACP opt-out uses `mcpServers: []` (zero bridged MCPs, 100% native `agy acp`). If HTTP MCP is not advertised, Code Mode fails with an explicit message to switch to Pure ACP; it never silently downgrades.
 - **Native tool cards:** known `agy` tools use [OpenCode display names and fields](#native-tool-names) in either ACP mode; `agy` still executes them.
 - **Accurate token & context usage reporting:** tracks live `usage_update` context size and per-turn token usage (preserving usage on interrupts and isolating turns cleanly).
 - **Robust process & session lifecycle:** process-group teardown, `AbortSignal` cancellation, and cleanup on session deletion. The turn ends without replay on loss of ACP stdio or, by default, after 90 minutes without ACP progress. The timer pauses while awaiting approval or a response to a tool call or question dispatched to OpenCode. Unconfirmed outcomes are unknown: a silent command may have completed or still be running. Verify before sending a new message.
-- **Explicit ACP `authenticate()` + oauth env scrub:** after `initialize`, the bridge calls official `authenticate` (`oauth-personal` by default, `gemini-api-key` when `GEMINI_API_KEY` is set, or `ANTIGRAVITY_ACP_AUTH_METHOD` override), ignoring benign already-authenticated errors. When spawning `agy acp` for `oauth-personal`, ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` are scrubbed so stray keys never collide with the personal login (kept for `gemini-api-key` / `agent-platform`).
-- **Dynamic Live Model & Reasoning Effort Discovery:** Queries `agy acp` (`session/new` `configOptions` + `models.availableModels`), caches the catalog in OpenCode plugin storage (6h TTL, deduplicated across open workspaces), and exposes all models with their individual reasoning efforts (`low`, `medium`, `high`, `xhigh` where supported) without family-collapsing in OpenCode Desktop (`/agy-reload` busts stale language-model caches on reload).
-- **Zero Impact on Normal OpenCode Usage:** `McpRelayServer` (only used for Code Mode) and `agy acp` processes start lazily only when an `antigravity-acp/*` model is invoked. Normal OpenCode providers keep full Code Mode and prompt/response paths untouched.
-- **Native OpenCode Desktop Controls & Slash Commands:** Compact `ACP` composer popover for switching Approval Modes (`Auto`, `Accept edits`, `Ask`, `Plan`), ACP modes (`+ Code Mode` vs `Pure ACP`), or refreshing models (`/agy-reload`). `/agy-reset` stays available as a background slash command. Selecting an Antigravity model pre-warms `agy acp` in the background, so the status pill moves `Standby` → `Starting...` → `Connected` before you even send the first message.
+- **Explicit ACP `authenticate()` + oauth env scrub:** conversational sessions require successful explicit authentication before session setup (catalog discovery uses cached `agy` sign-in; see [Auth boundary](#auth-boundary-oauth-personal-vs-gemini_api_key-vs-agent-platform)). When spawning `agy acp` for OAuth methods (`oauth-personal` / `oauth-business`), ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` are scrubbed so stray keys never collide with the login (kept for `gemini-api-key` / `agent-platform`).
+- **Dynamic Live Model & Reasoning Effort Discovery:** Queries `agy acp` (`session/new` `configOptions` preferred, plus legacy `models.availableModels`), caches the catalog in OpenCode plugin storage (6h TTL, deduplicated across open workspaces), and exposes all models with their individual reasoning efforts (`low`, `medium`, `high`, `xhigh` where supported) without family-collapsing in OpenCode Desktop (`/agy-reload` refreshes the live catalog and providers). Selection prefers ACP `configOptions`; fallbacks are covered under [ACP v1 protocol and capability behavior](#acp-v1-protocol-and-capability-behavior).
+- **Startup and model discovery:** If the catalog is missing or stale, plugin startup may launch `agy acp` in the background to discover models absent from the built-in fallback. A fresh cache requires no extra discovery launch. `McpRelayServer` starts only for Code Mode. Non-ACP requests do not eagerly spawn `agy acp`, bind the relay, or attach global SSE event streams, and they keep normal Code Mode; their existing history sanitizer converts hosted ACP tool entries to text.
+- **Native OpenCode Desktop Controls & Slash Commands:** A compact `ACP` composer pill/menu switches Approval Modes (`Auto`, `Accept edits`, `Ask`, `Plan`), ACP modes (`+ Code Mode` vs `Pure ACP`), or refreshes models, plus `/agy-reset` and `/agy-reload` slash commands, through the native Desktop adapter (see [Installation](#installation)). Selecting an Antigravity model pre-warms `agy acp` in the background, so the status pill moves through `Standby` → `Starting` → `Connected` before you send the first message.
 
 ---
 
@@ -65,8 +67,8 @@ This plugin follows the same official-harness architecture used by tools like **
 ### Built-in Guardrails
 
 1. **Zero token extraction / zero spoofing:** Never reads Antigravity auth databases or modifies official `agy` headers or binaries.
-2. **Zero outer-harness injection:** Outer `system` instructions are always cleared (`input.system = []`) for ACP models. Pure ACP opt-out reduces `input.tools` to OpenCode's `question` tool, used only to answer `ask_question`; the Code Mode default preserves the `input.tools` allowlist only so `mcp_oc_*` round-trips are permitted (tool schemas are never injected either way). No `appendSystemPrompt` is ever passed to `session/new` / `session/resume`. By default, `session/prompt` contains the latest human prompt and attachments, with a plain-text history handoff when needed — unless you create a [preamble file](#optional-preamble), which is prepended to the first prompt.
-3. **No tool/reasoning replay:** Cross-model switches carry over ONLY plain-text `[Historical user]` / `[Historical assistant]` turns (16k cap). Reasoning, tool calls/results, schemas, todos, and approvals are dropped — Antigravity always owns a clean native session after a switch.
+2. **Zero outer-harness injection:** Outer `system` instructions are always cleared (`input.system = []`) for ACP models. Pure ACP opt-out reduces `input.tools` to OpenCode's `question` tool, used only to answer `ask_question`; the Code Mode default preserves the `input.tools` allowlist only so `mcp_oc_*` round-trips are permitted (tool schemas are never injected either way). No `appendSystemPrompt` is ever passed to `session/new` / `session/resume`. By default, `session/prompt` carries newly delivered messages and supported attachments, with a plain-text history handoff when needed — unless you create a [preamble file](#optional-preamble), which is prepended to the first prompt.
+3. **No tool/reasoning/old-media replay:** Fresh handoffs carry only up to 16k characters of recent plain-text `[Historical user]` / `[Historical assistant]` turns; old attachments/media, reasoning, tool calls/results, schemas, todos, and approvals are never replayed. Current-turn valid inline images are sent when the agent advertises image support; URL/path/invalid-inline attachments become text placeholders, and a current image attachment is refused explicitly if the agent lacks image support.
 4. **Fail-fast attempt-1 circuit breaker:** Detects upstream API/quota errors (`RESOURCE_EXHAUSTED`, `code 429`, `code 403`, `PERMISSION_DENIED`, `API error (attempt N)`), cancels/kills `agy acp` immediately, trips a persisted 60-second cooldown, and suppresses automatic replay after server restarts.
 5. **Clean plugin disable / reload:** Disposing mid-turn terminates the AI SDK stream cleanly without emitting retryable error chunks so OpenCode doesn't enter retry loops.
 
@@ -74,14 +76,16 @@ This plugin follows the same official-harness architecture used by tools like **
 
 - **Not zero-risk:** Every request runs against your real Antigravity account and shares your Antigravity usage quota. Upstream terms of service, rate limits, or `agy acp` flags can change at Google's discretion.
 - **Local CLI requirement:** Requires `agy` installed and authenticated on your machine.
-- **GUI surface stability:** The Desktop popover uses OpenCode v2's `gui-experimental` API (`@opencode/plugin/gui`), which is marked experimental by OpenCode and may evolve in future OpenCode releases.
+- **GUI surface & host support:** The native Desktop adapter uses OpenCode Desktop's experimental GUI plugin API and requires approval before running; see [Installation](#installation) for native requirements, legacy CJS limits, and older-client guardrails.
+- **No speed guarantee:** The plugin does not benchmark or accelerate Antigravity/provider response times. Large media in prior turns may contribute to a slow first update, but that is a hypothesis, not a proven cause; see [Slow first activity and lighter continuation](#slow-first-activity-and-lighter-continuation).
 
 ---
 
 ## Prerequisites
 
-1. **OpenCode** `>= 2.3.2`
+1. **OpenCode** `>= 2.3.2`. The native Desktop ACP pill and slash commands require a current OpenCode Desktop that loads the native GUI adapter; see [Installation](#installation) for host requirements.
 2. **Antigravity CLI (`agy`)** installed and signed in (`agy --version` should work)
+   - The default single-process `agy acp --stdio` server supports HTTP MCP (used by Code Mode) starting with [CLI 1.5.26](https://antigravity.google/docs/changelog/#rel-cli-1.5.26). For Code Mode on older releases, set `ANTIGRAVITY_ACP_PROCESS_PER_SESSION=1`; otherwise Code Mode reports an explicit error asking you to switch to Pure ACP. The plugin does not probe `agy --version`.
    - If OpenCode Desktop launches from a GUI menu without `~/.local/bin` or `/opt/homebrew/bin` in `PATH`, the plugin automatically probes common install paths and also supports setting `AGY_BIN=/path/to/agy`.
 
 ---
@@ -92,45 +96,67 @@ This plugin follows the same official-harness architecture used by tools like **
 
 ```bash
 opencode plugin add opencode-antigravity-acp
-opencode service restart
 ```
 
 *(You can also install directly from GitHub via `opencode plugin add github:system1970/opencode-antigravity-acp`.)*
 
 ### Option 2: Clone into OpenCode's Auto-Discovered Plugin Folder
 
-OpenCode v2 automatically discovers local plugins placed under `~/.config/opencode/plugins/` (no build step required — the compiled `dist/gui-experimental.cjs` bundle is included):
+OpenCode v2 loads local plugins placed under `~/.config/opencode/plugins/`. Native GUI files load directly from source; no build step is required.
 
 ```bash
 git clone https://github.com/system1970/opencode-antigravity-acp ~/.config/opencode/plugins/opencode-antigravity-acp
-opencode service restart
 ```
 
-After restarting the OpenCode service, press `Ctrl+R` in OpenCode Desktop (if already open) and select any model under **Antigravity (ACP)** in the model picker.
+### First-run approval and host support
+
+When OpenCode Desktop first runs the native GUI plugin (`./gui-experimental` → `gui/plugin.toml` + `gui/init.js`, minimal `server-rpc` capability), it asks you to approve/enable it and lists where it came from and its requested capability. Approval is tied to the SHA-256 hash of its files, so changed files ask again. Until approved, the ACP pill and slash commands may not appear. After approval, select any model under **Antigravity (ACP)** in the model picker.
+
+OpenCode V2.6.7 ignores legacy CommonJS (`.cjs`) GUI bundles (the server logs a warning), so there is no dual-host mode. The legacy `dist/gui-experimental.cjs` bundle is still built by `bun run build --configLoader native`; older clients that load it rely on the server-side guardrails and are not supported as a second GUI host.
+
+---
+
+## ACP v1 protocol and capability behavior
+
+- **ACP v1 negotiation:** `initialize` requests `protocolVersion: 1`; a missing or non-1 reply is rejected and the connection closed. Capabilities are honored only when advertised with the expected type; unadvertised features stay disabled.
+- **Code Mode needs HTTP MCP:** if `mcpCapabilities.http` is not advertised, a Code Mode prompt fails before dispatch with an explicit message to switch to Pure ACP. Pure ACP uses no MCP servers.
+- **Images are explicit:** when the agent advertises `promptCapabilities.image`, only supported inline image data is sent as an `image` block; URL, filesystem-path, or invalid-inline image attachments become text placeholders (`[Attached file: name (mediaType)]`), as do non-image files. If the agent lacks image support and the current prompt includes an image attachment, the prompt is refused before dispatch ("This agent does not support image attachments. Remove the image before sending."). Images are never silently dropped.
+- **Resume:** if a stored ACP session exists but the agent does not advertise `sessionCapabilities.resume`, the bridge keeps the stored session id, reports the resume failure locally (not as a retryable stream error), and suggests `/agy-reset` to start fresh. It never silently creates a new session for that unsupported-resume case.
+- **Close:** if `sessionCapabilities.close` is not advertised, `session/close` is a no-op; local process teardown still runs.
+- **Configuration options and fallbacks:** selectable model, reasoning effort (`thought_level`), and mode prefer ACP `configOptions` + `session/set_config_option` when advertised. When the session exposes no model option or no mode option, compatibility falls back respectively to the AGY `session/set_model` setter and the deprecated `session/set_mode` setter; values are validated against advertised `models`/`modes` metadata when present, and absent metadata relies on those legacy setters. Malformed, unavailable, or unsupported selections fail safely before dispatch (the prompt is not sent); only `auto` may fall back to an advertised `default`/`Ask` mode when unavailable. An unknown explicit variant is passed through for validation before dispatch rather than silently defaulted. When the base model config exposes no thought selector, an exact combined effort model ID advertised in AGY's `models` metadata may be used as a fallback.
+- **Permissions are host-owned:** see [Controls & Slash Commands](#controls--slash-commands).
 
 ---
 
 ## Controls & Slash Commands
 
-When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above the composer:
+When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above the composer. Its menu controls:
 
-- **Approval mode:**
-  - `Auto` — Approves edits and shell commands automatically.
-  - `Accept edits` — Approves file edits; prompts before shell commands.
-  - `Ask` — Prompts before file edits and shell commands.
-  - `Plan` — Creates a plan before executing changes.
+- **Approval mode:** requests the ACP agent mode through the session's advertised configuration option when available. Modes do not guarantee access: `agy` executes its native tools, while for eligible live-turn `session/request_permission` requests the bridge asks OpenCode's host permission system and returns its decision for `allow_once`/`reject_once` only. It never auto-selects `allow_always`/`reject_always`; a request lacking `allow_once` is cancelled without a host assertion.
+  - `Auto` — requests the agent's `auto` mode when advertised.
+  - `Accept edits` — requests `accept-edits`.
+  - `Ask` — requests `default`.
+  - `Plan` — requests `plan`.
 - **Tool bridge:**
-  - `+ Code Mode` *(default)* — Attaches only the single `oc` Code Mode MCP server *(reconnects automatically with conversation preserved; no tool schemas injected)*.
+  - `+ Code Mode` *(default)* — attaches only the single `oc` Code Mode MCP server (`execute`, `subagent`, etc.) without injecting tool schemas (switching while idle reconnects a fresh ACP session with conversation preserved). Requires advertised HTTP MCP; see [ACP v1 protocol and capability behavior](#acp-v1-protocol-and-capability-behavior).
   - `Pure ACP` — `mcpServers: []`, zero bridged MCPs, 100% native `agy acp`.
 - **Actions & Slash commands:**
-  - `/agy-reset` — Disposes and resets the active Antigravity ACP session for the current session (background command).
-  - `/agy-reload` — Forces live model & reasoning-effort discovery from `agy acp` and reloads providers.
+  - `/agy-reset` — resets the active Antigravity ACP session **only when idle**; busy turns or pending permission requests must finish/stop and settle first. See [Practical lighter continuation](#practical-lighter-continuation-manual-explicit) for busy-state handling and handoff details.
+  - `/agy-reload` — forces live model & reasoning-effort discovery from `agy acp` and refreshes providers.
+
+### Steer, Queue, or Stop?
+
+- **Steer:** Send a message while a turn is running. Only a message OpenCode accepts for delivery can trigger early handling; an unsent draft cannot. When safe, the existing Antigravity conversation continues through `session/prompt`, with newly delivered messages and supported attachments sent in order. A running Code Mode tool must return to OpenCode first, and delivered steers are written before its matching result is released to ACP. If native tool calls or permission prompts cannot safely stay within one step, the plugin may cleanly cancel or settle the turn. Steer does not promise immediate cancellation or a fixed latency, and local acceptance is not upstream acknowledgement; verify uncertain delivery or tool effects before resending.
+- **Queue:** Hold your message until the current turn finishes.
+- **Stop:** Interrupt the current turn.
+
+See the [Antigravity ACP documentation](https://antigravity.google/docs/ide/extensions/acp).
 
 ---
 
 ## Native tool names
 
-Known `agy` tool calls show as native OpenCode cards by default. Only the displayed names and inputs change: `agy` still executes the tools and handles permissions. Unknown names with no recognized kind fall back to `acp_<name>` with raw inputs. Set `ANTIGRAVITY_ACP_NATIVE_TOOLS=off` to use legacy names and raw inputs for all native calls.
+Known `agy` tool calls show as native OpenCode cards by default. Only the displayed names and inputs change: `agy` still executes the tools; eligible permission requests are gated through OpenCode's host permission system. Unknown names with no recognized kind fall back to `acp_<name>` with raw inputs. Set `ANTIGRAVITY_ACP_NATIVE_TOOLS=off` to use legacy names and raw inputs for all native calls.
 
 | `agy` tool names | Fallback ACP kind | OpenCode name | Example fields |
 | :--- | :--- | :--- | :--- |
@@ -173,11 +199,46 @@ Set these in the environment of the process that loads the plugin.
 | Variable | Behavior |
 | :--- | :--- |
 | `AGY_PROMPT_TIMEOUT_MS` | ACP inactivity timeout, resolved each turn: OpenCode plugin option `promptTimeoutMs`, then this variable, then `5400000` ms (90 minutes). Accepts a nonnegative integer or decimal digit string up to `2147483647`. Explicit `0` disables the timeout; invalid or empty values fall through. |
+| `ANTIGRAVITY_ACP_PROCESS_PER_SESSION` | Only `1` adds the legacy `--process-per-session` flag to `agy acp --stdio`. |
+| `ANTIGRAVITY_ACP_TIMING` | Only `1` enables [timing diagnostics](#timing-diagnostics) on stderr. |
 | `ANTIGRAVITY_ACP_NATIVE_TOOLS` | On by default; `off` restores `acp_<name>` and raw inputs. |
 | `ANTIGRAVITY_ACP_PREAMBLE` | `off` disables the preamble, even if a file is configured. Otherwise a populated file is required. |
 | `ANTIGRAVITY_ACP_PREAMBLE_FILE` | A nonempty path overrides both agent and shared preambles, with no fallback. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS` | Only `1` enables logging. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE` | Overrides `antigravity-acp-toolcalls.jsonl` in the OS temporary directory. |
+
+## Slow first activity and lighter continuation
+
+An observed ~35s wait after sending a prompt is a prompt→provider-marker interval from that run — not a measured TTFT, not rendered text, and not necessarily `first_update`. Distinguish:
+
+- **Startup:** spawning `agy acp --stdio`, initialize/authenticate, and session warm-up. Selecting an Antigravity model pre-warms in the background, but a cold or failed pre-warm can still delay dispatch.
+- **First meaningful update:** the first nonblank ACP text or thought chunk, or a tool call/update carrying an identifier, name, or title, after dispatch (`first_update` / `firstUpdateMs`). It may be a thought or tool card rather than visible answer text; setup work before dispatch is separate.
+- **Time to first token (TTFT)** ends at the first token, not when OpenCode renders text. Rendering can happen later. Neither milestone is measured by `first_update` or the provider marker.
+- **Provider timing:** provider queueing and generation latency are not separately measurable by this plugin. `first_update` includes whatever provider queueing/processing occurs before the first meaningful update, so it cannot isolate provider-internal time; diagnostics are not a provider benchmark or speed guarantee.
+
+Large or numerous images/files from earlier turns might make a request heavier, but that is a hypothesis to investigate, not a proven cause. The plugin does not claim to accelerate requests or provide benchmarks.
+
+### Practical lighter continuation (manual, explicit)
+
+If time to first meaningful activity is 20 seconds or more, the existing Desktop ACP pill guidance/menu marks the slow start and offers `What /agy-reset keeps` and `Continue with recent text` (enabled only when idle):
+
+1. Finish or stop the current turn, resolve any pending permission request, and let it settle.
+2. Run `/agy-reset` only when idle. If busy or waiting on a permission request, it is refused rather than interrupting; no automatic reset happens on a slow wait.
+3. Send a fresh prompt. `/agy-reset` clears only the Antigravity ACP side; the OpenCode transcript is unchanged. The next fresh ACP session gets at most 16,000 characters of recent user/assistant plain text (newest kept; oldest dropped or truncated first) plus the current prompt and its supported attachments. Old media, tools/results, schemas, and reasoning are excluded. Re-attach any earlier file or image that still matters.
+
+There is no automatic `/compact`; Antigravity's `/compact` retains attachments, so compaction is not a reliable substitute for a lighter ACP session without old media. This manual path reduces handoff baggage; it does not guarantee a speedup.
+
+See [Timing diagnostics](#timing-diagnostics) for opt-in measurements.
+
+## Timing diagnostics
+
+Set `ANTIGRAVITY_ACP_TIMING=1` before loading the plugin process (off by default; any other value is ignored) to print `[acp-timing] <phase>=<integer>ms` to stderr. Phases:
+
+- `prepare` — from local `doStream` entry to prompt dispatch, including setup RPCs and local preparation.
+- `initialize`, `authenticate`, `session/new`, `session/resume` — each call's own elapsed time, even on failure.
+- `first_update` — for dispatched prompts, from dispatch to the first nonblank text or thought chunk, or a tool call/update carrying an identifier, name, or title, for that session. It includes provider queueing/processing time up to that update and cannot isolate provider-internal time. It prints at most once for overlapping prompt RPCs on the same session; distinct sessions are independent. It ignores usage reports and updates without meaningful content.
+
+These timings are local elapsed measurements around ACP I/O; they exclude UI rendering time and local validation that rejects a call before it is sent (for example, a failed authentication precondition). Output is fixed phase labels and integer milliseconds only: no identifiers, paths, content, or error details.
 
 ## Development
 
@@ -185,8 +246,10 @@ Set these in the environment of the process that loads the plugin.
 bun install
 bun run typecheck
 bun test
-bun run build
+bun run build --configLoader native
 ```
+
+Native GUI changes are made in `gui/` (loaded from source); see [CONTRIBUTING.md](./CONTRIBUTING.md) for the build command and legacy-bundle details.
 
 ## Contributing & Security
 

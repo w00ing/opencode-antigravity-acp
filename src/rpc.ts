@@ -10,6 +10,9 @@ export interface AcpSessionState {
   readonly acpSessionId: string | null
   readonly connected: boolean
   readonly busy: boolean
+  readonly phase: "preparing" | "waiting" | "started" | null
+  readonly waitMs: number | null
+  readonly firstUpdateMs: number | null
   readonly modelCount: number
   readonly relayedToolCount: number
   readonly lastError: string | null
@@ -35,6 +38,9 @@ const stateSchema = {
     acpSessionId: { anyOf: [{ type: "string" }, { type: "null" }] },
     connected: { type: "boolean" },
     busy: { type: "boolean" },
+    phase: { anyOf: [{ type: "string", enum: ["preparing", "waiting", "started"] }, { type: "null" }] },
+    waitMs: { anyOf: [{ type: "number", minimum: 0 }, { type: "null" }] },
+    firstUpdateMs: { anyOf: [{ type: "number", minimum: 0 }, { type: "null" }] },
     modelCount: { type: "number" },
     relayedToolCount: { type: "number" },
     lastError: { anyOf: [{ type: "string" }, { type: "null" }] },
@@ -48,12 +54,19 @@ const stateSchema = {
     "acpSessionId",
     "connected",
     "busy",
+    "phase",
+    "waitMs",
+    "firstUpdateMs",
     "modelCount",
     "relayedToolCount",
     "lastError",
     "cooldownUntil",
   ],
   additionalProperties: false,
+} as const
+
+const idleChangeErrors = {
+  unavailable: { type: "object", properties: {}, additionalProperties: false },
 } as const
 
 export const AcpRpc = Rpc.define({
@@ -86,10 +99,12 @@ export const AcpRpc = Rpc.define({
         additionalProperties: false,
       },
       output: stateSchema,
+      errors: idleChangeErrors,
     },
     resetSession: {
       input: sessionIdSchema,
       output: stateSchema,
+      errors: idleChangeErrors,
     },
     warmSession: {
       input: {
@@ -117,5 +132,5 @@ export const AcpRpc = Rpc.define({
       },
     },
   },
-  events: {},
+  events: { stateChanged: { schema: sessionIdSchema } },
 })

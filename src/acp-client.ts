@@ -2,7 +2,65 @@ import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptions
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { performance as monotonicPerformance } from "node:perf_hooks"
 import { StringDecoder } from "node:string_decoder"
+import { findConfigOption, markConfigReceipt, selectValues } from "./acp-config.js"
+
+const protocolMessages = {
+  invalid: "Invalid ACP v1 request or response.",
+  version: "Antigravity did not negotiate ACP protocol version 1. Check the installed CLI version.",
+  http: "The ACP agent does not advertise HTTP MCP support.",
+  image: "The ACP agent does not advertise image prompt support.",
+  resume: "The ACP agent does not advertise session resume support.",
+  auth: "ACP authentication failed. Check your Antigravity sign-in and authentication method.",
+  authMethod: "The ACP agent does not offer the selected authentication method. Check your Antigravity authentication settings.",
+}
+
+export class AcpProtocolError extends Error {
+  constructor(reason: keyof typeof protocolMessages = "invalid") {
+    super(protocolMessages[reason])
+    this.name = "AcpProtocolError"
+  }
+}
+
+function record(value: unknown): value is Record<string, any> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function nonblank(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0
+}
+
+function validCwd(value: unknown): boolean {
+  return nonblank(value) && !value.includes("\0") && path.isAbsolute(value)
+}
+
+// After private material crosses the wire, any later error may echo it. Keep
+// only fixed diagnostics used for resume classification and circuit breakers.
+function safeRpcMessage(code: number, message: string, data: ReturnType<typeof breakerData>): string {
+  // Echoed text must not turn a structured pool failure into a global one.
+  if (data?.code === 403 || data?.status === "PERMISSION_DENIED") return "ACP permission denied (code 403)"
+  if (data?.code === 429 || data?.status === "RESOURCE_EXHAUSTED") return "ACP quota exhausted (code 429)"
+  if (/\(code 403\)|PERMISSION_DENIED/i.test(message)) return "ACP permission denied (code 403)"
+  if (/RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)/i.test(message)) return "ACP quota exhausted (code 429)"
+  if (/API error \(attempt \d+\)/i.test(message)) return "ACP API error (attempt 1)"
+  // Keep refusals ineligible for generic approval-mode reconciliation.
+  if (code === -32603 && /auth|denied|denial|forbidden|permission|quota|rate.?limit|cancel|refus|user.*reject|reject.*user|401|403|429/i.test(message)) {
+    return "ACP request refused"
+  }
+  if (code === -32603 && /failed to read session/i.test(message)) return "Failed to read session"
+  if (code === -32002) return "ACP session not found"
+  return "ACP request failed"
+}
+
+function breakerData(data: unknown, code: number) {
+  const result: { status?: string; code?: number } = {}
+  if (code === 429 || code === 403) result.code = code
+  if (!record(data)) return result.code ? result : undefined
+  if (data.status === "RESOURCE_EXHAUSTED" || data.status === "PERMISSION_DENIED") result.status = data.status
+  if (data.code === 403 || (data.code === 429 && code !== 403)) result.code = data.code
+  return result
+}
 
 export class AgyNotFoundError extends Error {
   constructor(binary: string) {
@@ -279,30 +337,28 @@ function cleanDisplayName(raw: string | undefined, fallback: string): string {
   return (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback
 }
 
-// A session result that advertises at least one model, either as `models.availableModels` or as a `model` config option.
-export function hasLiveModelCatalog(sessionResult: any): boolean {
-  const availableModels = sessionResult?.models?.availableModels
-  if (Array.isArray(availableModels) && availableModels.length > 0) return true
+function catalogOptions(sessionResult: any) {
+  const models = sessionResult?.models?.availableModels
+  const availableModels: Array<{ modelId: string; name?: string }> = Array.isArray(models)
+    ? models.filter((m) => record(m) && nonblank(m.modelId) && (m.name == null || typeof m.name === "string"))
+    : []
   const configOptions: Array<any> = Array.isArray(sessionResult?.configOptions)
     ? sessionResult.configOptions
     : []
-  const modelOpt = configOptions.find((c) => c?.id === "model")
-  return Array.isArray(modelOpt?.options) && modelOpt.options.length > 0
+  const modelOpt = findConfigOption(configOptions, "model")
+  return { availableModels, configOptions, baseList: selectValues(modelOpt), current: modelOpt?.currentValue }
+}
+
+export function hasLiveModelCatalog(sessionResult: any): boolean {
+  const { availableModels, baseList } = catalogOptions(sessionResult)
+  return availableModels.length > 0 || baseList.length > 0
 }
 
 export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredModel[] {
-  const availableModels: Array<{ modelId: string; name?: string }> =
-    sessionResult?.models?.availableModels ?? []
-  const configOptions: Array<any> = sessionResult?.configOptions ?? []
-  const modelOpt = configOptions.find((c) => c?.id === "model")
-  const thoughtOpt = configOptions.find((c) => c?.id === "thought_level")
-  const thoughtOrder: string[] = Array.isArray(thoughtOpt?.options)
-    ? thoughtOpt.options.map((o: any) => String(o.value))
-    : ["low", "medium", "high", "xhigh"]
-
-  const baseList: Array<{ value: string; name: string }> = Array.isArray(modelOpt?.options)
-    ? modelOpt.options.map((o: any) => ({ value: String(o.value), name: String(o.name ?? o.value) }))
-    : []
+  const { availableModels, configOptions, baseList, current } = catalogOptions(sessionResult)
+  const thoughtOpt = findConfigOption(configOptions, "thought_level")
+  const efforts = selectValues(thoughtOpt).map((o) => o.value)
+  const thoughtOrder = efforts.length ? efforts : ["low", "medium", "high", "xhigh"]
 
   if (baseList.length === 0 && availableModels.length === 0) {
     return FALLBACK_MODELS
@@ -354,6 +410,16 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
         variants[0]?.acpModelId ??
         base.value
 
+    // A separate effort select describes the current model only. Its values
+    // are not model IDs; retain combined IDs only where AGY advertised them.
+    if (base.value === current) {
+      for (const level of efforts) {
+        if (!variants.some((v) => v.id === level)) {
+          variants.push({ id: level, acpModelId: base.value, thoughtLevel: level })
+        }
+      }
+    }
+
     return {
       id: base.value,
       name: cleanDisplayName(base.name, base.value),
@@ -383,27 +449,21 @@ export function resolveAcpModelTarget(
   variant?: string,
 ): { acpModelId: string; baseModelId: string; thoughtLevel?: string } {
   const found = models.find((m) => m.id === baseModelId)
-  if (!found) {
+  // OpenCode can forward "default" even when no variant override was applied.
+  if (variant && variant !== "default") {
+    const matched = found?.variants.find((v) => v.id === variant)
     return {
       baseModelId,
-      acpModelId: variant ? `${baseModelId}-${variant}` : baseModelId,
-      thoughtLevel: variant || undefined,
+      acpModelId: matched?.acpModelId ?? baseModelId,
+      thoughtLevel: matched?.thoughtLevel ?? variant,
     }
   }
-  if (variant) {
-    const matched = found.variants.find((v) => v.id === variant)
-    if (matched) {
-      return {
-        baseModelId: found.id,
-        acpModelId: matched.acpModelId,
-        thoughtLevel: matched.thoughtLevel,
-      }
-    }
-  }
+  if (!found) return { baseModelId, acpModelId: baseModelId }
   return {
     baseModelId: found.id,
     acpModelId: found.defaultAcpModelId,
-    thoughtLevel: found.variants.find((v) => v.acpModelId === found.defaultAcpModelId)?.thoughtLevel,
+    thoughtLevel: found.defaultAcpModelId === found.id ? undefined
+      : found.variants.find((v) => v.acpModelId === found.defaultAcpModelId)?.thoughtLevel,
   }
 }
 
@@ -423,11 +483,94 @@ export interface AcpProcessOptions {
 }
 
 interface PendingRpc {
+  readonly method: string
+  readonly sessionId?: string
+  cancelled?: boolean
   readonly resolve: (value: any) => void
   readonly reject: (reason?: any) => void
   readonly timer?: ReturnType<typeof setTimeout>
   readonly signal?: AbortSignal
   readonly onAbort?: () => void
+}
+
+/**
+ * A reply can arrive before the stdin callback. Keep the flush receipt's
+ * timeout and abort listener alive independently until the write settles.
+ */
+class PendingWrite {
+  readonly promise: Promise<void>
+  settled = false
+  private timer: ReturnType<typeof setTimeout> | undefined
+  private removeAbort: (() => void) | undefined
+  private resolveWritten!: () => void
+  private rejectWritten!: (err: unknown) => void
+
+  constructor(
+    private readonly active: Set<PendingWrite>,
+    signal: AbortSignal | undefined,
+    abortError: () => unknown,
+    timeoutMs: number | undefined,
+    method: string,
+  ) {
+    this.promise = new Promise<void>((resolve, reject) => {
+      this.resolveWritten = resolve
+      this.rejectWritten = reject
+    })
+    // An ignored observer promise must never surface as an unhandled rejection.
+    this.promise.catch(() => {})
+    this.active.add(this)
+
+    if (timeoutMs && timeoutMs > 0) {
+      this.timer = setTimeout(() => {
+        const err = new Error(`ACP request ${method} timed out after ${timeoutMs}ms`)
+        ;(err as any).acpTimeout = true
+        this.reject(err)
+      }, timeoutMs)
+    }
+
+    if (signal) {
+      const onAbort = () => this.reject(abortError())
+      try {
+        signal.addEventListener("abort", onAbort, { once: true })
+        this.removeAbort = () => {
+          try {
+            signal.removeEventListener("abort", onAbort)
+          } catch {}
+        }
+      } catch {}
+    }
+  }
+
+  resolve(): void {
+    if (this.settled) return
+    this.cleanup()
+    this.resolveWritten()
+  }
+
+  reject(err: unknown): void {
+    if (this.settled) return
+    this.cleanup()
+    this.rejectWritten(err)
+  }
+
+  private cleanup(): void {
+    this.settled = true
+    if (this.timer) clearTimeout(this.timer)
+    this.removeAbort?.()
+    this.removeAbort = undefined
+    this.active.delete(this)
+  }
+}
+
+function rejectBeforeWrite(err: unknown, onWrite?: (written: Promise<void>) => void): Promise<never> {
+  if (onWrite) {
+    const written = Promise.reject(err)
+    written.catch(() => {})
+    try {
+      onWrite(written)
+    } catch {}
+  }
+  return Promise.reject(err)
 }
 
 const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024
@@ -524,10 +667,104 @@ export function buildAgySpawnOptions(
   }
 }
 
+type AcpTimingPhase = "initialize" | "authenticate" | "session/new" | "session/resume" | "first_update"
+
+type TimingTurn = { startedAt: number; emitted: boolean; ids: Set<number> }
+
+type PromptTimingIntent = { readonly sessionId: string; id?: number }
+
+const monotonicNow = (): number => monotonicPerformance.now()
+
+function oneShotPermissionIds(params: any): Set<string> | undefined {
+  if (!record(params?.toolCall) || !nonblank(params.toolCall.toolCallId) ||
+      !Array.isArray(params.options) || !params.options.length) return
+  const { title, name, kind, locations } = params.toolCall
+  if ([title, name, kind].some((v) => v != null && !nonblank(v)) ||
+      (locations != null && (!Array.isArray(locations) || locations.some((loc) =>
+        !record(loc) || !nonblank(loc.path) || (loc.line != null && !Number.isSafeInteger(loc.line)))))) return
+  const ids = new Set<string>()
+  const once = new Set<string>()
+  for (const option of params.options) {
+    if (!record(option) || !nonblank(option.optionId) || ids.has(option.optionId) ||
+        !nonblank(option.name) || !["allow_once", "allow_always", "reject_once", "reject_always"].includes(option.kind)) return
+    ids.add(option.optionId)
+    if (option.kind === "allow_once" || option.kind === "reject_once") once.add(option.optionId)
+  }
+  return once.size ? once : undefined
+}
+
+function validFormField(field: unknown): boolean {
+  if (!record(field)) return false
+  if (["number", "integer", "boolean"].includes(field.type)) return true
+  if (field.type !== "string" && field.type !== "array") return false
+  const choices = field.type === "array" ? field.items : field
+  if (!record(choices) || (choices.type != null && choices.type !== "string")) return false
+  if (choices.enum != null) {
+    return Array.isArray(choices.enum) && choices.enum.length > 0 && choices.enum.every((v) => typeof v === "string")
+  }
+  const variants = choices.oneOf ?? choices.anyOf
+  if (variants == null) return field.type === "string"
+  return Array.isArray(variants) && variants.length > 0 && variants.every((v) => typeof v?.const === "string")
+}
+
+function validForm(params: any): boolean {
+  if (!record(params) || params.mode !== "form" || !nonblank(params.message)) return false
+  // Request-scoped forms are valid but have no session turn to own the interaction.
+  if ("requestId" in params) {
+    if ("sessionId" in params || "toolCallId" in params ||
+        !(Number.isSafeInteger(params.requestId) || nonblank(params.requestId))) return false
+  } else if (!nonblank(params.sessionId) || (params.toolCallId != null && !nonblank(params.toolCallId))) {
+    return false
+  }
+  const schema = params.requestedSchema
+  return schema?.type === "object" && record(schema.properties) &&
+    Object.values(schema.properties).every(validFormField) &&
+    (schema.required == null || (Array.isArray(schema.required) &&
+      schema.required.every((key: unknown) => nonblank(key) && Object.hasOwn(schema.properties, key))))
+}
+
+function validFormContent(schema: any, content: unknown): content is Record<string, unknown> {
+  if (!record(content) || schema.required?.some((key: string) => !Object.hasOwn(content, key))) return false
+  return Object.entries(content).every(([key, value]) => {
+    if (!Object.hasOwn(schema.properties, key)) return false
+    const field = schema.properties[key]
+    if (field.type === "boolean") return typeof value === "boolean"
+    if (field.type === "number") return Number.isFinite(value)
+    if (field.type === "integer") return Number.isSafeInteger(value)
+    const multiple = field.type === "array"
+    const choices = multiple ? field.items : field
+    const variants = choices.oneOf ?? choices.anyOf
+    const validChoice = (v: unknown) => typeof v === "string" &&
+      (choices.enum == null || (Array.isArray(choices.enum) && choices.enum.includes(v))) &&
+      (variants == null || (Array.isArray(variants) && variants.some((item: any) => item?.const === v)))
+    return multiple ? Array.isArray(value) && value.every(validChoice) : validChoice(value)
+  })
+}
+
+export function isMeaningfulFirstResponseUpdate(update: AcpSessionUpdate): boolean {
+  const kind = update.sessionUpdate
+  if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
+    const text = (update.content as { text?: unknown } | undefined)?.text
+    return typeof text === "string" && text.trim().length > 0
+  }
+  if (kind !== "tool_call" && kind !== "tool_call_update") return false
+  return [update.toolCallId, update.name, update.title].some((v) => typeof v === "string" && v.trim().length > 0)
+}
+
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
   private pending = new Map<number, PendingRpc>()
+  private pendingWrites = new Set<PendingWrite>()
+  private interactions = new Map<string | number, { sessionId: string; cancel: () => void }>()
+  private capabilities?: { http: boolean; images: boolean; resume: boolean; close: boolean }
+  private authMethodIds?: Set<string>
+  private sentPrivateParams: boolean
+
+  get supportsHttpMcp(): boolean { return this.capabilities?.http === true }
+  get supportsImages(): boolean { return this.capabilities?.images === true }
+  get supportsResume(): boolean { return this.capabilities?.resume === true }
+  get supportsClose(): boolean { return this.capabilities?.close === true }
   private buffer = ""
   private decoder = new StringDecoder("utf8")
   private stderrDecoder = new StringDecoder("utf8")
@@ -537,9 +774,14 @@ export class AcpProcess {
   private exitNotified = false
   private binary: string
   private readonly injected: boolean
+  private readonly timingEnabled = process.env.ANTIGRAVITY_ACP_TIMING === "1"
+  private readonly timingTurns = new Map<string, TimingTurn>()
+  private readonly promptTimingIntents = new WeakMap<object, PromptTimingIntent>()
 
   constructor(private readonly options: AcpProcessOptions, child?: ChildProcessWithoutNullStreams) {
-    const args = ["acp", "--stdio", "--process-per-session"]
+    if (!validCwd(options.cwd)) throw new AcpProtocolError()
+    const args = ["acp", "--stdio"]
+    if (process.env.ANTIGRAVITY_ACP_PROCESS_PER_SESSION === "1") args.push("--process-per-session")
     if (options.dangerouslySkipPermissions) {
       args.push("--dangerously-skip-permissions")
     }
@@ -550,6 +792,8 @@ export class AcpProcess {
     const binary = options.binaryPath ?? (child ? "agy" : resolveAgyBinary())
     this.binary = binary
     this.injected = child !== undefined
+    // Non-OAuth launches can inherit key material before the first RPC.
+    this.sentPrivateParams = !this.injected && ["gemini-api-key", "agent-platform"].includes(resolveAcpAuthMethod())
     this.proc = child ?? (spawn(binary, args, buildAgySpawnOptions(options)) as ChildProcessWithoutNullStreams)
 
     this.proc.stdin.on("error", () => this.transportLost("stdin_error"))
@@ -689,11 +933,14 @@ export class AcpProcess {
   private close(err: Error): void {
     if (this.closeError) return
     this.closeError = err
-    // A complete final JSON response may be missing only the newline.
-    if (err instanceof AcpTransportClosedError && this.pending.size && this.buffer.trim()) {
-      this.handleLine(this.buffer, true)
+    // A complete final JSON reply or session/update may be missing only the newline.
+    if (err instanceof AcpTransportClosedError && this.buffer.trim()) {
+      try {
+        this.handleLine(this.buffer, true)
+      } catch {}
     }
     this.buffer = ""
+    this.interactions.clear()
     for (const [id, entry] of this.pending) {
       if (entry.timer) clearTimeout(entry.timer)
       if (entry.signal && entry.onAbort) {
@@ -704,6 +951,7 @@ export class AcpProcess {
       this.pending.delete(id)
       entry.reject(err)
     }
+    for (const entry of [...this.pendingWrites]) entry.reject(err)
   }
 
   private handleLine(line: string, final = false): void {
@@ -711,114 +959,259 @@ export class AcpProcess {
     try {
       msg = JSON.parse(line)
     } catch {
-      if (final) return
-      this.options.onLog?.("warn", "Ignoring malformed ACP JSON line", {
-        line: line.slice(0, 500),
-      })
+      if (!final) this.options.onLog?.("warn", "Ignoring malformed ACP JSON line")
       return
     }
-    if (final && (msg?.id == null || msg.method !== undefined || (msg.result === undefined && !msg.error))) return
+    if (!record(msg)) return
 
-    // Response to an outbound request
-    if (msg.id !== undefined && msg.method === undefined) {
-      const entry = this.pending.get(Number(msg.id))
-      if (!entry) {
-        this.options.onLog?.("debug", "Ignoring late ACP response for removed request", {
-          id: msg.id,
-        })
-        return
-      }
+    // Requests in the opposite direction have their own ID space.
+    if (typeof msg.method !== "string" || "result" in msg || "error" in msg) {
+      if (!Number.isSafeInteger(msg.id)) return
+      const entry = this.pending.get(msg.id)
+      if (!entry) return
       if (entry.timer) clearTimeout(entry.timer)
       if (entry.signal && entry.onAbort) {
         try {
           entry.signal.removeEventListener("abort", entry.onAbort)
         } catch {}
       }
-      this.pending.delete(Number(msg.id))
-      if (msg.error) {
-        const err = new Error(
-          typeof msg.error.message === "string"
-            ? `${msg.error.message}${msg.error.code !== undefined ? ` (ACP code ${msg.error.code})` : ""}`
-            : JSON.stringify(msg.error),
-        )
-        ;(err as any).acpCode = msg.error.code
-        ;(err as any).acpData = msg.error.data
-        entry.reject(err)
+      this.finishRequest(msg.id, entry)
+      const invalid = msg.jsonrpc !== "2.0" || "method" in msg || "params" in msg ||
+        ("result" in msg) === ("error" in msg) ||
+        ("error" in msg && (!record(msg.error) || !Number.isSafeInteger(msg.error.code) ||
+          typeof msg.error.message !== "string"))
+      const failure = invalid ? new AcpProtocolError() : !msg.error && this.validateReply(entry, msg.result)
+      if (failure) {
+        entry.reject(failure)
+        if (entry.method === "initialize") void this.retire(failure)
+      } else if (msg.error) {
+        const { code, message, data } = msg.error
+        if (entry.method === "session/close" && code === -32002) {
+          // A missing session is already closed (ACP v1 session setup).
+          entry.resolve({})
+          return
+        }
+        const acpCode = !this.sentPrivateParams || [-32700, -32600, -32601, -32602, -32603, -32000, -32002].includes(code)
+          ? code : undefined
+        const details = { acpCode, acpData: breakerData(data, code) }
+        if (entry.method === "authenticate" || code === -32000 || code === -32601) {
+          const err = entry.method === "authenticate" || code === -32000
+            ? new AcpProtocolError("auth") : new Error("Unsupported ACP method")
+          entry.reject(Object.assign(err, details))
+        } else {
+          const summary = this.sentPrivateParams ? safeRpcMessage(code, message, details.acpData) : message
+          const suffix = acpCode === undefined ? "" : ` (ACP code ${acpCode})`
+          entry.reject(Object.assign(new Error(summary + suffix), details))
+        }
       } else {
+        if (Array.isArray(msg.result?.configOptions)) markConfigReceipt(msg.result.configOptions)
         entry.resolve(msg.result)
       }
       return
     }
 
-    // Server -> Client request (e.g. session/request_permission)
-    if (msg.id !== undefined && typeof msg.method === "string") {
-      void this.handleServerRequest(msg.id, msg.method, msg.params)
+    if (msg.jsonrpc !== "2.0" || !nonblank(msg.method)) return
+    if ("id" in msg) {
+      if (!final && (typeof msg.id === "string" || Number.isSafeInteger(msg.id))) {
+        void this.handleServerRequest(msg.id, msg.method, msg.params)
+      }
       return
     }
 
-    // Notification
-    if (msg.method === "session/update" && msg.params?.update) {
-      const sid = String(msg.params.sessionId ?? "")
-      this.options.onUpdate?.(sid, msg.params.update as AcpSessionUpdate)
+    if (msg.method === "session/update" && record(msg.params) && nonblank(msg.params.sessionId) &&
+        record(msg.params.update) && nonblank(msg.params.update.sessionUpdate)) {
+      const sid = msg.params.sessionId
+      const update = msg.params.update as AcpSessionUpdate
+      if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+        markConfigReceipt(update.configOptions)
+      }
+      if (this.timingEnabled) this.recordFirstUpdate(sid, update)
+      this.options.onUpdate?.(sid, update)
     }
+  }
+
+  // Validate before settling the original promise, including synchronous replies and EOF.
+  private validateReply(entry: PendingRpc, result: any): AcpProtocolError | undefined {
+    if (entry.method === "initialize") {
+      if (!record(result) || result.protocolVersion !== 1) return new AcpProtocolError("version")
+      const caps = result.agentCapabilities
+      if (caps != null && !record(caps)) return new AcpProtocolError()
+      const methods = result.authMethods
+      if (methods != null && (!Array.isArray(methods) ||
+          !methods.every((method) => record(method) && nonblank(method.id)))) return new AcpProtocolError("authMethod")
+      // Terminal methods require a separate interactive invocation, not authenticate.
+      this.authMethodIds = methods == null ? undefined : new Set(methods
+        .filter((method: { type?: string }) => method.type !== "terminal")
+        .map((method: { id: string }) => method.id))
+      this.capabilities = {
+        http: caps?.mcpCapabilities?.http === true,
+        images: caps?.promptCapabilities?.image === true,
+        resume: record(caps?.sessionCapabilities?.resume),
+        close: record(caps?.sessionCapabilities?.close),
+      }
+    } else if (entry.method === "authenticate") {
+      if (!record(result)) return new AcpProtocolError("auth")
+    } else if (entry.method.startsWith("session/")) {
+      if (!record(result)) return new AcpProtocolError()
+      if (entry.method === "session/new") {
+        if (!nonblank(result.sessionId)) return new AcpProtocolError()
+      } else if ("sessionId" in result && result.sessionId !== entry.sessionId) return new AcpProtocolError()
+      if (entry.method === "session/prompt" &&
+          (!["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"].includes(result.stopReason) ||
+            (result.usage != null && !record(result.usage)))) return new AcpProtocolError()
+    }
+  }
+
+  private reportTiming(phase: AcpTimingPhase, startedAt: number): void {
+    try {
+      const ms = Math.max(0, Math.round(monotonicNow() - startedAt)) || 0
+      process.stderr.write(`[acp-timing] ${phase}=${ms}ms\n`)
+    } catch {}
+  }
+
+  private observe<T>(pending: Promise<T>, done: () => void): Promise<T> {
+    if (!this.timingEnabled) return pending
+    const safe = () => {
+      try { done() } catch {}
+    }
+    pending.then(safe, safe)
+    return pending
+  }
+
+  private activateTimingTurn(payload: unknown): void {
+    if (typeof payload !== "object" || payload === null) return
+    const msg = payload as { id?: unknown; method?: unknown; params?: unknown }
+    if (msg.method !== "session/prompt" || typeof msg.id !== "number") return
+    const params = msg.params
+    if (typeof params !== "object" || params === null) return
+    const intent = this.promptTimingIntents.get(params)
+    if (!intent) return
+    intent.id = msg.id
+    this.promptTimingIntents.delete(params)
+    if (!this.pending.has(msg.id)) return
+    let turn = this.timingTurns.get(intent.sessionId)
+    if (turn) {
+      for (const tracked of [...turn.ids]) if (!this.pending.has(tracked)) turn.ids.delete(tracked)
+      if (turn.ids.size === 0) turn = undefined
+    }
+    if (!turn) {
+      turn = { startedAt: monotonicNow(), emitted: false, ids: new Set<number>() }
+      this.timingTurns.set(intent.sessionId, turn)
+    }
+    turn.ids.add(msg.id)
+  }
+
+  private trackTimedPrompt(
+    params: object,
+    intent: PromptTimingIntent,
+    pending: Promise<AcpPromptResult>,
+  ): Promise<AcpPromptResult> {
+    if (this.promptTimingIntents.delete(params)) return pending
+    const id = intent.id
+    if (id === undefined) return pending
+    const sessionId = intent.sessionId
+    if (!this.pending.has(id)) {
+      const turn = this.timingTurns.get(sessionId)
+      if (turn && turn.ids.delete(id) && turn.ids.size === 0 && this.timingTurns.get(sessionId) === turn) {
+        this.timingTurns.delete(sessionId)
+      }
+      return pending
+    }
+    const entry = this.timingTurns.get(sessionId)
+    if (!entry?.ids.has(id)) return pending
+    return this.observe(pending, () => {
+      entry.ids.delete(id)
+      if (entry.ids.size === 0 && this.timingTurns.get(sessionId) === entry) {
+        this.timingTurns.delete(sessionId)
+      }
+    })
+  }
+
+  private recordFirstUpdate(sessionId: string, update: AcpSessionUpdate): void {
+    const turn = this.timingTurns.get(sessionId)
+    if (!turn || turn.emitted || !isMeaningfulFirstResponseUpdate(update)) return
+    let live = false
+    for (const id of [...turn.ids]) {
+      if (this.pending.has(id)) live = true
+      else turn.ids.delete(id)
+    }
+    if (!live) {
+      if (this.timingTurns.get(sessionId) === turn) this.timingTurns.delete(sessionId)
+      return
+    }
+    turn.emitted = true
+    this.reportTiming("first_update", turn.startedAt)
+  }
+
+  private livePrompt(sessionId: string): boolean {
+    for (const rpc of this.pending.values()) {
+      if (rpc.method === "session/prompt" && rpc.sessionId === sessionId && !rpc.cancelled) return true
+    }
+    return false
+  }
+
+  private finishRequest(id: number, entry: PendingRpc): void {
+    this.pending.delete(id)
+    // An AGY steering prompt can finish while the original prompt is still live.
+    if (entry.method === "session/prompt" && entry.sessionId && !this.livePrompt(entry.sessionId)) {
+      this.cancelInteractions(entry.sessionId)
+    }
+  }
+
+  private cancelInteractions(sessionId: string): void {
+    for (const item of this.interactions.values()) if (item.sessionId === sessionId) item.cancel()
   }
 
   private async handleServerRequest(id: number | string, method: string, params: any): Promise<void> {
-    if (method === "session/request_permission") {
-      try {
-        const outcome: AcpPermissionOutcome = this.options.onPermissionRequest
-          ? await this.options.onPermissionRequest(params as AcpPermissionRequestParams)
-          : await this.fallbackAutoSelect(params)
-        this.write({ jsonrpc: "2.0", id, result: { outcome } })
-      } catch (err) {
-        this.options.onLog?.("warn", "onPermissionRequest failed; auto-cancelling", {
-          error: err instanceof Error ? err.message : String(err),
-        })
-        this.write({
-          jsonrpc: "2.0",
-          id,
-          result: { outcome: { outcome: "cancelled" } },
-        })
-      }
+    if (this.interactions.has(id)) return
+    const envelope = { jsonrpc: "2.0", id }
+    const permission = method === "session/request_permission"
+    if (!permission && method !== "elicitation/create") {
+      this.write({ ...envelope, error: { code: -32601, message: "Method not found" } })
       return
     }
-
-    if (method === "elicitation/create") {
-      let result: AcpElicitationResponse
-      try {
-        result = this.options.onElicitation
-          ? await this.options.onElicitation((params ?? {}) as AcpElicitationRequestParams)
-          : { action: "decline" }
-      } catch (err) {
-        this.options.onLog?.("warn", "onElicitation failed; cancelling", {
-          error: err instanceof Error ? err.message : String(err),
-        })
-        result = { action: "cancel" }
-      }
-      this.write({ jsonrpc: "2.0", id, result })
+    if (!permission && !validForm(params)) {
+      this.write({ ...envelope, error: { code: -32602, message: "Invalid params" } })
       return
     }
-
-    this.write({
-      jsonrpc: "2.0",
-      id,
-      error: { code: -32601, message: `Unsupported client method: ${method}` },
-    })
+    const sessionId = params?.sessionId
+    const cancelled = permission ? { outcome: { outcome: "cancelled" } } : { action: "cancel" }
+    if (!nonblank(sessionId) || !this.livePrompt(sessionId)) {
+      this.write({ ...envelope, result: cancelled })
+      return
+    }
+    // Use object identity so a late handler cannot answer a subsequently reused ID.
+    const finish = (result: unknown) => {
+      if (this.interactions.get(id) !== item) return
+      this.interactions.delete(id)
+      this.write({ ...envelope, result })
+    }
+    const item = { sessionId, cancel: () => finish(cancelled) }
+    this.interactions.set(id, item)
+    try {
+      if (permission) {
+        const ids = oneShotPermissionIds(params)
+        const choice = ids && await this.options.onPermissionRequest?.(params)
+        if (choice?.outcome === "selected" && ids?.has(choice.optionId)) {
+          finish({ outcome: { outcome: "selected", optionId: choice.optionId } })
+        }
+      } else {
+        const answer = this.options.onElicitation ? await this.options.onElicitation(params) : { action: "decline" as const }
+        if (answer?.action === "decline") finish({ action: "decline" })
+        if (answer?.action === "accept" && validFormContent(params.requestedSchema, answer.content)) {
+          finish({ action: "accept", content: answer.content })
+        }
+      }
+    } catch {
+      this.options.onLog?.("warn", "ACP interaction failed; cancelling")
+    } finally {
+      item.cancel()
+    }
   }
 
-  private async fallbackAutoSelect(params: AcpPermissionRequestParams): Promise<AcpPermissionOutcome> {
-    const opts = params?.options ?? []
-    const allow = opts.find((o) => {
-      const kind = (o.kind ?? "").toLowerCase()
-      const optionId = (o.optionId ?? "").toLowerCase()
-      return kind.includes("allow") || optionId.includes("allow") || optionId.includes("approve")
-    })
-    if (allow) return { outcome: "selected", optionId: allow.optionId }
-    if (opts[0]) return { outcome: "selected", optionId: opts[0].optionId }
-    return { outcome: "cancelled" }
-  }
-
-  private write(payload: unknown): boolean {
+  private write(payload: unknown, writeState?: PendingWrite): boolean {
+    // On transport loss, close() rejects pending writes and RPCs with one
+    // error after draining any final reply, even if stdin fails during exit.
     if (this.isClosed) return false
     if (this.hasExited || !this.proc.stdin.writable || this.proc.stdin.destroyed) {
       this.transportLost("stdin_write")
@@ -831,10 +1224,14 @@ export class AcpProcess {
       return false
     }
     try {
+      if (this.timingEnabled) this.activateTimingTurn(payload)
+    } catch {}
+    try {
       // A false return is backpressure, not failure. The callback can fail
       // asynchronously without a corresponding stream error.
       this.proc.stdin.write(line, (err) => {
         if (err) this.transportLost("stdin_write")
+        else writeState?.resolve()
       })
       return !this.isClosed
     } catch {
@@ -843,29 +1240,45 @@ export class AcpProcess {
     }
   }
 
-  request<T = any>(method: string, params: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<T> {
+  request<T = any>(
+    method: string,
+    params: unknown,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+    onWrite?: (written: Promise<void>) => void,
+  ): Promise<T> {
     if (this.isClosed) {
-      return Promise.reject(this.closeError ?? new AcpTransportClosedError("process_exit"))
+      return rejectBeforeWrite(this.closeError ?? new AcpTransportClosedError("process_exit"), onWrite)
     }
     if (signal?.aborted) {
-      return Promise.reject(
-        (signal.reason as Error | undefined) ?? new Error(`ACP request ${method} aborted`),
-      )
+      const err = (signal.reason as Error | undefined) ?? new Error(`ACP request ${method} aborted`)
+      return rejectBeforeWrite(err, onWrite)
+    }
+    const sessionId = record(params) ? params.sessionId : undefined
+    if (method === "session/prompt" || (record(params) && (
+      (method === "authenticate" && (params._meta != null ||
+        params.methodId === "gemini-api-key" || params.methodId === "agent-platform")) ||
+      (Array.isArray(params.mcpServers) && params.mcpServers.some((server) => server?.headers?.length))
+    ))) {
+      this.sentPrivateParams = true
     }
     const id = this.nextId++
     return new Promise<T>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined
+      let writeState: PendingWrite | undefined
+      let abortErr: Error | undefined
+      const abortError = () => {
+        abortErr ??= (signal?.reason as Error | undefined) ?? new Error(`ACP request ${method} aborted`)
+        return abortErr
+      }
       const onAbort = () => {
         if (this.pending.has(id)) {
           if (timer) clearTimeout(timer)
-          this.pending.delete(id)
+          this.finishRequest(id, entry)
           try {
             signal?.removeEventListener("abort", onAbort)
           } catch {}
-          reject(
-            (signal?.reason as Error | undefined) ??
-              new Error(`ACP request ${method} aborted`),
-          )
+          reject(abortError())
         }
       }
       const cleanup = () => {
@@ -879,25 +1292,37 @@ export class AcpProcess {
       timer =
         timeoutMs && timeoutMs > 0
           ? setTimeout(() => {
-              this.pending.delete(id)
+              this.finishRequest(id, entry)
               try {
                 signal?.removeEventListener("abort", onAbort)
               } catch {}
               const err = new Error(`ACP request ${method} timed out after ${timeoutMs}ms`)
               ;(err as any).acpTimeout = true
+              writeState?.reject(err)
               reject(err)
             }, timeoutMs)
           : undefined
-      this.pending.set(id, { resolve, reject, timer, signal, onAbort })
+      const entry = { method, sessionId, resolve, reject, timer, signal, onAbort }
+      this.pending.set(id, entry)
       if (signal) {
         try {
           signal.addEventListener("abort", onAbort, { once: true })
         } catch {}
       }
-      const ok = this.write({ jsonrpc: "2.0", id, method, params })
+      if (onWrite) {
+        writeState = new PendingWrite(this.pendingWrites, signal, abortError, timeoutMs, method)
+        try {
+          onWrite(writeState.promise)
+        } catch {}
+        // A synchronous observer may abort or dispose; don't send a lost request.
+        if (!this.pending.has(id) || writeState.settled) return
+      }
+      const ok = this.write({ jsonrpc: "2.0", id, method, params }, writeState)
       if (!ok && !this.isClosed && this.pending.delete(id)) {
         cleanup()
-        reject(new Error(`Cannot serialize ACP request ${method}`))
+        const err = new Error(`Cannot serialize ACP request ${method}`)
+        writeState?.reject(err)
+        reject(err)
       }
     })
   }
@@ -907,7 +1332,8 @@ export class AcpProcess {
   }
 
   initialize(): Promise<any> {
-    return this.request(
+    const startedAt = this.timingEnabled ? monotonicNow() : 0
+    const pending = this.request(
       "initialize",
       {
         protocolVersion: 1,
@@ -918,17 +1344,22 @@ export class AcpProcess {
       },
       15_000,
     )
+    return this.observe(pending, () => this.reportTiming("initialize", startedAt))
   }
 
   newSession(params: {
     readonly cwd: string
     readonly mcpServers?: readonly AcpMcpServerHttp[]
   }): Promise<any> {
+    if (!this.capabilities || !validCwd(params?.cwd)) return Promise.reject(new AcpProtocolError())
+    if (params.mcpServers?.length && !this.supportsHttpMcp) return Promise.reject(new AcpProtocolError("http"))
     const payload: any = {
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
-    return this.request("session/new", payload, 30_000)
+    const startedAt = this.timingEnabled ? monotonicNow() : 0
+    const pending = this.request("session/new", payload, 30_000)
+    return this.observe(pending, () => this.reportTiming("session/new", startedAt))
   }
 
   resumeSession(params: {
@@ -936,23 +1367,31 @@ export class AcpProcess {
     readonly cwd: string
     readonly mcpServers?: readonly AcpMcpServerHttp[]
   }): Promise<any> {
+    if (!this.supportsResume) return Promise.reject(new AcpProtocolError("resume"))
+    if (!validCwd(params?.cwd) || !nonblank(params.sessionId)) return Promise.reject(new AcpProtocolError())
+    if (params.mcpServers?.length && !this.supportsHttpMcp) return Promise.reject(new AcpProtocolError("http"))
     const payload: any = {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
-    return this.request("session/resume", payload, 20_000)
+    const startedAt = this.timingEnabled ? monotonicNow() : 0
+    const pending = this.request("session/resume", payload, 20_000)
+    return this.observe(pending, () => this.reportTiming("session/resume", startedAt))
   }
 
   setModel(sessionId: string, modelId: string): Promise<any> {
+    if (!nonblank(sessionId)) return Promise.reject(new AcpProtocolError())
     return this.request("session/set_model", { sessionId, modelId }, 10_000)
   }
 
   setMode(sessionId: string, modeId: string): Promise<any> {
+    if (!nonblank(sessionId)) return Promise.reject(new AcpProtocolError())
     return this.request("session/set_mode", { sessionId, modeId }, 10_000)
   }
 
   setConfigOption(sessionId: string, configId: string, value: string): Promise<any> {
+    if (!nonblank(sessionId)) return Promise.reject(new AcpProtocolError())
     return this.request("session/set_config_option", { sessionId, configId, value }, 10_000)
   }
 
@@ -961,15 +1400,14 @@ export class AcpProcess {
    * Uses the official `authenticate` method with `{ methodId }`:
    * explicit `ANTIGRAVITY_ACP_AUTH_METHOD` wins, else `GEMINI_API_KEY`
    * selects `gemini-api-key`, else thin consumer default `oauth-personal`.
-   * Benign already-authenticated errors resolve `undefined` so cached/env
-   * auth keeps working seamlessly. Unknown servers resolve `undefined`.
+   * Never infer success from agent error text.
    */
   async authenticate(params?: AcpAuthenticateParams): Promise<any | undefined> {
-    const rawMethod = params?.methodId
-    const methodId =
-      rawMethod && (KNOWN_AUTH_METHODS as readonly string[]).includes(rawMethod)
-        ? rawMethod
-        : resolveAcpAuthMethod()
+    const methodId = params?.methodId ?? resolveAcpAuthMethod()
+    if (!KNOWN_AUTH_METHODS.includes(methodId) || (this.authMethodIds && !this.authMethodIds.has(methodId)) ||
+        (params?.apiKey && methodId !== "gemini-api-key")) {
+      throw new AcpProtocolError("authMethod")
+    }
     if (
       methodId === "gemini-api-key" &&
       !process.env.GEMINI_API_KEY?.trim() &&
@@ -983,31 +1421,58 @@ export class AcpProcess {
     if (params?.apiKey) {
       payload._meta = { apiKey: params.apiKey }
     }
-    try {
-      return await this.request("authenticate", payload, 10_000)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (/Method not found|Unsupported client method|-32601/.test(msg)) return undefined
-      if (/already (authenticated|logged in|signed in)/i.test(msg)) return undefined
-      throw err
-    }
+    const startedAt = this.timingEnabled ? monotonicNow() : 0
+    const pending = this.request("authenticate", payload, 10_000)
+    return this.observe(pending, () => this.reportTiming("authenticate", startedAt))
   }
 
   prompt(
     sessionId: string,
     prompt: readonly AcpContentBlock[],
-    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+    options?: {
+      readonly signal?: AbortSignal
+      readonly timeoutMs?: number
+      readonly onWrite?: (written: Promise<void>) => void
+    },
   ): Promise<AcpPromptResult> {
-    return this.request("session/prompt", { sessionId, prompt }, options?.timeoutMs ?? 0, options?.signal)
+    const onWrite = options?.onWrite
+    if (!nonblank(sessionId) || !Array.isArray(prompt)) return rejectBeforeWrite(new AcpProtocolError(), onWrite)
+    if (!this.supportsImages && prompt.some((block) => block?.type === "image")) {
+      return rejectBeforeWrite(new AcpProtocolError("image"), onWrite)
+    }
+    const params = { sessionId, prompt }
+    const intent: PromptTimingIntent | undefined = this.timingEnabled ? { sessionId } : undefined
+    if (intent) this.promptTimingIntents.set(params, intent)
+    let pending: Promise<AcpPromptResult>
+    try {
+      const timeoutMs = options?.timeoutMs ?? 0
+      const signal = options?.signal
+      pending = onWrite
+        ? this.request<AcpPromptResult>("session/prompt", params, timeoutMs, signal, onWrite)
+        : this.request<AcpPromptResult>("session/prompt", params, timeoutMs, signal)
+    } catch (err) {
+      if (intent) this.promptTimingIntents.delete(params)
+      throw err
+    }
+    if (!intent) return pending
+    return this.trackTimedPrompt(params, intent, pending)
   }
 
   notifyCancel(sessionId: string): void {
-    this.notify("session/cancel", { sessionId })
+    this.sendCancel(sessionId)
   }
 
   cancel(sessionId: string): Promise<boolean> {
-    const ok = this.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } })
-    return Promise.resolve(ok)
+    return Promise.resolve(this.sendCancel(sessionId))
+  }
+
+  private sendCancel(sessionId: string): boolean {
+    if (!nonblank(sessionId)) return false
+    for (const rpc of this.pending.values()) {
+      if (rpc.method === "session/prompt" && rpc.sessionId === sessionId) rpc.cancelled = true
+    }
+    this.cancelInteractions(sessionId)
+    return this.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } })
   }
 
   killImmediate(): void {
@@ -1015,7 +1480,9 @@ export class AcpProcess {
   }
 
   closeSession(sessionId: string): Promise<any> {
-    return this.request("session/close", { sessionId }, 5_000).catch(() => undefined)
+    if (!this.supportsClose) return Promise.resolve(undefined)
+    if (!nonblank(sessionId)) return Promise.reject(new AcpProtocolError())
+    return this.request("session/close", { sessionId }, 5_000)
   }
 
   dispose(): Promise<void> {
@@ -1068,7 +1535,8 @@ export async function discoverAcpModels(
     // An empty answer must not become FALLBACK_MODELS, which would replace a valid cached catalog.
     const catalog = hasLiveModelCatalog(sess) ? buildModelCatalog(sess) : []
     if (sess?.sessionId) {
-      await proc.closeSession(String(sess.sessionId))
+      // Discovery owns this disposable process; optional cleanup cannot invalidate its catalog.
+      await proc.closeSession(sess.sessionId).catch(() => undefined)
     }
     return catalog
   } finally {
