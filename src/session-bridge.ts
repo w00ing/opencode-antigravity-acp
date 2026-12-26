@@ -277,6 +277,13 @@ interface ActiveTurn {
   /** Reader yielded at an inbox boundary; no tool pairs cross this boundary. */
   awaitingSteer?: ReturnType<typeof setTimeout>
   writingSteers?: boolean
+  /** Owns the completed host batch until its HTTP callers have been released. */
+  heldStep?: {
+    readonly done: Promise<boolean>
+    finish(outcome: "resume" | "halt" | "discard"): void
+    check?(): void
+    fail?(stop: () => void): void
+  }
   hasFollowUp?: boolean
   yieldAfterWrites?: boolean
   readonly modelID: string
@@ -321,6 +328,7 @@ interface PromptOwner {
   readonly release: () => void
   pending: number
   dispatched: number
+  readonly pendingReplies: Set<number>
   winningDispatch: number
   preamble?: boolean
   handoff?: boolean
@@ -478,6 +486,10 @@ const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "ge
  * proc. If it hangs, the proc is torn down so the replacement starts clean.
  */
 const SETTLING_PROMPT_TIMEOUT_MS = 2000
+
+// agy normally retires a superseded prompt within a few milliseconds. A
+// peer that needs the tool result to reply must still be able to progress.
+const STEER_HANDOFF_CAP_MS = 200
 
 async function settlementTimedOut(settling: Promise<void>): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -1814,7 +1826,7 @@ export class SessionBridgeManager {
     const detachedCallIds =
       !turn.controller && turn.dispatchedCallIds.size > 0 ? new Set(turn.dispatchedCallIds) : undefined
 
-    this.clearTurnWaits(turn, mcpReason)
+    this.clearTurnWaits(turn, mcpReason, "halt")
     if (turn.controller || detachedCallIds) {
       this.finishYieldedStep(s, turn, rawFinish)
       if (detachedCallIds) this.recordDetachedStop(s, detachedCallIds, turn.bufferedParts)
@@ -1861,7 +1873,8 @@ export class SessionBridgeManager {
     this.notifyChanged(sessionID)
   }
 
-  private clearTurnWaits(turn: ActiveTurn, text: string): void {
+  private clearTurnWaits(turn: ActiveTurn, text: string, outcome: "halt" | "discard" = "discard"): void {
+    turn.heldStep?.finish(outcome)
     if (turn.awaitingSteer) clearTimeout(turn.awaitingSteer)
     turn.awaitingSteer = undefined
     turn.guard?.stop()
@@ -2464,6 +2477,7 @@ export class SessionBridgeManager {
     const { proc, acpSessionId, modelID, generation } = turn
     const owner: PromptOwner = {
       turn, proc, acpSessionId, modelID, generation, pending: 0, dispatched: 0, winningDispatch: 0,
+      pendingReplies: new Set(),
       harnessStep: turn.harness ? {} : undefined,
       release() {
         if (owner.cancelTimer) clearTimeout(owner.cancelTimer)
@@ -3457,6 +3471,7 @@ export class SessionBridgeManager {
 
       if (API_ERROR_ABORT_PATTERN.test(text)) {
         const kind = isGlobalBreakerError(text) ? "global" : "pool"
+        turn.heldStep?.finish("halt")
         turn.abortedOnApiError = true
         turn.breakerSeverity = kind
         if (kind === "global") {
@@ -3724,6 +3739,7 @@ export class SessionBridgeManager {
       // severity at most once, before releasing the shared barrier.
       if (turn.breakerSeverity === "global" || turn.breakerSeverity === kind ||
           s.proc !== proc || s.acpSessionId !== acpSessionId || !this.activeProcs.has(proc)) return
+      if (active) turn.heldStep?.finish("halt")
       turn.abortedOnApiError = true
       turn.breakerSeverity = kind
       this.tripSettlingPromptBreaker(s, proc, acpSessionId, modelID, error.message, kind)
@@ -3748,12 +3764,19 @@ export class SessionBridgeManager {
     }
     s.lastError = error.message
     if (turn.hasFollowUp) {
-      this.finishTurnCleanStop(s, turn, "Antigravity ACP could not complete the turn. Check the result before resending.", "acp_prompt_failed", true)
-      this.cancelTurn(s, turn)
+      const stop = () => {
+        this.finishTurnCleanStop(s, turn, "Antigravity ACP could not complete the turn. Check the result before resending.", "acp_prompt_failed", true)
+        this.cancelTurn(s, turn)
+        this.notifyChanged(s.sessionID)
+      }
+      // The original RPC failed, not the tool that OpenCode already ran.
+      // Keep its real result and still surface the terminal prompt failure.
+      if (turn.heldStep?.fail) return turn.heldStep.fail(stop)
+      return stop()
     } else {
       const detached = !turn.controller && turn.dispatchedCallIds.size ? new Set(turn.dispatchedCallIds) : undefined
       if (turn.awaitingSteer) s.pendingSteerFailure = error.message
-      this.clearTurnWaits(turn, error.message)
+      this.clearTurnWaits(turn, error.message, "halt")
       if (detached) {
         this.closeOpenBlocks(turn)
         this.finishUnconfirmedNativeTools(turn)
@@ -3768,7 +3791,13 @@ export class SessionBridgeManager {
   private trackReply(s: BridgeSession, owner: PromptOwner, reply: Promise<AcpPromptResult>, batch?: { warned: boolean }): void {
     owner.pending++
     const dispatch = ++owner.dispatched
+    owner.pendingReplies.add(dispatch)
     const { turn } = owner
+    const settled = () => {
+      owner.pendingReplies.delete(dispatch)
+      if (s.settlingOwner === owner) turn.heldStep?.check?.()
+      this.settlePrompt(s, owner)
+    }
     void reply.then(
       (result) => {
         if (!batch) {
@@ -3790,14 +3819,14 @@ export class SessionBridgeManager {
             }
           }
         }
-        this.settlePrompt(s, owner)
+        settled()
       },
       (error) => {
         if (!batch && !(error instanceof AcpTransportClosedError || error instanceof AcpProtocolError)) {
           this.settleInitialPrompt(s, owner, "rejected")
         }
         this.promptFailed(s, owner, error, batch)
-        this.settlePrompt(s, owner)
+        settled()
       },
     )
   }
@@ -3828,6 +3857,25 @@ export class SessionBridgeManager {
         this.rejectLostRelay(s, turn)
         return false
       }
+      // Publish ownership before the async project check, not just when the
+      // handoff timer starts. A competing reader must not take these IDs.
+      let timer: ReturnType<typeof setTimeout> | undefined
+      if (turn.harness && turn.dispatchedCallIds.size && results.size) {
+        let resolve!: (resumable: boolean) => void
+        const held: NonNullable<ActiveTurn["heldStep"]> = {
+          done: new Promise<boolean>(done => { resolve = done }),
+          finish(outcome) {
+            if (turn.heldStep !== held) return
+            turn.heldStep = undefined
+            if (timer) clearTimeout(timer)
+            // A breaker must halt immediately, even before the last write
+            // drains. It is not a failure of the already completed tool.
+            if (outcome !== "discard") returnResults()
+            resolve(outcome === "resume")
+          },
+        }
+        turn.heldStep = held
+      }
       if (turn.harness) {
         if (!current()) return
         const available = stepTools(options)
@@ -3857,9 +3905,7 @@ export class SessionBridgeManager {
           return
         }
       }
-      const release = () => {
-        if (!current()) return
-        turn.writingSteers = false
+      function returnResults() {
         for (const id of turn.dispatchedCallIds) {
           const call = turn.pendingMcpCalls.get(id)
           if (!call) continue // Already aborted by the ACP host.
@@ -3876,6 +3922,12 @@ export class SessionBridgeManager {
           call.resolve({ content: [{ type: "text", text: result.text }], isError })
         }
         turn.dispatchedCallIds.clear()
+      }
+      const release = () => {
+        if (!current()) return
+        turn.writingSteers = false
+        if (turn.heldStep) turn.heldStep.finish("resume")
+        else returnResults()
         turn.guard?.syncWaits()
         if (turn.yieldAfterWrites) {
           turn.yieldAfterWrites = false
@@ -3885,6 +3937,8 @@ export class SessionBridgeManager {
         if (!turn.flushTimer && turn.pendingMcpCalls.size) this.scheduleFlushToolCalls(s, turn)
       }
       if (delivery?.unverified) this.emitStatus(turn, DELIVERY_UNAVAILABLE)
+      // A completed step owns its results during preflight even without a
+      // steer. Only new, verified inputs below can install a handoff gate.
       if (!delivery || delivery.unverified || !delivery.inputs.length) return release()
 
       // A local refusal is not a failed transport write. Keep the real tool
@@ -3942,14 +3996,43 @@ export class SessionBridgeManager {
         this.trackReply(s, owner, reply, batch)
         writes.push(write ?? Promise.reject(new Error("Steer write not confirmed")))
       }
-      // Each reply can itself be waiting for MCP. Gate only on *all* writes,
-      // but keep both writes and replies in the turn's settlement barrier.
+      // Stdin and MCP are separate transports. A flushed write alone can
+      // race the tool response and let agy start the superseded answer.
+      // After *all* writes, wait for all predecessors of the last dispatch
+      // (including intermediate steers), never the RPC that owns the result.
       let remaining = writes.length
       owner.pending += remaining
+      let written = release
+      const held = turn.heldStep
+      if (held && remaining) {
+        let failure: (() => void) | undefined
+        const finish = () => {
+          if (turn.heldStep !== held) return
+          if (!failure) return release()
+          if (!current()) return
+          held.finish("halt")
+          failure()
+        }
+        const check = () => {
+          if (remaining || turn.heldStep !== held) return
+          const pending = owner.pendingReplies
+          if (failure || pending.size === 0 || (pending.size === 1 && pending.has(owner.dispatched))) return finish()
+          if (!timer) {
+            timer = setTimeout(finish, STEER_HANDOFF_CAP_MS)
+            timer.unref?.()
+          }
+        }
+        held.check = check
+        held.fail = stop => {
+          failure = stop
+          check()
+        }
+        written = check
+      }
       for (const write of writes) {
         void write.then(
           () => {
-            if (--remaining === 0) release()
+            if (--remaining === 0) written()
             this.settlePrompt(s, owner)
           },
           () => {
@@ -4097,6 +4180,31 @@ export class SessionBridgeManager {
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
         const kind = hdrs["x-opencode-request-kind"]
         const auxiliary = kind === "title" || kind === "generate" || kind === "compaction"
+        // A direct primary can arrive before the inbox yield. Let B flush
+        // and finish its bounded handoff first; verify C *after* the wait so
+        // an aborted, reset or superseded request cannot borrow the reader.
+        const prior = auxiliary ? undefined : bridge.sessions.get(sessionID)?.activeTurn
+        const held = prior?.heldStep
+        if (held && prior) {
+          const signal = options.abortSignal
+          let abort!: () => void
+          const aborted = new Promise<never>((_, reject) => { abort = () => reject(signal?.reason) })
+          signal?.addEventListener("abort", abort, { once: true })
+          try {
+            const ready = await Promise.race([held.done, aborted])
+            signal?.throwIfAborted()
+            if (bridge.disposed) return disposedResponse()
+            const current = bridge.sessions.get(sessionID)
+            if (!ready || !current || current.resetLock || current.startGeneration !== prior.generation ||
+                (current.activeTurn && current.activeTurn !== prior)) {
+              return { stream: bridge.createImmediateTextStream(
+                "The previous tool step stopped. Your follow-up was not sent.", "stale_request",
+              ) }
+            }
+          } finally {
+            signal?.removeEventListener("abort", abort)
+          }
+        }
         const delivery = auxiliary ? undefined : bridge.steering.delivery(sessionID, options)
         const verifiedInput = delivery && !delivery.stale && !delivery.unverified && delivery.inputs.length > 0
         if (!verifiedInput && isSyntheticRestartAfterError(options.prompt)) {
@@ -4203,11 +4311,15 @@ export class SessionBridgeManager {
         const needsHandoff = hasUnseenNonAcpAssistantHistory(history)
         const sameTools = !staged || !existingTurn?.harness ||
           harnessSignature(staged.tools) === s.contextSnapshot?.toolSignature
-        if (delivery && existingTurn?.awaitingSteer && !needsHandoff && !changedPersona && sameTools && !s.resetLock &&
+        if (delivery && existingTurn && (existingTurn.awaitingSteer || (held && existingTurn === prior)) &&
+            !needsHandoff && !changedPersona && sameTools && !s.resetLock &&
             s.proc && !s.proc.isClosed && s.acpToolsSignature === acpToolsSignatureFor(s)) {
           const target = targetForRequest()
           if (s.lastDispatchedModel === modelID && s.lastModelId === target.acpModelId && s.lastThoughtLevel === target.thoughtLevel) {
-            return { stream: bridge.resumeTurn(s, existingTurn, new Map(), delivery, target, options) }
+            if (!existingTurn.awaitingSteer) bridge.handleAcceptedSteer(sessionID)
+            if (existingTurn.awaitingSteer) {
+              return { stream: bridge.resumeTurn(s, existingTurn, new Map(), delivery, target, options) }
+            }
           }
         }
 

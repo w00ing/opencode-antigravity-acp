@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, jest, mock, test } from "bun:test"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
 import { EventEmitter } from "node:events"
 import fs from "node:fs"
@@ -4182,6 +4182,162 @@ describe("harness plugin integration", () => {
     agentGet: ({ agentID }: { agentID: string }) =>
       Effect.succeed({ data: { id: agentID, system: `${agentID.toUpperCase()}_AGENT_SYSTEM` } }),
   }
+
+  test.each(["handoff", "parallel notices", "cap", "failure", "early failure", "quota", "abort", "exit",
+    "direct C", "direct C before flush", "inbox C", "C then D", "early quota", "B first", "reset", "tool only"] as const)(
+    "steer handoff at a parked HTTP tool boundary: %s", mode =>
+    withPluginFixture(async f => {
+      const options = (rows: Projected[], raw?: Stored[]) => f.context(rows, raw)
+      const first = await f.lm.doStream(await options([initial]))
+      const proc = f.procs[0]
+      const execute = (code: string) => proc.wire.execute(code)
+      const parallel = mode === "parallel notices"
+      const codes = parallel ? ["one", "two"] : ["one"]
+      let returned = 0
+      const pending = codes.map(code => execute(code).then(reply => { returned++; return reply }))
+      const calls = (await within(readAll(first.stream), 500, "dispatch")).filter(p => p.type === "tool-call")
+      expect(calls).toHaveLength(codes.length)
+      const rows: Projected[] = [
+        initial,
+        { role: "assistant", content: calls.map(call => ({
+          type: "tool-call", id: call.toolCallId, name: call.toolName, input: JSON.parse(String(call.input)),
+          providerMetadata: { [providerID]: { acp: true } },
+        })) },
+        { role: "tool", content: calls.map(call => ({
+          type: "tool-result", id: call.toolCallId, name: call.toolName,
+          result: { type: "text", value: JSON.parse(String(call.input)).code },
+        })) },
+      ]
+      const notices = parallel ? [notice("msg_first"), notice("msg_second")] : []
+      const raw: Stored[] = [{ id: initial.id, type: "user" }]
+      for (const row of parallel ? notices.map(n => n.row) : mode === "tool only" ? [] : [another]) {
+        await f.enqueue(row.id!, "steer", parallel ? "synthetic" : "user")
+        await f.inbox("delivered", row.id!)
+        rows.push(row)
+        raw.push(notices.find(n => n.row.id === row.id)?.raw ?? { id: row.id!, type: "user" })
+      }
+      const abort = new AbortController()
+      const flush = Promise.withResolvers<void>()
+      if (mode === "early failure" || mode === "early quota" || mode === "direct C before flush") proc.writes.push(flush.promise)
+      const continuation = { ...await options(rows, raw), abortSignal: abort.signal }
+      if (mode === "tool only") {
+        // The peer cannot finish A until it receives this result. Freeze time
+        // after arming the test watchdog so a handoff cap cannot release it.
+        const result = within(pending[0], 500, "unsteered result")
+        jest.useFakeTimers()
+        try {
+          const resumed = await f.lm.doStream(continuation)
+          expect(await result).toEqual({ content: [text("one")], isError: false })
+          expect(proc.promptCalls).toHaveLength(1)
+          ack(proc)
+          expectStop(await readAll(resumed.stream))
+        } finally {
+          jest.useRealTimers()
+        }
+        return
+      }
+      const resumed = await f.lm.doStream(continuation)
+      await waitFor(() => proc.promptCalls.length === codes.length + 1, 500)
+      await tick()
+      expect(returned).toBe(0)
+      if (mode === "C then D") {
+        const c = human("msg_wait_c", "C one"), d = human("msg_wait_d", "D two")
+        await f.enqueue(c.id)
+        await tick()
+        await f.inbox("delivered", c.id)
+        const waitingC = Promise.resolve(f.lm.doStream(await options([...rows, c])))
+        await f.enqueue(d.id)
+        await f.inbox("delivered", d.id)
+        // The newer projection supersedes C's reader, not its unsent user row.
+        const waitingD = Promise.resolve(f.lm.doStream(await options([...rows, c, d])))
+        expect(proc.promptCalls).toHaveLength(2)
+        expect(returned).toBe(0)
+        proc.promptCalls[0].resolve({ stopReason: "end_turn" })
+        expect(await within(pending[0], 500, "held result")).toEqual({ content: [text("one")], isError: false })
+        expectYield(await readAll(resumed.stream))
+        const stale = await within(waitingC, 500, "superseded C reader")
+        expect((await readAll(stale.stream)).at(-1)).toMatchObject({ finishReason: { raw: "stale_request" } })
+        const current = await within(waitingD, 500, "D reader")
+        await waitFor(() => proc.promptCalls.length === 4, 500)
+        ack(proc)
+        expectStop(await readAll(current.stream))
+        expect(proc.promptCalls.map(p => p.blocks)).toEqual([
+          [text("inspect")], [text("same")], [text("C one")], [text("D two")],
+        ])
+        expect(returned).toBe(1)
+        expect(proc.cancelCalls).toHaveLength(0)
+        return
+      }
+      if (mode === "direct C" || mode === "direct C before flush" || mode === "inbox C") {
+        const c = human("msg_after_b", "C follows B")
+        const next = async () => f.lm.doStream(await options([...rows, c]))
+        if (mode === "inbox C") {
+          await f.enqueue(c.id)
+          await tick()
+        }
+        const direct = mode === "inbox C" ? undefined : next()
+        await tick()
+        proc.promptCalls[0].resolve({ stopReason: "end_turn" })
+        if (mode === "direct C before flush") {
+          await tick()
+          expect(returned).toBe(0)
+          expect(proc.promptCalls).toHaveLength(2)
+          flush.resolve()
+        }
+        expect(await within(pending[0], 500, "genuine tool result")).toEqual({ content: [text("one")], isError: false })
+        expectYield(await within(readAll(resumed.stream), 500, "yield B"))
+        if (!direct) await f.inbox("delivered", c.id)
+        const response = await within(direct ?? next(), 500, "attach C")
+        await waitFor(() => proc.promptCalls.length === 3, 500)
+        expect(proc.promptCalls.map(p => p.blocks)).toEqual([[text("inspect")], [text("same")], [text("C follows B")]])
+        expect(proc.cancelCalls).toHaveLength(0)
+        expect(proc.notifyCancelCalls).toHaveLength(0)
+        ack(proc)
+        expectStop(await readAll(response.stream))
+        expect(returned).toBe(1)
+        return
+      }
+      if (mode === "abort") abort.abort()
+      else if (mode === "reset") await f.bridge.resetSession(f.sid)
+      else if (mode === "exit") proc.exit()
+      else if (mode === "quota" || mode === "early quota") proc.promptCalls[0].reject(Object.assign(new Error("quota"), { acpData: { code: 429 } }))
+      else if (mode === "failure" || mode === "early failure") {
+        proc.promptCalls[0].reject(new Error("upstream failed"))
+        if (mode === "early failure") {
+          await tick()
+          expect(returned).toBe(0)
+          flush.resolve()
+        }
+      }
+      else if (mode !== "cap") {
+        if (mode === "B first") {
+          proc.promptCalls[1].resolve({ stopReason: "end_turn" })
+          await tick()
+          expect(returned).toBe(0)
+        }
+        proc.promptCalls[0].resolve({ stopReason: "end_turn" })
+        if (parallel) {
+          await tick()
+          expect(returned).toBe(0)
+          proc.promptCalls[1].resolve({ stopReason: "end_turn" })
+        }
+      }
+      // The newest RPC can itself be waiting on these results. Never wait
+      // for it; a peer that withholds every reply must also make progress.
+      const replies = await within(Promise.all(pending), mode === "cap" ? 500 : 150, "handoff")
+      if (mode === "abort" || mode === "exit" || mode === "reset") expect(replies[0].isError).toBe(true)
+      else expect(replies).toEqual(codes.map(code => ({ content: [text(code)], isError: false })))
+      if (mode === "early quota") flush.resolve()
+      ack(proc)
+      const tail = await within(readAll(resumed.stream), 500, "finish handoff")
+      if (mode === "failure" || mode === "early failure") {
+        expect(tail.at(-1)).toMatchObject({ finishReason: { raw: "acp_prompt_failed" } })
+      }
+      else if (mode === "quota" || mode === "early quota") expect(tail.at(-1)).toMatchObject({ finishReason: { raw: "quota_cooldown" } })
+      else if (mode === "abort" || mode === "reset") expect(tail.some(p => p.type === "error")).toBe(true)
+      else if (mode === "exit") expect(tail.at(-1)).toMatchObject({ finishReason: { raw: "acp_transport_lost" } })
+      else expectStop(tail)
+    }, selectedAgent))
 
   test("B prepared during A setup cannot replace A's persona", () =>
     withPluginFixture(async (f) => {
