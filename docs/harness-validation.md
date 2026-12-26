@@ -13,7 +13,7 @@
 
 ### Agent loop ownership
 
-`agy` retains the entire agent loop and inference. The plugin is not a raw inference proxy, and OpenCode does not run inference between tool steps. An intermediate `tool_calls` finish from the host view parks the existing ACP prompt as one live prompt/turn; host tool results return to that same prompt so `agy` continues. GUI warm requests do not launch a harness without fresh foreground context.
+`agy` retains the entire agent loop and inference. The plugin is not a raw inference proxy, and OpenCode does not run inference between tool steps. An intermediate `tool_calls` finish from the host view parks the existing ACP prompt as one live prompt/turn; host tool results return to that same prompt so `agy` continues.
 
 ### Packaged agent, complete persona, and resume
 
@@ -54,8 +54,8 @@ All items are pending execution. Run only in disposable fixtures; record sanitiz
 ### 1. Harness and GUI surface
 
 - [ ] Default Code Mode uses the harness; no environment or configuration toggle selects another Code Mode implementation or silently downgrades.
-- [ ] The GUI exposes the agent's approval modes and refresh/reset actions, not a tool-path selector.
-- [ ] GUI warm requests do not launch a harness without fresh foreground context.
+- [ ] The GUI exposes only the `/agy-reset` and `/agy-reload` slash commands.
+- [ ] Registering the commands does not start a harness or request session state.
 
 ### 2. Packaged agent integrity, launch, and actual selection
 

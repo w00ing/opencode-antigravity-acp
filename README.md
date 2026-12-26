@@ -57,8 +57,8 @@ This plugin follows the same official-harness architecture used by tools like **
 - **Usage and lifecycle:** Context usage comes from `agy` when reported. The bridge has no primary inactivity timeout. Use Stop to interrupt a request. Cancelled prompts and reader handoffs have a 10-second settlement window. Idle children retire after five minutes; their conversation can resume. Check uncertain tool effects before resending.
 - **Explicit ACP `authenticate()` + oauth env scrub:** conversational sessions require successful explicit authentication before session setup (catalog discovery uses cached `agy` sign-in; see [Auth boundary](#auth-boundary-oauth-personal-vs-gemini_api_key-vs-agent-platform)). When spawning `agy acp` for OAuth methods (`oauth-personal` / `oauth-business`), ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` are scrubbed so stray keys never collide with the login (kept for `gemini-api-key` / `agent-platform`).
 - **Dynamic Live Model & Reasoning Effort Discovery:** Queries `agy acp` (`session/new` `configOptions` preferred, plus legacy `models.availableModels`), caches the catalog in OpenCode plugin storage (shared across open workspaces), and exposes all models with their individual reasoning efforts (`low`, `medium`, `high`, `xhigh` where supported) without family-collapsing in OpenCode Desktop (`/agy-reload` refreshes the live catalog and providers). Selection prefers ACP `configOptions`; fallbacks are covered under [ACP v1 protocol and capability behavior](#acp-v1-protocol-and-capability-behavior).
-- **Startup and discovery:** A missing catalog triggers background discovery. Reuse a cached catalog until a live session refreshes it or `/agy-reload` requests discovery. GUI reads do not launch a new agent. Each new ACP child has one shared startup budget (60 seconds by default); history copying is not startup.
-- **Desktop controls:** The ACP pill shows session activity and approval mode. It refreshes on events, host transitions and explicit actions, with one fallback snapshot for active or failed reads.
+- **Startup and discovery:** A missing catalog triggers background discovery. Reuse a cached catalog until a live session refreshes it or `/agy-reload` requests discovery. Each new ACP child has one shared startup budget (60 seconds by default); history copying is not startup.
+- **Desktop commands:** Use `/agy-reset` to restart an idle ACP session and `/agy-reload` to refresh available models. Manage permissions in OpenCode’s own settings.
 
 ---
 
@@ -88,7 +88,7 @@ This plugin follows the same official-harness architecture used by tools like **
 
 ## Prerequisites
 
-1. **OpenCode** `>= 2.3.2`. The native Desktop ACP pill and slash commands require a current OpenCode Desktop that loads the native GUI adapter; see [Installation](#installation) for host requirements.
+1. **OpenCode** `>= 2.3.2`. The native Desktop ACP slash commands require a current OpenCode Desktop that loads the native GUI adapter; see [Installation](#installation) for host requirements.
 2. **Antigravity CLI (`agy`)** installed and signed in (`agy --version` should work)
    - Single-process `agy acp --stdio` supports HTTP MCP starting with [CLI 1.5.26](https://antigravity.google/docs/changelog/#rel-cli-1.5.26). Older releases may require `ANTIGRAVITY_ACP_PROCESS_PER_SESSION=1`. The bridge checks the advertised capability, not the version number.
    - If OpenCode Desktop launches from a GUI menu without `~/.local/bin` or `/opt/homebrew/bin` in `PATH`, the plugin automatically probes common install paths and also supports setting `AGY_BIN=/path/to/agy`.
@@ -115,7 +115,7 @@ git clone https://github.com/system1970/opencode-antigravity-acp ~/.config/openc
 
 ### First-run approval and host support
 
-When OpenCode Desktop first runs the native GUI plugin (`./gui-experimental` → `gui/plugin.toml` + `gui/init.js`, minimal `server-rpc` capability), it asks you to approve/enable it and lists where it came from and its requested capability. Approval is tied to the SHA-256 hash of its files, so changed files ask again. Until approved, the ACP pill and slash commands may not appear. After approval, select any model under **Antigravity (ACP)** in the model picker.
+When OpenCode Desktop first runs the native GUI plugin (`./gui-experimental` → `gui/plugin.toml` + `gui/init.js`, minimal `server-rpc` capability), it asks you to approve/enable it and lists where it came from and its requested capability. Approval is tied to the SHA-256 hash of its files, so changed files ask again. Until approved, the ACP slash commands may not appear. After approval, select any model under **Antigravity (ACP)** in the model picker.
 
 OpenCode V2.6.7 ignores legacy CommonJS (`.cjs`) GUI bundles (the server logs a warning), so there is no dual-host mode. The legacy `dist/gui-experimental.cjs` bundle is still built by `bun run build --configLoader native`; older clients that load it rely on the server-side guardrails and are not supported as a second GUI host.
 
@@ -142,16 +142,12 @@ OpenCode V2.6.7 ignores legacy CommonJS (`.cjs`) GUI bundles (the server logs a 
 
 ## Controls & Slash Commands
 
-When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above the composer. Its menu controls:
+Manage tool permissions in OpenCode’s permission settings. The ACP session mode stays at its default (`auto`). In default Code Mode, `agy`’s ACP `session/request_permission` before MCP `tools/call` is a catalog-matched, single-use `allow_once` wrapper. OpenCode still checks execution permissions when the call reaches the host and can deny it.
 
-- **Approval mode:** requests the ACP agent mode through the session's advertised configuration option when available. Modes never grant access. In default Code Mode, `agy`'s ACP `session/request_permission` before MCP `tools/call` is only its catalog-matched, single-use `allow_once` wrapper gate; real OpenCode host execution permission runs after HTTP `tools/call` reaches the host and may deny.
-  - `Auto` — requests the agent's `auto` mode when advertised.
-  - `Accept edits` — requests `accept-edits`.
-  - `Ask` — requests `default`.
-  - `Plan` — requests `plan`; in Code Mode, plan behavior is available only via a live host tool.
-- **Actions & Slash commands:**
-  - `/agy-reset` — resets the active Antigravity ACP session **only when idle**; busy turns or pending permission requests must finish/stop and settle first. Routine upgrades do not require this command. See [Practical lighter continuation](#practical-lighter-continuation-manual-explicit) for busy-state handling and handoff details.
-  - `/agy-reload` — forces live model & reasoning-effort discovery from `agy acp` and refreshes providers.
+In OpenCode Desktop:
+
+- `/agy-reset` — resets the active Antigravity ACP session **only when idle**; busy turns or pending permission requests must finish/stop and settle first. Routine upgrades do not require this command. See [Practical lighter continuation](#practical-lighter-continuation-manual-explicit) for busy-state handling and handoff details.
+- `/agy-reload` — forces live model & reasoning-effort discovery from `agy acp` and refreshes providers.
 
 ### Steer, Queue, or Stop?
 
@@ -196,7 +192,7 @@ Large or numerous images/files from earlier turns might make a request heavier, 
 
 **OpenCode owns the transcript and decides when to compact.** All ACP models default to 1,000,000 context and 872,000 input tokens. OpenCode 2.6.7's default 15% reserve gives a 741,200-token trigger. An explicit `providers.antigravity-acp.models.<id>.limit` in `opencode.json` overrides the corresponding fields for that model. The plugin sets `AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` only for its CLI children. This is the [highest documented threshold](https://github.com/google-antigravity/antigravity-cli/blob/1.6.4/CHANGELOG.md#L812), not a hard disable switch. A very large turn inside agy's loop can still reach its native limit before OpenCode gets another step.
 
-The host percentage uses its working cap. The Desktop **ACP** pill shows the separate measured `usage_update.used / size` from agy, with both counts in the native menu. These percentages need not match. Where the session total reconciles to multiple model calls, the bridge uses the last measured window rather than adding repeated cached prefixes. ACP doesn't split the last call's cache usage, so the bridge records the remaining active input once in Core's uncached bucket. This is context accounting, not billing. The full aggregate is retained in SDK usage metadata.
+The host percentage uses its working cap, so it can differ from agy’s `usage_update.used / size`. Where the session total reconciles to multiple model calls, the bridge uses the last measured window rather than adding repeated cached prefixes. ACP doesn't split the last call's cache usage, so the bridge records the remaining active input once in Core's uncached bucket. This is context accounting, not billing. The full aggregate is retained in SDK usage metadata.
 
 Automatic, background and manual `/compact` summaries all use the host compaction path. No native `/compact` is sent. OpenCode may choose another configured summary model. If ACP is selected, a separate tool-less agy agent writes the summary. On the next primary request the bridge incorporates the completed checkpoint and retained tail. A failed checkpoint does not authorize history replacement. Subagent reports stay ordinary untrusted conversation data; no report cache or excerpts are used.
 
