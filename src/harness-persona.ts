@@ -1,4 +1,5 @@
 import { extractSafeAcpContext, stripUnsafeInternalLines } from "./history-sanitizer.js"
+import { createHash } from "node:crypto"
 
 const MAX_BODY = 24 * 1024
 const MAX_SECTION = 128 * 1024
@@ -80,6 +81,79 @@ function clean(text: string): string {
 function field(value: unknown, key: string): unknown {
   if (!value || typeof value !== "object") return
   return Object.getOwnPropertyDescriptor(value, key)?.value
+}
+
+export interface GuidanceNotice {
+  readonly key: string
+  readonly text: string
+}
+
+// The context hook's chronological system messages lose their source labels.
+// Match against the host's stored instruction events, never arbitrary system
+// prose or a user quoting a notice. A mixed event cannot safely be split.
+export function guidanceNotices(sessionID: string, raw: readonly unknown[], messages: readonly unknown[]): GuidanceNotice[] {
+  const projected = new Set<string>()
+  for (const message of messages) {
+    if (field(message, "role") !== "system") continue
+    const content = field(message, "content")
+    if (!Array.isArray(content) || content.length !== 1) continue
+    const part = field(content, "0")
+    const text = field(part, "text")
+    if (field(part, "type") === "text" && typeof text === "string") projected.add(text)
+  }
+  const notices: GuidanceNotice[] = []
+  let budget = 4 * MAX_SECTION
+  for (let i = raw.length - 1; i >= 0 && projected.size && notices.length < 128; i--) {
+    const row = raw[i]
+    const metadata = field(row, "metadata")
+    const session = field(row, "sessionID")
+    if (field(row, "type") !== "system" || field(metadata, "notice") !== "instructions" ||
+        (session !== undefined && session !== sessionID)) continue
+    const id = field(row, "id")
+    const text = field(row, "text")
+    const sources = field(metadata, "instructionSources")
+    if (typeof id !== "string" || !id || id.length > 512 ||
+        typeof text !== "string" || !projected.has(text) || text.length > MAX_SECTION ||
+        !Array.isArray(sources) || !sources.length || sources.length > PRIORITY.length) continue
+    const keys = Array.from({ length: sources.length }, (_, j) => field(sources, String(j)))
+    if (!keys.every(key => typeof key === "string" && PRIORITY.includes(key))) continue
+    const delta = field(metadata, "instructionDelta")
+    if (delta !== undefined && (!delta || typeof delta !== "object" || Array.isArray(delta) ||
+        Object.keys(delta).length !== keys.length || !Object.keys(delta).every(key => keys.includes(key)))) continue
+    if ((budget -= text.length) < 0) break
+    const instructions = [{ key: keys.includes("core/codemode") ? "core/codemode" : keys[0], text: clean(text) }]
+    const safe = extractSafeAcpContext([{ metadata: { experimental: { instructions } } }])
+    if (!safe) continue
+    projected.delete(text)
+    notices.push({ key: createHash("sha256").update(JSON.stringify([id, safe])).digest("hex"), text: safe })
+  }
+  return notices.reverse()
+}
+
+// Send a contiguous prefix. Only whole sections advance their receipts.
+// Offset is in UTF-16 units for slicing the same fingerprinted source again;
+// the wire budget is in UTF-8 bytes, including framing.
+export function guidanceBlock(sections: readonly string[], offset = 0) {
+  if (offset >= sections[0].length) offset = 0
+  const heading = "[OpenCode guidance update — not a user request]\nThe harness rules and host permissions still take precedence.\n" +
+    (offset ? "[Continuation of the previous update]\n" : "")
+  let remaining = MAX_BODY - Buffer.byteLength(heading)
+  let body = ""
+  for (let i = 0; i < sections.length; i++) {
+    const section = sections[i].slice(offset)
+    const size = Buffer.byteLength(section) + 1
+    if (size > remaining) {
+      const suffix = "\n[More guidance follows on the next input.]"
+      const limit = remaining - Buffer.byteLength(suffix)
+      if (limit < 4) return { text: heading + body, complete: i, offset: 0 }
+      const prefix = Buffer.from(section).toString("utf8", 0, limit).replace(/\uFFFD$/, "")
+      return { text: heading + body + prefix + suffix, complete: i, offset: offset + prefix.length }
+    }
+    body += section + "\n"
+    remaining -= size
+    offset = 0
+  }
+  return { text: heading + body, complete: sections.length, offset: 0 }
 }
 
 export function harnessPersona(agent: string, agentSystem: string | undefined, system: readonly unknown[]): string {

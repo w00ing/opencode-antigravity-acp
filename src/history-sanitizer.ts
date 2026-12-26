@@ -592,6 +592,53 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
   return stripUnsafeInternalLines(chunks.join("\n"))
 }
 
+export type AuxiliaryKind = "title" | "generate" | "compaction"
+const auxiliaryLimits = { title: 16_000, generate: 32_000, compaction: 112_000 }
+
+/** No session lookup or thin-prompt assumptions. A host summary must not
+ * silently replace a large transcript with a summary of just its tail. */
+export function auxiliaryPrompt(kind: AuxiliaryKind, prompt: LanguageModelV3Prompt): string | undefined {
+  const end = prompt.findLastIndex(m => m.role !== "system")
+  const request = prompt[end]
+  if (request?.role !== "user") return
+  const text = extractHistoryText(request)
+  if (!text) return
+  let final = `[Final request]\n${text}`
+  // Core wraps the entire first message when creating an initial title.
+  // Only shorten the quoted material, not the instruction following it.
+  if (kind === "title" && final.length > auxiliaryLimits.title &&
+      text.startsWith("Here is the first message of the conversation:\n\n<message>\n")) {
+    const close = final.lastIndexOf("\n</message>\n")
+    if (close < 0) return
+    const suffix = "\n[quoted message shortened]" + final.slice(close)
+    const keep = auxiliaryLimits.title - suffix.length
+    if (keep < 100) return
+    final = final.slice(0, keep).replace(/[\uD800-\uDBFF]$/, "") + suffix
+  }
+  let room = auxiliaryLimits[kind] - final.length
+  if (room < 0) return
+  const history: string[] = []
+  for (let i = end - 1; i >= 0; i--) {
+    const row = prompt[i]
+    if ((row.role !== "user" && row.role !== "assistant") || isLocalStatusMessage(row)) continue
+    const body = extractHistoryText(row)
+    if (!body) continue
+    const label = `[Historical ${row.role}]: `
+    const cost = label.length + body.length + 2
+    if (cost > room) {
+      if (kind === "compaction") return
+      const prefix = `${label}[earlier text omitted] `
+      const keep = room - prefix.length - 2
+      if (keep > 0) history.push(prefix + body.slice(-keep).replace(/^[\uDC00-\uDFFF]/, "") + "\n\n")
+      break
+    }
+    history.push(label + body + "\n\n")
+    room -= cost
+  }
+  if (kind === "compaction" && !history.length) return
+  return history.reverse().join("") + final
+}
+
 /**
  * T3-Code-style `create_with_handoff` prompt builder (v0.2.0).
  * Plain-text-only handoff: ONLY `[Historical user]` / `[Historical assistant]`

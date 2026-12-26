@@ -5,7 +5,7 @@ import path from "node:path"
 import { performance as monotonicPerformance } from "node:perf_hooks"
 import { StringDecoder } from "node:string_decoder"
 import { findConfigOption, markConfigReceipt, selectValues } from "./acp-config.js"
-import { HARNESS_PROFILE_ID, leaseHarnessProfile } from "./harness-profile.js"
+import { AUXILIARY_PROFILE_ID, HARNESS_PROFILE_ID, leaseAuxiliaryProfile, leaseHarnessProfile } from "./harness-profile.js"
 
 const protocolMessages = {
   invalid: "Invalid ACP v1 request or response.",
@@ -474,6 +474,7 @@ export function resolveAcpModelTarget(
 
 export interface AcpProcessOptions {
   readonly cwd: string
+  readonly auxiliary?: boolean
   readonly harness?: boolean
   readonly harnessContext?: string
   readonly binaryPath?: string
@@ -794,9 +795,15 @@ export class AcpProcess {
     this.binary = binary
     this.injected = child !== undefined
     // A generated profile is visible to the child even before the first RPC.
-    this.sentPrivateParams = !!(options.harness && options.harnessContext) ||
+    this.sentPrivateParams = !!options.auxiliary || !!(options.harness && options.harnessContext) ||
       (!this.injected && ["gemini-api-key", "agent-platform"].includes(resolveAcpAuthMethod()))
-    if (options.harness === true) {
+    if (options.auxiliary) {
+      if (options.harness || options.harnessContext || options.extraDirs?.length || options.dangerouslySkipPermissions) {
+        throw new AcpProtocolError()
+      }
+      this.harness = leaseAuxiliaryProfile(options.cwd)
+      args.push("--agent", AUXILIARY_PROFILE_ID, "--add-dir", this.harness.directory)
+    } else if (options.harness === true) {
       this.harness = leaseHarnessProfile(options.cwd, options.harnessContext)
       args.push("--agent", HARNESS_PROFILE_ID, "--add-dir", this.harness.directory)
     } else {
@@ -842,7 +849,7 @@ export class AcpProcess {
     })
 
     this.proc.stderr.on("data", (chunk: Buffer) => {
-      if (this.harness && options.harnessContext) return
+      if (options.auxiliary || (this.harness && options.harnessContext)) return
       const text = this.stderrDecoder.write(chunk)
       for (const line of text.split(/\r?\n/)) {
         if (!line.trim()) continue
@@ -1222,13 +1229,13 @@ export class AcpProcess {
           return
         }
         const choice = ids && await this.options.onPermissionRequest?.(params)
-        if (choice?.outcome === "selected" && ids?.has(choice.optionId)) {
+        if (!this.options.auxiliary && choice?.outcome === "selected" && ids?.has(choice.optionId)) {
           finish({ outcome: { outcome: "selected", optionId: choice.optionId } })
         }
       } else {
         const answer = this.options.onElicitation ? await this.options.onElicitation(params) : { action: "decline" as const }
         if (answer?.action === "decline") finish({ action: "decline" })
-        if (answer?.action === "accept" && validFormContent(params.requestedSchema, answer.content)) {
+        if (!this.options.auxiliary && answer?.action === "accept" && validFormContent(params.requestedSchema, answer.content)) {
           finish({ action: "accept", content: answer.content })
         }
       }
@@ -1378,7 +1385,7 @@ export class AcpProcess {
         protocolVersion: 1,
         // Form elicitation makes agy send `ask_question` as `elicitation/create`,
         // which supports multiple questions, multi-select and typed answers.
-        clientCapabilities: { elicitation: { form: {} } },
+        clientCapabilities: this.options.auxiliary ? {} : { elicitation: { form: {} } },
         clientInfo: { name: "acp-bridge", version: "0.2.2" },
       },
       15_000,
@@ -1387,6 +1394,10 @@ export class AcpProcess {
   }
 
   private sessionPayload(cwd: string, servers?: readonly AcpMcpServerHttp[]) {
+    if (this.options.auxiliary) {
+      if (cwd !== this.options.cwd || servers?.length) return
+      return { cwd, mcpServers: [] }
+    }
     if (!this.harness) return { cwd, mcpServers: servers ? [...servers] : [] }
     if (cwd !== this.options.cwd || !Array.isArray(servers) || servers.length !== 1) return
     const server = servers[0]
@@ -1419,7 +1430,7 @@ export class AcpProcess {
     readonly cwd: string
     readonly mcpServers?: readonly AcpMcpServerHttp[]
   }): Promise<any> {
-    if (!this.supportsResume) return Promise.reject(new AcpProtocolError("resume"))
+    if (this.options.auxiliary || !this.supportsResume) return Promise.reject(new AcpProtocolError("resume"))
     if (!validCwd(params?.cwd) || !nonblank(params.sessionId)) return Promise.reject(new AcpProtocolError())
     if (params.mcpServers?.length && !this.supportsHttpMcp) return Promise.reject(new AcpProtocolError("http"))
     const session = this.sessionPayload(params.cwd, params.mcpServers)
@@ -1487,6 +1498,7 @@ export class AcpProcess {
   ): Promise<AcpPromptResult> {
     const onWrite = options?.onWrite
     if (!nonblank(sessionId) || !Array.isArray(prompt)) return rejectBeforeWrite(new AcpProtocolError(), onWrite)
+    if (this.options.auxiliary && prompt.some(block => block.type !== "text")) return rejectBeforeWrite(new AcpProtocolError(), onWrite)
     if (!this.supportsImages && prompt.some((block) => block?.type === "image")) {
       return rejectBeforeWrite(new AcpProtocolError("image"), onWrite)
     }

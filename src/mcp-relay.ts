@@ -322,6 +322,7 @@ export interface McpRelayHandlers {
   // Claim a validated non-notification tools/call immediately before dispatch.
   readonly claimRequest?: (sessionID: string, owner: object, id: string | number) => boolean
   readonly getTools: (sessionID: string) => McpToolDescriptor[]
+  readonly catalogChanged?: (sessionID: string) => boolean
   // Called only after an authorized per-owner HTTP tools/list with the exact
   // descriptors published in that response.
   readonly toolsListed?: (
@@ -619,7 +620,7 @@ export class McpRelayServer {
         const subagent = tools.find((tool) => tool.name === "subagent")
         result = {
           protocolVersion: protocolVersion ?? "2025-03-26",
-          capabilities: { tools: { listChanged: true } },
+          capabilities: { tools: { listChanged: !!this.handlers.catalogChanged } },
           serverInfo: {
             name: "opencode-relay",
             title: "OpenCode Code Mode & Tool Relay",
@@ -634,8 +635,9 @@ export class McpRelayServer {
           ].filter(Boolean).join(" "),
         }
       } else if (method === "tools/list") {
+        const catalog = this.handlers.getTools(sessionID)
         const tools = Object.freeze(
-          this.handlers.getTools(sessionID)
+          catalog
             .filter((tool) => mcpSchemaSafe(tool.inputSchema))
             .map((tool) =>
               Object.freeze({
@@ -660,6 +662,7 @@ export class McpRelayServer {
             if (gen !== this.generation) return
             if (this.handlers.sessionOwner?.(sessionID) !== publishedOwner ||
                 this.ownerAuth.get(publishedOwner) !== expected) return
+            if (this.handlers.catalogChanged && this.handlers.getTools(sessionID) !== catalog) return
             try {
               this.handlers.toolsListed?.(sessionID, publishedOwner, tools)
             } catch {}
@@ -694,6 +697,19 @@ export class McpRelayServer {
           result = await this.handlers.callTool(sessionID, toolName, args, ac.signal)
         } finally {
           res.off("close", onClose)
+        }
+        // Streamable HTTP allows server notifications on the response
+        // stream of an existing POST. agy 1.6.4 re-lists after this event;
+        // publication, not the notification, commits the new tool grants.
+        if (owner && !res.writableEnded && gen === this.generation &&
+            this.handlers.sessionOwner?.(sessionID) === owner && this.ownerAuth.get(owner) === expected &&
+            req.headers.accept?.split(",").some(v => v.trim().split(";")[0] === "text/event-stream") &&
+            this.handlers.catalogChanged?.(sessionID)) {
+          const event = (data: unknown) => `event: message\ndata: ${JSON.stringify(data)}\n\n`
+          res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" })
+          res.write(event({ jsonrpc: "2.0", method: "notifications/tools/list_changed" }))
+          res.end(event({ jsonrpc: "2.0", id, result }))
+          return
         }
       } else {
         this.sendJsonRpc(res, {

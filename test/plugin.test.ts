@@ -2453,16 +2453,20 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     ).toBe(false)
   })
 
-  test("a warmed empty catalog refreshes on tool, description and schema changes without respawning", async () => {
+  test("an empty warm can refresh; later description and schema changes keep the populated session id", async () => {
     const catalogs: any[][] = []
-    let spawns = 0
+    const resumed: string[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), directory, undefined, {
       createProc: () => {
-        spawns++
         const proc = makeIdleFakeProc()
         proc.newSession = async ({ mcpServers }: any) => {
           catalogs.push(await listTools(mcpServers[0]))
           return { sessionId: `acp-catalog-${catalogs.length}` }
+        }
+        proc.resumeSession = async ({ sessionId, mcpServers }: any) => {
+          resumed.push(sessionId)
+          catalogs.push(await listTools(mcpServers[0]))
+          return { sessionId }
         }
         return proc
       },
@@ -2490,8 +2494,8 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
         [{ name: "mytool", description: "does B", inputSchema: a }],
         [{ name: "mytool", description: "does B", inputSchema: b }],
       ])
-      expect(spawns).toBe(1)
-      expect(bridge.getState(sid).acpSessionId).toBe("acp-catalog-4")
+      expect(resumed).toEqual(["acp-catalog-2", "acp-catalog-2"])
+      expect(bridge.getState(sid).acpSessionId).toBe("acp-catalog-2")
     } finally {
       await bridge.disposeAll()
     }
@@ -3609,45 +3613,24 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
         expect(other[1].content[0].text).toContain("[Antigravity tool call `acp_run_command`")
         expect(other[1].content[0].text).toContain("[Antigravity tool `acp_run_command` result: OUT]")
 
-        const own: any[] = [acpTurn()]
-        await run({ model: { providerID: ACP_PROVIDER_ID }, messages: own })
-        expect(own[0].content).toHaveLength(3)
-        expect(own[0].content[1].type).toBe("tool-call")
+        const own = { model: { providerID: ACP_PROVIDER_ID }, messages: [acpTurn()], system: ["private"], tools: { bash: {} } }
+        await run(own)
+        expect(own.messages[0].content).toEqual([{ type: "text", text: "LEAD" }])
+        expect(own.system).toEqual([])
+        expect(own.tools).toEqual({})
       })
     })
   }
 
-  test("title: the ACP-scoped local title hook keeps working next to the unscoped sanitizer", async () => {
+  test("title: ACP leaves the host's wrapped title request for the model", async () => {
     await withPluginHooks(async (regs) => {
-      const scoped = regs.filter((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)
-      expect(scoped).toHaveLength(1)
-      const input: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [{ type: "text", text: "  Hello   world " }] }] }
-      await Effect.runPromise(scoped[0].fn(input))
-      expect(input.result).toBe("Hello world")
-    })
-  })
-
-  test("title: an image- or file-only first user message gets a local 'Attachment' title", async () => {
-    await withPluginHooks(async (regs) => {
-      const scoped = regs.find((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)!
-      const image: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [{ type: "file", mediaType: "image/png", data: "QUFBQQ==" }] }] }
-      await Effect.runPromise(scoped.fn(image))
-      expect(image.result).toBe("Attachment")
-
-      const empty: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [] }] }
-      await Effect.runPromise(scoped.fn(empty))
-      expect(empty.result).toBeUndefined()
-
-      const blank: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [{ type: "text", text: "   " }] }] }
-      await Effect.runPromise(scoped.fn(blank))
-      expect(blank.result).toBeUndefined()
-
-      const textFirst: any = {
-        model: { providerID: ACP_PROVIDER_ID },
-        messages: [{ role: "user", content: [{ type: "file", mediaType: "image/png", data: "QUFBQQ==" }, { type: "text", text: "describe it" }] }],
+      const prompt = "Here is the first message of the conversation:\n\n<message>\nResolve the merge\n</message>\n\nReply with only the title."
+      const input: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [{ type: "text", text: prompt }] }] }
+      for (const hook of regs.filter(r => r.name === "title")) {
+        await Effect.runPromise(hook.fn(input))
       }
-      await Effect.runPromise(scoped.fn(textFirst))
-      expect(textFirst.result).toBe("describe it")
+      expect(input.result).toBeUndefined()
+      expect(input.messages[0].content[0].text).toBe(prompt)
     })
   })
 

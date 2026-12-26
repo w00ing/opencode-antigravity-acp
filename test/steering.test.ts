@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, jest, mock, test } from "bun:test"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
+import { createHash } from "node:crypto"
 import { EventEmitter } from "node:events"
 import fs from "node:fs"
 import os from "node:os"
@@ -22,6 +23,8 @@ import {
   isLocalStatusMessage,
 } from "../src/history-sanitizer.js"
 import plugin from "../src/index.js"
+import { harnessPersona } from "../src/harness-persona.js"
+import { harnessProfileId } from "../src/harness-profile.js"
 import type { McpCallToolResult } from "../src/mcp-relay.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
@@ -233,6 +236,7 @@ interface Harness {
 function createHarness(
   sessionState: FakeSessionState,
   config: { image?: boolean; initialModel?: string } = {},
+  auxiliary = false,
 ): Harness {
   const promptCalls: FakePromptCall[] = []
   const writes: Promise<void>[] = []
@@ -329,7 +333,8 @@ function createHarness(
     if (phase === "responding") return invalid("Request before ACP handshake reply")
     if (phase === "initialize") {
       const form = params.clientCapabilities?.elicitation?.form
-      if (method !== "initialize" || params.protocolVersion !== 1 || !form || typeof form !== "object" || Array.isArray(form)) {
+      if (method !== "initialize" || params.protocolVersion !== 1 ||
+          (auxiliary ? Object.keys(params.clientCapabilities).length !== 0 : !form || typeof form !== "object" || Array.isArray(form))) {
         return invalid("Expected ACP v1 initialize")
       }
       phase = "responding"
@@ -517,7 +522,7 @@ function createFakeProc(
   sessionState: FakeSessionState,
   config: { image?: boolean; initialModel?: string } = {},
 ): AcpProcess {
-  const harness = createHarness(sessionState, config)
+  const harness = createHarness(sessionState, config, options.auxiliary)
   const proc = new TestAcpProcess(options, harness)
   procs.push(proc as unknown as FakeProc)
   return proc
@@ -892,6 +897,39 @@ function harnessInstruction(text: string) {
 }
 
 describe("harness persona context", () => {
+  test("only new, source-verified instruction notices reach a primary prompt, not arbitrary system text", () =>
+    withPluginFixture(async f => {
+      const notices = [
+        ["catalog", ["core/codemode", "core/mcp-guidance"], "Code Mode catalog updated. New namespace: compass"],
+        ["secret", ["core/instructions"], "token=DO_NOT_FORWARD"],
+        ["foreign", ["core/skill-guidance", "other/private"], "MIXED_PRIVATE"],
+        ["internal", ["core/codemode"], "tools.opencode.session_move()"],
+      ] as const
+      const send = async (id: string, rows: readonly (readonly [string, readonly string[], string])[]) => {
+        const projected = rows.map(([id, , value]) => ({ role: "system", id, content: [text(value)] }))
+        const raw = rows.map(([id, sources, value]) => ({ type: "system", id, text: value,
+          metadata: { notice: "instructions", instructionSources: sources } }))
+        const opts = await f.context([...projected, { role: "system", content: [text("UNTRUSTED_SYSTEM")] }, human(id)],
+          [...raw, { id, type: "user" }])
+        const { stream } = await f.lm.doStream(opts)
+        const proc = f.procs.at(-1)!
+        const blocks = proc.promptCalls.at(-1)!.blocks
+        proc.promptCalls.at(-1)!.resolve({ stopReason: "end_turn" })
+        expectStop(await readAll(stream))
+        return blocks
+      }
+      expect(await send("start", [])).toEqual([text("start")])
+      const next = await send("next", [...notices])
+      expect(next).toEqual([{ type: "text", text: expect.stringContaining("New namespace: compass") }, text("next")])
+      expect(JSON.stringify(next)).not.toMatch(/PRIVATE|DO_NOT_FORWARD|opencode\.session|UNTRUSTED_SYSTEM/)
+      expect(await send("last", [...notices])).toEqual([text("last")])
+      const [large, input] = await send("after", [...notices, ["new", ["core/skill-guidance"], "Skills: " + "界".repeat(9000)]])
+      expect(input).toEqual(text("after"))
+      expect(large.text).toContain("Skills: 界")
+      expect(large.text).not.toMatch(/compass|\uFFFD/)
+      expect(Buffer.byteLength(large.text)).toBeLessThanOrEqual(24 * 1024)
+      expect(f.newSessionCalls).toBe(1)
+    }))
   test("selected persona stages per request; raw/foreign data and stale lookups cannot replace it", async () => {
     const started = Promise.withResolvers<void>()
     const stale = Promise.withResolvers<{ data: { id: string; system: string } }>()
@@ -1269,6 +1307,60 @@ const persistedAnswer = { role: "assistant", id: "msg_answer", content: [
   { ...text("previous answer"), providerMetadata: { [providerID]: { acp: true } } },
 ] }
 
+test.each(["Code Mode", "Pure ACP"].flatMap(mode =>
+  ["legacy string", "profile pair", "atomic persona", "atomic pure"].map(format => [mode, format]),
+))("ordinary upgrade: %s from %s handles a steer, side requests and a context change", (mode, format) =>
+  withPluginFixture(async f => {
+    const pure = mode === "Pure ACP"
+    const key = `antigravity-acp:session:${f.sid}`
+    const id = "installed-session"
+    const system = format === "atomic persona" ? [harnessInstruction("INITIAL_RULE")] : []
+    const profile = harnessProfileId(harnessPersona("build", undefined, system))
+    f.store.set(key, format === "legacy string" ? id : format === "profile pair" ? { profile, id } :
+      { id, profile: format === "atomic pure" ? null : profile, handoff: false,
+        project: createHash("sha256").update(cwd).digest("hex") })
+    if (pure) await f.bridge.setCodeMode(f.sid, false)
+    const request = async (messages: Projected[], rules = system) =>
+      f.lm.doStream(await f.context(messages, undefined, providerID, { system: rules }))
+    const first = await request([human("earlier"), persistedAnswer, initial])
+    const proc = f.procs[0]
+    const current = proc.promptCalls[0].sessionId
+    const resume = pure === (format === "legacy string" || format === "atomic pure")
+    expect(current === id).toBe(resume)
+    expect(JSON.stringify(proc.promptCalls[0].blocks).includes("previous answer")).toBe(!resume)
+    proc.send({ sessionUpdate: "agent_message_chunk", content: text("working") })
+    await f.enqueue(another.id)
+    const yielded = await readAll(first.stream)
+    expectStop(yielded)
+    expect(yielded.filter(p => p.type === "text-delta").at(-1)).toMatchObject({ delta: "working" })
+    await f.inbox("delivered", another.id)
+    const steered = await request([initial, persistedAnswer, another])
+    await waitFor(() => proc.promptCalls.length === 2, 500)
+    expect(proc.promptCalls[1]).toMatchObject({ sessionId: current, blocks: [text("same")] })
+    const before = structuredClone(f.store.get(key))
+    for (const kind of ["title", "generate"]) {
+      const count = f.procs.length
+      const answer = f.lm.doGenerate({ prompt: lower([human("aux", kind)]),
+        headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": kind } })
+      await waitFor(() => !!f.procs[count]?.promptCalls.length, 500)
+      const worker = f.procs[count]
+      expect(worker.promptCalls[0].sessionId).not.toBe(current)
+      worker.send({ sessionUpdate: "agent_message_chunk", content: text("answer") })
+      ack(worker)
+      expect((await answer).content).toEqual([text("answer")])
+      expect(f.store.get(key)).toEqual(before)
+    }
+    ack(proc)
+    expectStop(await readAll(steered.stream))
+    const last = await request([human("next")], [harnessInstruction("NEW_RULE")])
+    expect(proc.promptCalls[2].sessionId).toBe(current)
+    expect(JSON.stringify(proc.promptCalls[2].blocks).includes("NEW_RULE")).toBe(!pure)
+    ack(proc)
+    expectStop(await readAll(last.stream))
+    expect(f.store.get(key)).toMatchObject({ id: current, handoff: false })
+    expect(proc.cancelCalls).toHaveLength(0)
+  }))
+
 async function parkPrimary(f: Fixture, action: "delivered" | "cancelled" = "delivered") {
   const { stream } = await f.primary([initial])
   const proc = f.procs[0]
@@ -1427,41 +1519,50 @@ describe("primary replay fences", () => {
       expectStop(await readAll(next.stream))
     }))
 
-  test.each([
-    ["compaction", "abort"], ["generate", "reader.cancel"], ["title", "abort"],
-    ["legacy", "reader.cancel"], ["compaction", "global Stop"],
-  ] satisfies [string, string][])("Pure ACP %s teardown via %s: only global Stop invalidates the prepared primary", (kind, action) =>
+  test("Pure ACP: cancelling a legacy reader does not invalidate a prepared primary", () =>
+    withPluginFixture(async f => {
+      await f.bridge.setCodeMode(f.sid, false)
+      const { stream } = await f.lm.doStream({ prompt: lower([human("legacy")]), headers: { "x-opencode-session-id": f.sid } })
+      const next = await f.context([human("msg_m", "verified M")])
+      await stream.cancel()
+      expect(f.procs[0].cancelCalls).toEqual(["acp-session-1"])
+      f.procs[0].promptCalls[0].resolve({ stopReason: "cancelled" })
+      const primary = await f.lm.doStream(next)
+      expect(f.procs[0].promptCalls[1].blocks).toEqual([text("verified M")])
+      ack(f.procs[0])
+      expectStop(await readAll(primary.stream))
+    }))
+
+  test.each(["abort", "reader.cancel"])("Pure ACP: %s of an auxiliary leaves a concurrent primary untouched", action =>
     withPluginFixture(async (f) => {
       await f.bridge.setCodeMode(f.sid, false)
       const abort = new AbortController()
       const { stream } = await f.lm.doStream({
         tools: [],
-        headers: { "x-opencode-session-id": f.sid, ...(kind === "legacy" ? {} : { "x-opencode-request-kind": kind }) },
+        headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": "generate" },
         prompt: lower([human("aux", "AUX")]), abortSignal: abort.signal,
       })
+      await waitFor(() => !!f.procs[0]?.promptCalls.length, 500)
       const proc = f.procs[0]
-      expect(proc.promptCalls.map((p) => p.blocks)).toEqual([[text("AUX")]])
+      expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
+      expect(f.store.has(`antigravity-acp:session:${f.sid}`)).toBe(false)
       const opts = await f.context([human("msg_m", "verified M")])
       expect(opts.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual(["msg_m"])
+      const next = await within(Promise.resolve(f.lm.doStream(opts)), 500, "concurrent primary")
+      expect(f.procs[1].promptCalls.map(p => p.blocks)).toEqual([[text("verified M")]])
       if (action === "reader.cancel") {
         const reader = stream.getReader()
         expect((await promptly(reader.read())).value?.type).toBe("stream-start")
         await promptly(reader.cancel())
       } else {
-        if (action === "global Stop") await f.bridge.handleInterrupt(f.sid, "Interrupted by user")
-        else abort.abort()
+        abort.abort()
         expect((await promptly(readAll(stream))).filter((p) => p.type === "error")).toHaveLength(1)
       }
-      expect(proc.cancelCalls).toEqual(["acp-session-1"])
-      expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
-      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-      const next = await within(Promise.resolve(f.lm.doStream(opts)), 500, "first M dispatch")
-      const expected = action === "global Stop" ? [[text("AUX")]] : [[text("AUX")], [text("verified M")]]
-      expect(f.procs.flatMap((p) => p.promptCalls.map((c) => c.blocks))).toEqual(expected)
-      ack(f.procs.at(-1)!)
-      const parts = await within(readAll(next.stream), 500, "M completion")
-      expectStop(parts)
-      expect(parts.at(-1)).toMatchObject({ finishReason: { raw: action === "global Stop" ? "stale_request" : "end_turn" } })
+      expect(proc.isClosed).toBe(true)
+      expect(f.bridge.hasActiveTurn(f.sid)).toBe(true)
+      expect(f.procs[1].cancelCalls).toHaveLength(0)
+      ack(f.procs[1])
+      expectStop(await within(readAll(next.stream), 500, "primary completion"))
     }))
 
   test.each(["interrupt", "failed", "abort", "reset", "setCodeMode"])("%s retains the already dispatched human ID", (reason) =>
@@ -1539,6 +1640,55 @@ describe("primary replay fences", () => {
 })
 
 describe("overlapping primary replies", () => {
+  test.each(["primary rejects", "steer rejects", "steer finishes first"])("guidance review: %s advances only the confirmed prefix", outcome =>
+    withPluginFixture(async f => {
+      const first = await f.primary([human("seed")])
+      const proc = f.procs[0]
+      ack(proc)
+      expectStop(await readAll(first.stream))
+      const key = `antigravity-acp:session:${f.sid}`
+      const before = structuredClone(f.store.get(key))
+      const context = { system: [harnessInstruction("NEW_BASELINE")] }
+      const a = await f.lm.doStream(await f.context([initial], undefined, providerID, context))
+      expect(JSON.stringify(proc.promptCalls[1].blocks)).toContain("NEW_BASELINE")
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
+      await f.enqueue(another.id)
+      expectYield(await readAll(a.stream), "previous answer")
+      await f.inbox("delivered", another.id)
+      const delta = { id: "change", type: "system", text: "NEW_SKILL", metadata: {
+        notice: "instructions", instructionSources: ["core/skill-guidance"],
+      } }
+      const request = async (row: Projected) => f.lm.doStream(await f.context([
+        initial, persistedAnswer, { role: "system", content: [text(delta.text)] }, row,
+      ], [{ id: initial.id, type: "user" }, { id: persistedAnswer.id, type: "assistant" }, delta,
+        { id: row.id!, type: "user" }], providerID, context))
+      const b = await request(another)
+      const reading = readAll(b.stream)
+      await waitFor(() => proc.promptCalls.length === 3, 500)
+      const [primary, steer] = proc.promptCalls.slice(1)
+      expect(JSON.stringify(steer.blocks)).toContain("NEW_SKILL")
+      expect(JSON.stringify(steer.blocks)).not.toContain("NEW_BASELINE")
+      if (outcome === "steer rejects") {
+        primary.resolve({ stopReason: "end_turn" })
+        await tick()
+        steer.reject(new Error("rejected steer"))
+      } else {
+        steer.resolve({ stopReason: "end_turn" })
+        await tick()
+        expect(f.store.get(key)).toEqual(before)
+        if (outcome === "primary rejects") primary.reject(new Error("rejected first"))
+        else primary.resolve({ stopReason: "end_turn" })
+      }
+      await within(reading, 500, "settle both deliveries")
+      const next = await request(human("later"))
+      const blocks = JSON.stringify(proc.promptCalls.at(-1)!.blocks)
+      expect(blocks).toContain("later")
+      expect(blocks.includes("NEW_BASELINE")).toBe(outcome === "primary rejects")
+      expect(blocks.includes("NEW_SKILL")).toBe(outcome !== "steer finishes first")
+      ack(proc)
+      expectStop(await readAll(next.stream))
+    }))
+
   test("parked A failure reaches steered B once before C dispatches alone", () =>
     withPluginFixture(async (f) => {
       const { proc, session, history } = await parkPrimary(f)
@@ -2144,13 +2294,22 @@ describe("primary detached tool roundtrip", () => {
   test("auxiliary generate, title and compaction cannot consume matching results or cancel a primary", () =>
     withPluginFixture(async (f) => {
       const step = await detached(f)
+      const before = structuredClone([...f.store])
       for (const kind of ["generate", "title", "compaction"]) {
-        const generated = await within(Promise.resolve(f.lm.doGenerate({
+        const index = f.procs.length
+        const generated = Promise.resolve(f.lm.doGenerate({
           tools: sdkTools(hostTools),
           headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": kind },
           prompt: lower([...step.messages, human("auxiliary")]),
-        })), 500, kind)
-        expect(generated.finishReason.unified).toBe("stop")
+        }))
+        await waitFor(() => !!f.procs[index]?.promptCalls.length, 500)
+        const worker = f.procs[index]
+        const answer = kind === "compaction" ? "## Objective\n- Complete the task." : "Short answer"
+        worker.send({ sessionUpdate: "agent_message_chunk", content: text(answer) })
+        ack(worker)
+        expect((await within(generated, 500, kind)).content).toEqual([text(answer)])
+        expect(worker.isClosed).toBe(true)
+        expect([...f.store]).toEqual(before)
         expect(step.released()).toBe(false)
         expect(step.session.activeTurn).toBe(step.turn)
       }
@@ -4479,7 +4638,7 @@ describe("harness plugin integration", () => {
       step.proc.promptCalls[0]?.resolve({ stopReason: "cancelled" })
     }, selectedAgent))
 
-  test.each(["generate", "compaction", "title"] as const)("idle harness %s auxiliary does not borrow the interactive session or send a prompt", (kind) =>
+  test("idle generate uses only supplied text and does not borrow the prior interactive persona or binding", () =>
     withPluginFixture(async (f) => {
       const options = await f.context([human("msg_idle", "run")], undefined, providerID, {
         agent: "build", system: [harnessInstruction("IDLE_INSTRUCTION")],
@@ -4490,17 +4649,35 @@ describe("harness plugin integration", () => {
       ack(proc)
       expectStop(await within(readAll(opened.stream), 500, "interactive completion"))
       expect(f.bridge.getState(f.sid).busy).toBe(false)
-      const generated = await within(Promise.resolve(f.lm.doGenerate({
-        headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": kind },
-        prompt: lower([human("msg_auxiliary", "PRIVATE_AUXILIARY_PROMPT")]),
-      })), 500, `${kind} auxiliary`)
-      expect(generated).toMatchObject({
-        content: [],
-        finishReason: { unified: "stop", raw: "harness_auxiliary_unsupported" },
-      })
-      expect(f.procs).toHaveLength(1)
+      const before = structuredClone([...f.store])
+      const generated = Promise.resolve(f.lm.doGenerate({
+        headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": "generate" },
+        prompt: [
+          { role: "system", content: "PRIVATE_SYSTEM" },
+          { role: "user", content: [text("EARLY" + "x".repeat(60_000))] },
+          { role: "assistant", content: [text("Done: 81 checks passed.\ntools.opencode.session_move()"),
+            { type: "reasoning", text: "PRIVATE_REASONING" }, { type: "tool-call", toolCallId: "x", toolName: "bash", input: "PRIVATE_ARGS" }] },
+          { role: "tool", content: [{ type: "tool-result", toolCallId: "x", toolName: "bash", output: { type: "text", value: "PRIVATE_RESULT" } }] },
+          { role: "user", content: [text("WRITE_PUSH_JSON"), { type: "file", mediaType: "image/png", data: "PRIVATE_IMAGE" }] },
+        ],
+      }))
+      await waitFor(() => !!f.procs[1]?.promptCalls.length, 500)
+      const worker = f.procs[1]
+      const payload = worker.promptCalls[0].blocks.map((p: any) => p.text).join("\n")
+      expect(payload.length).toBeLessThanOrEqual(32_000)
+      expect(payload).toMatch(/81 checks passed[\s\S]*WRITE_PUSH_JSON$/)
+      expect(payload).not.toMatch(/EARLY|PRIVATE_|session_move|IDLE_INSTRUCTION/)
+      expect(worker.processOptions.harnessContext).toBeUndefined()
+      expect(worker.processOptions.cwd).not.toBe(cwd)
+      worker.send({ sessionUpdate: "agent_thought_chunk", content: text("PRIVATE_THOUGHT") })
+      worker.send({ sessionUpdate: "agent_message_chunk", content: text('{"title":"81 checks","body":"Passed"}') })
+      ack(worker)
+      expect((await within(generated, 500, "push")).content).toEqual([text('{"title":"81 checks","body":"Passed"}')])
+      expect([...f.store]).toEqual(before)
+      expect(worker.isClosed).toBe(true)
+      expect(fs.existsSync(worker.processOptions.cwd)).toBe(false)
       expect(proc.promptCalls).toHaveLength(1)
-      expect(JSON.stringify(proc.promptCalls[0]!.blocks)).not.toContain("PRIVATE_AUXILIARY_PROMPT")
+      expect(proc.isClosed).toBe(false)
     }, selectedAgent))
 })
 

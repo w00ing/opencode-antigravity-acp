@@ -43,8 +43,10 @@
     "@opencode/plugin": "^2.3.2",
     "effect": "^4.1.0"
   },
+  "dependencies": {
+    "@ai-sdk/provider": "^3.0.0"
+  },
   "devDependencies": {
-    "@ai-sdk/provider": "^3.0.0",
     "@opencode/plugin": "2.4.1",
     "@types/node": "^22.0.0",
     "effect": "4.1.0",

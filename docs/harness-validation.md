@@ -22,8 +22,8 @@
 - **Eager `oc`:** Attach only the `oc` MCP server eagerly via `session/new` and `session/resume`; do not add MCP servers lazily or mid-session.
 - **Bounded persona sources:** Build it only from the selected string-typed OpenCode `agent.system` and allowlisted instruction metadata: `core/instructions`, `core/skill-guidance` (including the skill index), `core/mcp-guidance`, and `core/codemode` via metadata only. Raw system prose and unallowlisted sources are excluded.
 - **Sanitize, cap, hash:** Sanitize the persona, cap it at 24 KiB, keep generated copies private, and bind its content hash into the harness profile. Sanitization is best-effort: arbitrary prose in included sources is delivered to `agy`, and its secrecy is not guaranteed.
-- **Stale persona:** A changed persona content hash restarts a fresh ACP session and uses the existing plain-text-only handoff (16k cap; no tools/results, reasoning, or old media) instead of resuming the old persona.
-- **Profile migration:** Resume only an exact profile match. A valid legacy string in Code Mode, a harness record in Pure ACP, or another recognized version or persona uses `session/new` and the bounded text handoff automatically. Never replay the old ACP session or require a Desktop command.
+- **Live guidance:** Pin the original persona to the session. Deliver changes in a labelled, sanitized block of at most 24 KiB on the next verified input. Match chronological notices to host instruction records and require every source to be allowlisted. Store only receipt fingerprints.
+- **Profile migration:** Resume only the same project, mode, template and selected agent. Match older records without an agent fingerprint by exact launch profile. A valid incompatible binding uses `session/new` and the bounded text handoff automatically. Never require a Desktop command.
 - **Optional preamble:** Use the optional preamble only as a first-prompt fallback when the persona body is absent; do not add it alongside a non-empty body.
 
 ### Full live snapshot, MCP, credentials, and question bridge
@@ -49,7 +49,7 @@ Pure ACP uses `mcpServers: []`, no harness persona or temp agent, and native `ag
 - There is no authenticated host proof that the selected agent, model, or tool set were honored; spawning or listing tools proves neither selection nor enforcement.
 - A `tools/list` result does not prove, bind, or pre-authorize a future HTTP `tools/call`.
 - The per-provision HTTP bearer survives across calls on the same session; stale or cross-owner/turn requests are denied, but it is not a per-call credential or protection against reuse wholly within a later live turn. Replays of the same `tools/call` JSON-RPC ID on a harness provision are rejected, and there is no shared call identity between ACP tool-call observations and HTTP JSON-RPC IDs.
-- The harness does not support host compaction. Unprojected auxiliary `generate`, `compaction`, and `title` requests stop without remote inference so they cannot borrow a primary persona/history; local title fallback remains available and Pure ACP is unchanged. Cost, context/usage, and reasoning are surfaced only when provided; there is no billing integration or guaranteed accounting. Plan behavior is available only through a live host tool.
+- Auxiliary requests in both modes use a fresh tool-less session, never the primary prompt or its agent. A bounded host summary does not compact agy's own conversation. Only reported usage can be attributed; there is no billing integration.
 - For native calls or other protocol anomalies, the plugin can surface and deny what it observes, but it cannot guarantee prevention of upstream actions outside the protocol.
 
 ## Disposable live verification checklist
@@ -76,7 +76,7 @@ All items are pending execution. Run only in disposable fixtures; record sanitiz
 
 - [ ] Persona contains the selected string-typed `agent.system` and only allowlisted metadata sources (`core/instructions`, `core/skill-guidance` including the skill index, `core/mcp-guidance`, and `core/codemode` via metadata only); raw system prose, user input, provider input, and unallowlisted keys are excluded, and internal Code Mode namespaces are stripped.
 - [ ] A credential-bearing source is rejected as a whole; the generated body is sanitized, capped at 24 KiB without splitting UTF-8, and stored only in private temp copies.
-- [ ] An unchanged persona reuses the session; a changed persona content hash gets a fresh process/session and a plain-text-only handoff without tools/results, reasoning, or old media; no stale persona is resumed.
+- [ ] Changed same-agent guidance keeps the same session, appears once with the next prompt, survives rejection and does not repeat on a successful restart. An agent switch still uses a fresh plain-text handoff.
 - [ ] The optional preamble appears only as first-prompt fallback when the persona body is absent and is not added when the body is non-empty.
 - [ ] The UI/docs make clear that included prose is sent to `agy` and arbitrary prose secrecy is not guaranteed.
 
@@ -86,7 +86,9 @@ All items are pending execution. Run only in disposable fixtures; record sanitiz
 - [ ] Default model and variant selection are applied at `session/new`, verified after resume, and shown correctly in the host; unsupported selections fail before dispatch.
 - [ ] Steering during a running turn goes through host dispatch and both gates, keeps turn ownership/fencing, and appears correctly in tool UI/history; queued messages remain ordered.
 - [ ] `agy` performs inference across the full agent loop: no raw inference proxy is used, OpenCode runs no inference between tool steps, and an intermediate `tool_calls` finish leaves one ACP prompt parked with results returning to that same prompt.
-- [ ] Unprojected auxiliary harness `generate`, `compaction`, or `title` requests stop without remote inference so they cannot borrow a primary persona/history; local title fallback still works and Pure ACP is unchanged. Host compaction is not supported.
+- [ ] Use the notification plugin's actual JSON prompt against synthetic text while a primary tool result is parked. Check a separate new ID, no MCP or native calls, valid JSON inside 30 seconds and unchanged primary ownership/binding. Resume the primary with its real tool result.
+- [ ] Test an explicit model/effort and omitted effort, title generation, user cancellation, a stalled setup, two simultaneous workers and immediate rejection of excess work. Verify no child, agent file or temporary workspace remains.
+- [ ] For compaction, verify a structured summary recalls facts from both ends of a long transcript. Over-budget or malformed results must be errors, not empty or partially streamed checkpoints.
 
 ### 5. Full live snapshot, connected MCP, credentials, and question bridge
 
@@ -142,7 +144,8 @@ All items are pending execution. Run only in disposable fixtures; record sanitiz
 - [ ] The binding remains pending until prompt success is persisted. A crash before then may repeat context, never an automatic prompt. Retry a failed commit or old marker removal. Restart after success: a stale legacy marker cannot trigger a second handoff.
 - [ ] A project move (including across worker restart), missing resume capability, method-not-found or confirmed missing session uses a fresh session and text handoff. Timeout, authentication or transport failure keeps the binding and asks the user to send again.
 - [ ] `/agy-reset` refuses while a turn or permission request is pending; after settling, the explicit reset succeeds. Slow waits never trigger automatic resets. Profile migration needs no reset command.
-- [ ] Within the same harness family, a stale persona content hash restarts a fresh ACP session with the plain-text-only handoff, without resurrecting old persona state or tools/reasoning.
+- [ ] Changed direct tools during a live step trigger a Streamable HTTP POST notification when supported. Revoke stale contracts immediately. Check the new listing and permissions before dispatch. At idle, verify the new child resumes the same ACP ID and remembers text older than 16k characters.
+- [ ] Advertised connected-server schemas with patterns or conditionals reach host validation. A later steer must not acknowledge an earlier failed update. Resume a split baseline at the saved offset; change the legacy profile digest only on complete acknowledgement. Reversing source does not undo runtime state: a rollback before complete delivery can still require a fresh handoff.
 
 ### 13. Rollback by reverting the flip patch
 

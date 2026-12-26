@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, jest, test } from "bun:test"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
 import { EventEmitter } from "node:events"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
@@ -19,6 +19,7 @@ import {
 import { TEXT_ONLY_HANDOFF_HEADER } from "../src/history-sanitizer.js"
 import { normalizeMcpInputSchema } from "../src/mcp-relay.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
+import { harnessProfileId } from "../src/harness-profile.js"
 // Synthetic ACP v1 only: injected child, no real spawn/host/credentials. Code Mode uses authenticated loopback MCP.
 const SID = "ses-lifecycle"
 const KEY = `antigravity-acp:session:${SID}`, HANDOFF_KEY = `antigravity-acp:handoff:${SID}`
@@ -224,6 +225,10 @@ function stepTools(...names: string[]): NonNullable<LanguageModelV3CallOptions["
 }
 type Worker = ReturnType<typeof fixture>
 type Wire = ReturnType<typeof makeHarness>
+const auxiliary = (kind: string, request: string, variant = ""): LanguageModelV3CallOptions => ({
+  headers: { "x-opencode-session-id": SID, "x-opencode-request-kind": kind, "x-opencode-variant": variant },
+  prompt: [{ role: "user", content: [{ type: "text", text: request }] }],
+})
 function snapshot(f: Worker, systemText: string, names = hostTools) {
   f.bridge.updateContextSnapshot(SID, {
     agent: "build", systemText,
@@ -320,6 +325,115 @@ async function startWorkerTurn(f: Worker, tools = stepTools(...hostTools)) {
   await wire.waitFor(m => m.method === "session/prompt")
   return { stream, wire, oc: relay(wire) }
 }
+test("auxiliary: independent model, variant and usage while a primary runs; saturation cannot block it", () =>
+  withWorker(async f => {
+    const lm = f.bridge.createLanguageModel("gemini-4-neon")
+    const first = await lm.doStream(auxiliary("generate", "Push JSON"))
+    const second = await lm.doStream(auxiliary("title", "Title only", "medium"))
+    expect(f.procs).toHaveLength(2)
+    const [push, title] = f.procs
+    for (const [wire, variant] of [[push, "low"], [title, "medium"]] as const) {
+      await wire.waitFor(m => m.method === "session/prompt")
+      expect(wire.wire.find(m => m.method === "session/new")?.params).toEqual({ cwd: wire.options.cwd, mcpServers: [] })
+      expect(wire.wire.filter(m => m.method === "session/set_config_option").map(m => m.params.value))
+        .toEqual(["gemini-4-neon", variant])
+    }
+    expect(push.options.cwd).not.toBe(title.options.cwd)
+    expect(f.store.has(KEY)).toBe(false)
+    await expect(lm.doGenerate(auxiliary("generate", "Overflow"))).rejects.toMatchObject({ isRetryable: false })
+    const { stream, wire } = await startWorkerTurn(f)
+    expect(f.procs).toHaveLength(3)
+    push.update(text("WRONG"), title.sessionId)
+    push.update(text("Good result"))
+    push.replyPrompt(0, { stopReason: "end_turn", usage: { outputTokens: 7 } })
+    title.update(text("A title"))
+    title.replyPrompt()
+    const parts = await readAll(first.stream)
+    expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["Good result"])
+    expect(parts.at(-1)).toMatchObject({ usage: { outputTokens: { total: 7 } } })
+    expectFinish(await readAll(second.stream))
+    expect(f.state().acpSessionId).toBe(wire.sessionId)
+    wire.replyPrompt(0, { stopReason: "end_turn", usage: { outputTokens: 19 } })
+    expect((await readAll(stream)).at(-1)).toMatchObject({ usage: { outputTokens: { total: 19 } } })
+  }))
+
+test("auxiliary: compaction sees the full long transcript or fails before dispatch; empty output is not a summary", () =>
+  withWorker(async f => {
+    const lm = f.bridge.createLanguageModel("gemini-4-neon")
+    const opts = auxiliary("compaction", "Summarize this transcript")
+    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "OBJECTIVE " + "x".repeat(100_000) + " LAST" }] })
+    const { stream } = await lm.doStream(opts)
+    expect(f.procs).toHaveLength(1)
+    const wire = f.procs[0]
+    await wire.waitFor(m => m.method === "session/prompt")
+    expect(wire.prompts[0].params.prompt.map(p => p.type === "text" ? p.text : "").join("\n"))
+      .toMatch(/OBJECTIVE [x]+ LAST[\s\S]*Summarize this transcript$/)
+    wire.replyPrompt()
+    expect((await readAll(stream)).map(p => p.type)).toEqual(["stream-start", "error"])
+    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "x".repeat(140_000) }] })
+    const tooLong = await lm.doStream(opts)
+    expect(f.procs).toHaveLength(1)
+    expect((await readAll(tooLong.stream)).at(-1)?.type).toBe("error")
+    await expect(lm.doGenerate(opts)).rejects.toMatchObject({ isRetryable: false })
+    expect(f.procs).toHaveLength(1)
+  }))
+
+test("auxiliary: compaction must not publish a non-summary as a successful checkpoint", () =>
+  withWorker(async f => {
+    const opts = auxiliary("compaction", "Fill this template:\n<template>\n## Objective\n## Work State\n</template>")
+    opts.prompt.unshift({ role: "user", content: [{ type: "text", text: "Ship the report." }] })
+    const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(opts)
+    const wire = f.procs[0]
+    await wire.waitFor(m => m.method === "session/prompt")
+    wire.update(text("I cannot read the supplied attachment. Please paste the transcript."))
+    wire.replyPrompt()
+    expect((await readAll(stream)).map(p => p.type)).toEqual(["stream-start", "error"])
+  }))
+
+test("auxiliary: a large first message can be shortened without losing the host's title request", () =>
+  withWorker(async f => {
+    const request = "Here is the first message of the conversation:\n\n<message>\n" +
+      "Update the index. " + "x".repeat(45_000) + "\n</message>\n\nReply with only the title."
+    const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(auxiliary("title", request))
+    expect(f.procs).toHaveLength(1)
+    const wire = f.procs[0]
+    await wire.waitFor(m => m.method === "session/prompt")
+    const content = wire.prompts[0].params.prompt[0] as { text: string }
+    expect(content.text.length).toBeLessThanOrEqual(16_000)
+    expect(content.text).toMatch(/Update the index[\s\S]*<\/message>\s+Reply with only the title\.$/)
+    wire.update(text("Index update"))
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+  }))
+
+test("auxiliary: native permission requests are denied, not delegated, and partial output never passes for success", () =>
+  withWorker(async f => {
+    const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(auxiliary("generate", "Compose"))
+    expect(f.procs).toHaveLength(1)
+    const wire = f.procs[0]
+    await wire.waitFor(m => m.method === "session/prompt")
+    wire.update(text("partial"))
+    expect(await permissionRequests(wire)("native", "run_command")).toEqual({ outcome: "cancelled" })
+    expect(f.asserts).toHaveLength(0)
+    wire.replyPrompt()
+    expect((await readAll(stream)).map(p => p.type)).toEqual(["stream-start", "error"])
+    expect(f.store.has(KEY)).toBe(false)
+  }))
+
+test("auxiliary: the overall deadline includes stalled session setup and retires its child", () =>
+  withWorker(async f => {
+    jest.useFakeTimers()
+    try {
+      const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(auxiliary("title", "Name this"))
+      expect(f.procs).toHaveLength(1)
+      const wire = f.procs[0]
+      await wire.waitFor(m => m.method === "session/new")
+      jest.advanceTimersByTime(24_000)
+      expect((await readAll(stream)).at(-1)).toMatchObject({ type: "error", error: { isRetryable: false } })
+      expect(wire.child.exitCode).not.toBeNull()
+      expect(wire.prompts).toHaveLength(0)
+    } finally { jest.useRealTimers() }
+  }, { onProc: wire => wire.on("session/new", () => new Promise(() => {})) }))
 async function hostBatch(stream: ReadableStream<Part>, pending: Promise<unknown>) {
   const parts = await Promise.race([
     readAll(stream),
@@ -408,7 +522,7 @@ test("harness: parallel subagent requests route reversed synthetic host results 
     expectFinish(await readAll(tail))
     expect(f.procs.flatMap(proc => proc.prompts)).toHaveLength(1)
   }))
-test("harness: unchanged persona reuses the session; changed persona gets a fresh process and text-only handoff", () =>
+test("harness: guidance changes update the same session once; an agent switch still hands off", () =>
   withWorker(async f => {
     const first = "Review code for correctness."
     const second = "Review code for readability."
@@ -431,7 +545,7 @@ test("harness: unchanged persona reuses the session; changed persona gets a fres
 
     snapshot(f, second)
     const providerOptions = { "antigravity-acp": { acp: true } }
-    const changed = await f.open([
+    const request: Prompt[] = [
       { role: "user", content: [{ type: "text", text: "START" }] },
       { role: "assistant", providerOptions, content: [{ type: "text", text: "FIRST_REPLY" }] },
       { role: "user", content: [{ type: "text", text: "FOLLOW_UP" }] },
@@ -442,7 +556,21 @@ test("harness: unchanged persona reuses the session; changed persona gets a fres
       { role: "tool", content: [{ type: "tool-result", toolName: "execute", toolCallId: "old", output: { type: "text", value: "PRIVATE_RESULT" } }] },
       { role: "assistant", providerOptions, content: [{ type: "text", text: "SECOND_REPLY" }] },
       { role: "user", content: [{ type: "text", text: "NEW_REQUEST" }] },
-    ], { tools })
+    ]
+    const revised = await f.open(request, { tools })
+    expect(f.procs).toHaveLength(1)
+    expect(wire.prompts[2].params).toMatchObject({ sessionId: originalId, prompt: [
+      { type: "text", text: expect.stringContaining(second) }, { type: "text", text: "NEW_REQUEST" },
+    ] })
+    expect(JSON.stringify(wire.prompts[2])).not.toMatch(/Historical conversation|PRIVATE_|FIRST_REPLY/)
+    wire.replyPrompt(2)
+    expectFinish(await readAll(revised))
+    const last = await f.open("STILL_HERE", { tools })
+    expect(wire.prompts[3].params.prompt).toEqual([{ type: "text", text: "STILL_HERE" }])
+    wire.replyPrompt(3)
+    expectFinish(await readAll(last))
+    f.bridge.updateContextSnapshot(SID, { agent: "review", systemText: second, tools: {} })
+    const changed = await f.open(request, { tools })
     expect(f.procs).toHaveLength(2)
     const fresh = f.procs[1]
     await fresh.waitFor(m => m.method === "session/prompt")
@@ -461,6 +589,174 @@ test("harness: unchanged persona reuses the session; changed persona gets a fres
     fresh.replyPrompt()
     expectFinish(await readAll(changed))
   }))
+test("idle catalog replacement resumes the original id with a fresh authenticated relay and no transcript", () =>
+  withWorker(async f => {
+    snapshot(f, "Original agent guidance")
+    const { stream, wire, oc } = await startWorkerTurn(f)
+    const id = wire.sessionId
+    await oc.list()
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+    snapshot(f, "Updated agent guidance")
+    const changed = await f.open("UPDATE")
+    expect(wire.prompts.at(-1)?.params.sessionId).toBe(id)
+    expect(wire.prompts).toHaveLength(2)
+    wire.replyPrompt(1)
+    expectFinish(await readAll(changed))
+    snapshot(f, "Updated agent guidance", ["compass"])
+    const next = await f.open(migrationHistory, { tools: stepTools("compass") })
+    expect(f.procs.flatMap(p => p.wire.filter(m => m.method === "session/new"))).toHaveLength(1)
+    const resumed = f.procs.at(-1)!
+    expect(resumed.options.harnessContext).toBe("Original agent guidance")
+    expect(resumed.wire.find(m => m.method === "session/resume")?.params.sessionId).toBe(id)
+    expect(resumed.prompts.at(-1)?.params.prompt).toEqual([{ type: "text", text: "CURRENT_REQUEST" }])
+    expect((await oc.post("tools/list")).status).toBe(401)
+    expect(await relay(resumed, "session/resume").list()).toEqual(["compass"])
+    resumed.replyPrompt()
+    expectFinish(await readAll(next))
+  }))
+test("guidance receipt survives a worker restart; a rejected update is still owed", () =>
+  withWorker(async (f, cwd) => {
+    snapshot(f, "Original project rules")
+    const { stream, wire } = await startWorkerTurn(f)
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+    snapshot(f, "New rules for this agent")
+    const failed = await f.open("FIRST")
+    expect(wire.prompts).toHaveLength(2)
+    wire.failPrompt(1, -32603, "rejected")
+    expect((await readAll(failed)).at(-1)?.type).toBe("error")
+    await restart(f, cwd, async next => {
+      snapshot(next, "New rules for this agent")
+      const retry = await next.open("RETRY")
+      const resumed = next.procs[0]
+      expect(resumed.wire.find(m => m.method === "session/resume")?.params.sessionId).toBe(wire.sessionId)
+      expect(resumed.prompts[0].params.prompt).toEqual([
+        { type: "text", text: expect.stringContaining("New rules for this agent") },
+        { type: "text", text: "RETRY" },
+      ])
+      resumed.replyPrompt()
+      expectFinish(await readAll(retry))
+      expect(JSON.stringify(next.store.get(KEY))).not.toContain("New rules")
+      await restart(next, cwd, async last => {
+        snapshot(last, "New rules for this agent")
+        const thin = await last.open("NEXT")
+        expect(last.procs[0].prompts[0].params.prompt).toEqual([{ type: "text", text: "NEXT" }])
+        last.procs[0].replyPrompt()
+        expectFinish(await readAll(thin))
+      })
+    })
+  }))
+test("guidance review: oversized baseline resumes at the cutoff, then becomes thin and rollback-compatible", () =>
+  withWorker(async (f, cwd) => {
+    const { wire, stream } = await startWorkerTurn(f)
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+    const body = "BASELINE_START " + "界".repeat(8180) + " BASELINE_END"
+    snapshot(f, body)
+    const one = await f.open("ONE")
+    const head = wire.prompts[1].params.prompt[0] as { text: string }
+    expect(Buffer.byteLength(head.text)).toBeLessThanOrEqual(24 * 1024)
+    expect(head.text).toContain("BASELINE_START")
+    expect(head.text).not.toContain("BASELINE_END")
+    wire.replyPrompt(1)
+    expectFinish(await readAll(one))
+    expect(f.store.get(KEY)).toMatchObject({ profile })
+    await restart(f, cwd, async next => {
+      snapshot(next, body)
+      const two = await next.open("TWO")
+      const proc = next.procs[0]
+      const tail = proc.prompts[0].params.prompt[0] as { text: string }
+      expect(tail.text).toContain("BASELINE_END")
+      expect(tail.text).not.toMatch(/BASELINE_START|\uFFFD/)
+      expect((head.text + tail.text).match(/界/g)).toHaveLength(8180)
+      proc.replyPrompt()
+      expectFinish(await readAll(two))
+      expect(next.store.get(KEY)).toMatchObject({ profile: harnessProfileId(body), id: wire.sessionId })
+      const three = await next.open("THREE")
+      expect(proc.prompts[1].params.prompt).toEqual([{ type: "text", text: "THREE" }])
+      proc.replyPrompt(1)
+      expectFinish(await readAll(three))
+    })
+  }))
+test("after transport loss the same worker resumes with its frozen launch file and sends only the new guidance", () =>
+  withWorker(async f => {
+    snapshot(f, "Original policy")
+    const { wire, stream } = await startWorkerTurn(f)
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+    wire.exit()
+    await eventually(() => !f.state().connected, "disconnected")
+    snapshot(f, "Revised policy")
+    const send = await f.open("CURRENT")
+    const next = f.procs[1]
+    expect(next.options.harnessContext).toBe("Original policy")
+    expect(next.wire.find(m => m.method === "session/resume")?.params.sessionId).toBe(wire.sessionId)
+    expect(next.prompts[0].params.prompt).toMatchObject([
+      { text: expect.stringContaining("Revised policy") }, { text: "CURRENT" },
+    ])
+    next.replyPrompt()
+    expectFinish(await readAll(send))
+  }))
+test("a live tool result notifies catalog changes via POST SSE; old contracts cannot dispatch", () =>
+  withWorker(async f => {
+    const { stream, wire, oc } = await startWorkerTurn(f)
+    await oc.list()
+    oc.headers.set("Accept", "application/json, text/event-stream")
+    const pending = oc.post("tools/call", { name: "execute", arguments: {} })
+    const call = await dispatch(stream, pending)
+    f.bridge.updateContextSnapshot(SID, { agent: "build", systemText: "", tools: {
+      read: { description: "Read new format", input: { type: "object", properties: { path: { type: "string" } }, required: ["path"], additionalProperties: false } },
+      compass: { description: "Compass", input: { type: "object" } },
+    } })
+    const tail = await f.open([{ role: "tool", content: [{
+      type: "tool-result", toolName: "execute", toolCallId: call.toolCallId, output: { type: "text", value: "COMPLETE" },
+    }] }], { tools: stepTools("read", "compass") })
+    const response = await pending
+    expect(response.headers.get("content-type")).toContain("text/event-stream")
+    const events = (await response.text()).split("\n").filter(l => l.startsWith("data: ")).map(l => JSON.parse(l.slice(6)))
+    expect(events).toMatchObject([{ method: "notifications/tools/list_changed" }, { result: { content: [{ text: "COMPLETE" }] } }])
+    expect(await oc.call("read", { path: "before" })).toMatchObject({ isError: true })
+    expect(await oc.list()).toEqual(["read", "compass"])
+    expect(await oc.call("execute")).toMatchObject({ isError: true })
+    const valid = oc.call("read", { path: "after" })
+    const fresh = await dispatch(tail, valid)
+    expect(fresh.toolName).toBe("read")
+    const end = await f.open([{ role: "tool", content: [{
+      type: "tool-result", toolName: "read", toolCallId: fresh.toolCallId, output: { type: "text", value: "READ" },
+    }] }])
+    expect(await valid).toMatchObject({ content: [{ text: "READ" }] })
+    wire.replyPrompt()
+    expectFinish(await readAll(end))
+    expect(wire.prompts).toHaveLength(1)
+  }))
+test("without resume, a changed catalog keeps the session and grants only unchanged contracts", () =>
+  withWorker(async f => {
+    const { wire, stream, oc } = await startWorkerTurn(f)
+    await oc.list()
+    wire.replyPrompt()
+    expectFinish(await readAll(stream))
+    f.bridge.updateContextSnapshot(SID, { agent: "build", systemText: "", tools: {
+      execute: { description: "different execution mode", input: { type: "object" } },
+      compass: { description: "New", input: { type: "object" } },
+      read: { description: "read", input: { type: "object" } },
+    } })
+    const next = await f.open("NEXT", { tools: stepTools("execute", "compass", "read", "edit") })
+    expect(wire.prompts[1].params.prompt).toMatchObject([
+      { text: expect.stringMatching(/not yet registered.*compass/) }, { text: "NEXT" },
+    ])
+    for (const name of ["execute", "compass", "edit"]) expect(await oc.call(name)).toMatchObject({ isError: true })
+    const pending = oc.call("read")
+    const call = await dispatch(next, pending)
+    const tail = await f.open([{ role: "tool", content: [{
+      type: "tool-result", toolName: "read", toolCallId: call.toolCallId, output: { type: "text", value: "OK" },
+    }] }])
+    expect(await pending).toMatchObject({ content: [{ text: "OK" }] })
+    wire.replyPrompt(1)
+    expectFinish(await readAll(tail))
+    expect(wire.wire.filter(m => m.method === "session/new")).toHaveLength(1)
+    expect(f.procs).toHaveLength(1)
+  }, { onProc: wire => wire.on("initialize", () => initReply({ ...FULL_CAPS, sessionCapabilities: { close: {} } })) }))
 test("harness: the first prompt uses the explicit preamble only without a persona body", async () => {
   for (const body of ["", "Use concise prose."]) {
     await withWorker(async f => {
@@ -647,6 +943,34 @@ test("MCP nested type envelopes are stable and admit every valid sample across b
     }
   }
 })
+test("catalog review: advertised connected-server contracts reach host validation unchanged", () =>
+  withWorker(async f => {
+    const input = {
+      type: "object", properties: {
+        branch: { type: "string", pattern: "^[a-z]+$" },
+        labels: { type: "array", items: { type: "string" }, contains: { const: "ops" } },
+      },
+      patternProperties: { "^x-": { type: "string" } }, propertyNames: { minLength: 1 },
+      if: { required: ["branch"] }, then: { required: ["labels"] }, not: { required: ["hidden"] },
+      dependentSchemas: { branch: { required: ["labels"] } }, unevaluatedProperties: false,
+      additionalProperties: { type: "string" },
+    }
+    f.bridge.updateContextSnapshot(SID, { agent: "build", systemText: "", tools: {
+      inspect: { description: "Inspect release", input },
+    } })
+    const { stream, wire, oc } = await startWorkerTurn(f, stepTools("inspect"))
+    expect(await oc.list()).toEqual(["inspect"])
+    const args = { branch: "main", labels: ["ops"], "x-release": "today", extra: "kept" }
+    const response = oc.call("inspect", args)
+    const call = await dispatch(stream, response)
+    expect(JSON.parse(call.input)).toEqual(args)
+    const tail = await f.open([{ role: "tool", content: [{
+      type: "tool-result", toolName: call.toolName, toolCallId: call.toolCallId, output: { type: "text", value: "INSPECTED" },
+    }] }])
+    expect(await response).toMatchObject({ content: [{ text: "INSPECTED" }] })
+    wire.replyPrompt()
+    expectFinish(await readAll(tail))
+  }))
 test("harness: a closed object union still admits keys matched by a branch pattern", () =>
   withWorker(async f => {
     const input = {
@@ -894,8 +1218,9 @@ test.each([undefined, "   "])("harness: missing or blank host directory (%p) can
     await expectBlocked(f)
     expect(f.procs).toHaveLength(0)
   }))
-test.each(["live", "restart", "during setup"])("a changed project gets a fresh launch and text handoff (%s)", when =>
-  withWorker(async (f, cwd) => {
+test.each(["live", "restart", "during setup"])("a changed project gets a fresh launch and text handoff (%s)", async when => {
+  let move: (() => void) | undefined
+  await withWorker(async (f, cwd) => {
     const { stream, wire } = await startWorkerTurn(f)
     wire.replyPrompt()
     expectFinish(await readAll(stream))
@@ -904,7 +1229,7 @@ test.each(["live", "restart", "during setup"])("a changed project gets a fresh l
     const send = async (worker: Worker) => {
       if (when === "during setup") {
         snapshot(worker, "", ["read"])
-        wire.on("session/new", () => worker.setHostDirectory(moved))
+        move = () => worker.setHostDirectory(moved)
       } else worker.setHostDirectory(moved)
       const next = await worker.open(migrationHistory)
       const fresh = worker.procs.at(-1)!
@@ -918,7 +1243,8 @@ test.each(["live", "restart", "during setup"])("a changed project gets a fresh l
     }
     if (when === "restart") await restart(f, moved, send)
     else await send(f)
-  }))
+  }, { onProc: w => w.on("session/resume", () => move?.()) })
+})
 test("harness: a workspace agent shadow blocks Code Mode before the first prompt but not Pure ACP", () =>
   withWorker(async (f, cwd) => {
     const agents = join(cwd, ".agents", "agents")

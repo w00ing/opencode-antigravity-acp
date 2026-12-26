@@ -1,4 +1,5 @@
 import { Plugin } from "@opencode/plugin/effect"
+import type { SessionContext, SessionRequest } from "@opencode/plugin/effect/session"
 import { Effect, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
 import {
@@ -42,23 +43,6 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
       output: 65536,
     },
   }))
-}
-
-function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
-  let hasNonTextUserPart = false
-  for (const msg of messages) {
-    if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
-    const text = msg.content
-      .filter((p: any) => p?.type === "text" && typeof p.text === "string")
-      .map((p: any) => p.text)
-      .join(" ")
-      .replace(/\s+/g, " ")
-      .trim()
-    if (text) return text.length > 60 ? `${text.slice(0, 57)}...` : text
-    if (msg.content.some((p: any) => p?.type !== "text")) hasNonTextUserPart = true
-  }
-  // An image- or file-only first message still gets a local title instead of an ACP turn.
-  return hasNonTextUserPart ? "Attachment" : undefined
 }
 
 export default Plugin.define({
@@ -196,20 +180,23 @@ export default Plugin.define({
         }),
       )
 
-      // Compaction, generate and title requests do not run `context`: the host hands their message list to
-      // their own hook. Without this, an ACP-hosted tool call stays a tool call in the history sent to another
-      // provider, which Anthropic Messages and OpenAI Chat can reject. The ACP model's own turns are sanitized by
-      // the `context` hook above, so this does nothing for it.
-      const sanitizeOtherModels = (input: {
-        readonly model: { readonly providerID: string }
-        messages: unknown[]
-      }) =>
+      // Auxiliary calls skip `context`. Remove non-text material here too,
+      // before the host can flatten tools or lower system notices to users.
+      const auxiliaryInput = (input: SessionRequest | SessionContext) =>
         Effect.sync(() => {
-          if (input.model.providerID !== ACP_PROVIDER_ID) sanitizeForNonAcpModel(input.messages as any[])
+          if (input.model.providerID !== ACP_PROVIDER_ID) return sanitizeForNonAcpModel(input.messages)
+          input.system = []
+          if ("tools" in input) input.tools = {}
+          input.messages = input.messages.flatMap((m): SessionRequest["messages"] => {
+            if (m.role === "user") return [{ ...m, content: m.content.filter(p => p.type === "text") }]
+            if (m.role !== "assistant") return []
+            const content = m.content.filter(p => p.type === "text")
+            return content.length ? [{ ...m, content }] : []
+          })
         })
-      yield* ctx.session.hook("compaction", sanitizeOtherModels)
-      yield* ctx.session.hook("generate", sanitizeOtherModels)
-      yield* ctx.session.hook("title", sanitizeOtherModels)
+      yield* ctx.session.hook("compaction", auxiliaryInput)
+      yield* ctx.session.hook("generate", auxiliaryInput)
+      yield* ctx.session.hook("title", auxiliaryInput)
 
       // Pass exact sessionID, request kind, and selected variant into LanguageModelV3.doStream via headers
       yield* ctx.session.hook(
@@ -220,18 +207,6 @@ export default Plugin.define({
             input.headers["x-opencode-request-kind"] = input.kind
             input.headers["x-opencode-agent"] = input.agent
             input.headers["x-opencode-variant"] = input.model.variant ?? ""
-          }),
-        { providerID: ACP_PROVIDER_ID as any },
-      )
-
-      // Avoid burning an ACP session/turn just to auto-title new threads
-      yield* ctx.session.hook(
-        "title",
-        (input) =>
-          Effect.sync(() => {
-            if (input.result) return
-            const derived = summarizeTitleFromMessages(input.messages as any[])
-            if (derived) input.result = derived
           }),
         { providerID: ACP_PROVIDER_ID as any },
       )

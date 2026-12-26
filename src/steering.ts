@@ -1,6 +1,7 @@
 import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { SessionRequestMessage } from "@opencode/plugin/effect/session"
 import { createHash } from "node:crypto"
+import { guidanceNotices, type GuidanceNotice } from "./harness-persona.js"
 import {
   ACP_PROVIDER_ID,
   hasAcpMarker,
@@ -25,6 +26,7 @@ type Slot =
 
 export type HarnessContext = {
   systemText: string
+  notices?: readonly GuidanceNotice[]
   agent: string
   tools: Record<string, { description: string; input: any }>
 }
@@ -434,6 +436,9 @@ export class Steering {
     const session = this.sessions.get(sessionID)
     const owner = session?.current
     if (!session || !owner || owner.number !== number) return []
+    if (owner.harnessContext && owner.candidates.size && Array.isArray(raw)) {
+      owner.harnessContext.notices = guidanceNotices(sessionID, raw, messages)
+    }
     const stored = new Map<string, number>()
     let rawBoundary = -1
     let lastAssistant = -1
