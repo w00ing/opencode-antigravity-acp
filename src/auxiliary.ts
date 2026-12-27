@@ -12,7 +12,7 @@ import {
   type AcpPromptResult,
 } from "./acp-client.js"
 import { AcpSessionConfig } from "./acp-config.js"
-import { ACP_PROVIDER_ID, auxiliaryBlocks, auxiliarySystem, type AuxiliaryKind } from "./history-sanitizer.js"
+import { ACP_PROVIDER_ID, auxiliaryBlocks, auxiliaryMessages, auxiliarySystem, type AuxiliaryKind } from "./history-sanitizer.js"
 import { instructionTransportError } from "./harness-persona.js"
 import { leaseAuxiliaryWorkspace } from "./harness-profile.js"
 
@@ -124,10 +124,18 @@ export class AuxiliaryRequests {
           await config.applyModel(proc, sessionId, resolveAcpModelTarget(catalog, model, effort), check)
           check()
           if (invalid) throw new Error("Invalid auxiliary setup")
-          accepting = true
-          const result = await proc.prompt(sessionId, prompt, { signal })
-          accepting = false
-          check()
+          const messages = auxiliaryMessages(prompt)
+          let result: AcpPromptResult | undefined
+          for (const [i, message] of messages.entries()) {
+            // Only the message carrying the request is answered; earlier
+            // parts of an oversized replay are acknowledged and discarded.
+            accepting = i === messages.length - 1
+            result = await proc.prompt(sessionId, message, { signal })
+            accepting = false
+            check()
+            if (invalid || result.stopReason !== "end_turn") break
+          }
+          if (!result) return finish(failure(`Antigravity ${kind} requires a request.`))
           if (invalid || result.stopReason !== "end_turn" || !answer.trim()) {
             return finish(failure(`Antigravity ${kind} did not return a complete text answer.`))
           }

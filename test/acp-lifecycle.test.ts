@@ -325,7 +325,28 @@ async function startWorkerTurn(f: Worker, tools = stepTools(...hostTools)) {
   await wire.waitFor(m => m.method === "session/prompt")
   return { stream, wire, oc: relay(wire) }
 }
-test.each(["title", "generate", "compaction"])("batch4: %s gets one whole prompt and returns one complete answer", kind =>
+// agy drops the tail of one oversized message, so a long side request is
+// delivered whole and in order across messages; only the last is answered.
+async function answerSplit(wire: any, answer: string) {
+  for (let i = 0; ; i++) {
+    for (let t = 0; wire.prompts.length <= i; t++) {
+      if (t > 400) throw new Error(`No auxiliary message ${i + 1}`)
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    const blocks = wire.prompts[i].params.prompt
+    if (String(blocks[0]?.text).includes("followed by the request")) {
+      wire.update(text(answer))
+      wire.replyPrompt(i)
+      return wire.prompts.slice(0, i + 1).map((p: any) => p.params.prompt)
+    }
+    expect(blocks[0].text).toContain('reply only with "OK"')
+    wire.update(text("OK"))
+    wire.replyPrompt(i)
+  }
+}
+const body = (messages: any[][]) => messages.flatMap(m => m.slice(1)).map(b => b.text).join("")
+
+test.each(["title", "generate", "compaction"])("batch4: %s delivers one whole request and returns one complete answer", kind =>
   withWorker(async f => {
     const long = "f".repeat(250_000) + "end"
     const opts = auxiliary(kind, long)
@@ -334,15 +355,13 @@ test.each(["title", "generate", "compaction"])("batch4: %s gets one whole prompt
     const wire = f.procs[0]
     await wire.waitFor(m => m.method === "session/prompt")
     expect(wire.options.auxiliaryContext === long).toBe(true)
-    expect(wire.prompts).toHaveLength(1)
-    expect(wire.prompts[0].params.prompt).toEqual(kind === "compaction"
-      ? [{ type: "text", text: long }, { type: "text", text: "\n\n" }, { type: "text", text: long }]
-      : [{ type: "text", text: `<user>\n${long}\n</user>` }, { type: "text", text: "\n\n" }, { type: "text", text: long }])
     expect(wire.wire.some(m => m.method === "session/set_config_option" && m.params.value === "low")).toBe(false)
     const answer = "x".repeat(1_050_000) + "end"
-    wire.update(text(answer))
-    wire.replyPrompt()
-    expect((await readAll(stream)).some(p => p.type === "text-delta" && p.delta === answer)).toBe(true)
+    const messages = await answerSplit(wire, answer)
+    expect(messages.length).toBeGreaterThan(1)
+    expect(body(messages)).toBe(kind === "compaction" ? `${long}\n\n${long}` : `<user>\n${long}\n</user>\n\n${long}`)
+    const parts = await readAll(stream)
+    expect(parts.filter(p => p.type === "text-delta").map(p => (p as any).delta)).toEqual([answer])
   }))
 
 for (const { status, statusCode, code } of [
@@ -509,12 +528,9 @@ test("batch4: compaction has no local transcript size or occupancy gate", () =>
     opts.prompt.unshift({ role: "user", content: [{ type: "text", text: history }] })
     const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(opts)
     const wire = f.procs[0]
-    await wire.waitFor(m => m.method === "session/prompt")
-    expect(wire.prompts[0].params.prompt[0].text.includes(history)).toBe(true)
     wire.update({ sessionUpdate: "usage_update", used: 990_000, size: 1_000_000 })
-    wire.update({ sessionUpdate: "usage_update", used: 12, size: 1_000_000 })
-    wire.update(text("Complete"))
-    wire.replyPrompt()
+    const messages = await answerSplit(wire, "Complete")
+    expect(body(messages).startsWith(history)).toBe(true)
     expectFinish(await readAll(stream))
   }))
 

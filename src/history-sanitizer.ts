@@ -436,3 +436,65 @@ function renderAuxiliary(kind: AuxiliaryKind, prompt: LanguageModelV3Prompt, med
   flush()
   return blocks
 }
+
+/** agy silently drops the tail of a single user message past roughly 100k
+ * tokens, which removed Core's trailing compaction request on large
+ * sessions. Korean text costs about one token per three UTF-8 bytes, so a
+ * replay is split into messages of at most this many bytes. */
+export const AUXILIARY_MESSAGE_BYTES = 200_000
+// An image costs a bounded number of tokens regardless of its payload size.
+const MEDIA_BYTES = 8_000
+
+const blockBytes = (block: AcpContentBlock) => block.type === "text" ? Buffer.byteLength(block.text) : MEDIA_BYTES
+
+function splitText(text: string, budget: number): string[] {
+  const pieces: string[] = []
+  let rest = text
+  while (Buffer.byteLength(rest) > budget) {
+    // Four bytes per code point bound, then prefer the last line break.
+    let end = Math.max(1, Math.floor(budget / 4))
+    while (end < rest.length && Buffer.byteLength(rest.slice(0, end * 2)) <= budget) end *= 2
+    let lo = end >> 1, hi = Math.min(end, rest.length)
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      if (Buffer.byteLength(rest.slice(0, mid)) <= budget) lo = mid
+      else hi = mid - 1
+    }
+    let cut = Math.max(1, lo)
+    if (/[\uD800-\uDBFF]/.test(rest[cut - 1] ?? "")) cut--
+    const newline = rest.lastIndexOf("\n", cut)
+    if (newline > cut / 2) cut = newline + 1
+    pieces.push(rest.slice(0, cut))
+    rest = rest.slice(cut)
+  }
+  if (rest) pieces.push(rest)
+  return pieces
+}
+
+/** Split one ordered auxiliary request into consecutive ACP messages that
+ * each fit `budget`. Order is preserved and the request stays in the last
+ * message. Every message but the last carries a note that more follows, so
+ * the model neither answers the partial history nor loses the request. */
+export function auxiliaryMessages(blocks: AcpContentBlock[], budget = AUXILIARY_MESSAGE_BYTES): AcpContentBlock[][] {
+  const total = blocks.reduce((sum, block) => sum + blockBytes(block), 0)
+  if (total <= budget) return blocks.length ? [blocks] : []
+  const room = budget - 400
+  const chunks: AcpContentBlock[][] = []
+  let current: AcpContentBlock[] = []
+  let used = 0
+  const push = (block: AcpContentBlock, size: number) => {
+    if (used + size > room && current.length) { chunks.push(current); current = []; used = 0 }
+    current.push(block)
+    used += size
+  }
+  for (const block of blocks) {
+    const size = blockBytes(block)
+    if (block.type !== "text" || size <= room) { push(block, size); continue }
+    for (const piece of splitText(block.text, room)) push({ type: "text", text: piece }, Buffer.byteLength(piece))
+  }
+  if (current.length) chunks.push(current)
+  const n = chunks.length
+  return chunks.map((chunk, i) => [{ type: "text" as const, text: i < n - 1
+    ? `[Conversation history, part ${i + 1} of ${n}. It continues in the next message. Do not act on it yet; reply only with "OK".]\n\n`
+    : `[Conversation history, part ${n} of ${n}, followed by the request.]\n\n` }, ...chunk])
+}
