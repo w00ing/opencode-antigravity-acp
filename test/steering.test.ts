@@ -5,7 +5,9 @@ import { EventEmitter } from "node:events"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { fileURLToPath } from "node:url"
 import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3StreamPart as Part } from "@ai-sdk/provider"
+import { Media } from "@opencode/ai/effect"
 import { Effect, Queue, Stream } from "effect"
 import {
   AcpProcess,
@@ -623,6 +625,17 @@ function lower(messages: Projected[]): LanguageModelV3CallOptions["prompt"] {
       let output = p.result
       if (output.type === "error") {
         output = { type: "text", value: typeof output.value === "string" ? output.value : JSON.stringify(output.value) }
+      } else if (output.type === "content" && role === "assistant") {
+        // Core's assistantPart -> toolOutput keeps these inline; only
+        // toolMessage moves files to an additional user row.
+        output = { type: "content", value: output.value.map((item: any) => {
+          if (item.type !== "file") return item
+          const data = /^data:[^;,]+(?:;[^,]*)*;base64,(.*)$/s.exec(item.uri)?.[1]
+          const image = item.mime.toLowerCase().startsWith("image/")
+          if (data === undefined) return { type: image ? "image-url" : "file-url", url: item.uri }
+          return image ? { type: "image-data", data, mediaType: item.mime }
+            : { type: "file-data", data, mediaType: item.mime, filename: item.name }
+        }) }
       } else if (output.type === "content") {
         const value = output.value.filter((item: any) => {
           if (item.type !== "file") return true
@@ -1905,6 +1918,34 @@ test("host history: compaction retains settled tool evidence as data, not execut
     expect(JSON.stringify(input.messages)).not.toMatch(/PRIVATE_BYTES|PRIVATE_SYSTEM/)
   }))
 
+test("auxiliary tool images survive Core's separate Media.Asset constructor", () =>
+  withPluginFixture(async f => {
+    // The installed plugin and the host each load their own copy of @opencode/ai.
+    const host = path.join(root, "host")
+    fs.cpSync(path.dirname(fileURLToPath(import.meta.resolve("@opencode/ai/effect"))), host, { recursive: true })
+    fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(root, "node_modules"), "dir")
+    const core = await import(path.join(host, "effect.js"))
+    expect(core.Media.Asset).not.toBe(Media.Asset)
+    const file = { type: "file", mime: "image/webp", name: "frame.webp", uri: "data:image/webp;base64,UklGRg==" }
+    const tool = { role: "tool", content: [{ type: "tool-result", id: "read-1", name: "read",
+      result: { type: "content", value: [text("frame"), file] } }] }
+    for (const kind of ["compaction", "generate", "title"] as const) {
+      const input: any = { sessionID: f.sid, model: { providerID }, system: [], messages: [tool] }
+      await Effect.runPromise(f.regs.find(r => r.name === kind)!.fn(input))
+      const messages = input.messages.map(core.Message.make)
+      const blocks = auxiliaryBlocks(kind, lower([...messages, human("request")]))
+      expect(blocks.filter(b => b.type !== "text")).toEqual([
+        { type: "image", mimeType: file.mime, data: "UklGRg==" },
+      ])
+      const assets = [core.Media.base64("AQID", "image/jpeg"), core.Media.bytes(new Uint8Array([1]), "application/pdf"),
+        core.Media.url("https://example.invalid/video.mp4", { mediaType: "video/mp4" })]
+      input.messages = [{ role: "user", content: assets.map(media => ({ type: "media", media })) }]
+      await Effect.runPromise(f.regs.find(r => r.name === kind)!.fn(input))
+      const parts = core.Message.make(input.messages[0]).content.filter((p: any) => p.type === "media")
+      assets.forEach((asset, i) => expect(parts[i].media).toBe(asset))
+    }
+  }))
+
 test.each(["compaction", "generate", "title"] as const)("auxiliary %s: inline files stay with their tool and never displace the host request", kind =>
   withPluginFixture(async f => {
     const local = { [providerID]: { localStatus: true } }
@@ -1923,9 +1964,9 @@ test.each(["compaction", "generate", "title"] as const)("auxiliary %s: inline fi
       ],
     }
     await Effect.runPromise(f.regs.find(r => r.name === kind)!.fn(input))
-    const files = input.messages.flatMap((m: Projected) => m.content.filter(p => p.type === "media"))
-    expect(files.map((p: any) => p.media.source)).toEqual(["AQID", "BAUG"].map(data =>
-      ({ type: "base64", mediaType: "image/png", data })))
+    const files = input.messages.flatMap((m: Projected) => m.content.flatMap(p =>
+      p.type === "tool-result" ? p.result.value : []))
+    expect(files).toEqual(["AQID", "BAUG"].map(data => file(`data:image/png;base64,${data}`)))
     const suffix = kind === "compaction" ? [human("request", template), human("retry", nudge)] : []
     const blocks = auxiliaryBlocks(kind, lower([...input.messages, ...suffix]))
     const raw = kind === "compaction" ? [text(template), text("\n\n"), text(nudge)] : [text(nudge)]

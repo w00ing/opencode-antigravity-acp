@@ -1016,6 +1016,9 @@ test("13: Core owns compaction prompts, template checks and the single nudged re
     ...input.messages.map(({ role, content }: any) => ({
       role, content: content.map((p: any) => p.type === "media"
         ? { type: "file", mediaType: p.media.mediaType, data: p.media.source.data, filename: p.filename }
+        : p.type === "tool-result" ? { type: p.type, toolCallId: p.id, toolName: p.name,
+          output: { type: "content", value: p.result.value.map((file: any) =>
+            ({ type: "image-data", mediaType: file.mime, data: file.uri.split(",")[1] })) } }
         : p),
     })),
   ]

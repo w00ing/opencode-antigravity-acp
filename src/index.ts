@@ -19,7 +19,7 @@ import { HOST_WINDOW, toolEvidence } from "./history-sync.js"
 
 const isAbortedError = Schema.is(Schema.Struct({ error: Schema.Struct({ type: Schema.Literal("aborted") }) }))
 type ToolResult = Extract<SessionRequestMessage["content"][number], { type: "tool-result" }>
-type AuxiliaryContent = Array<Extract<SessionRequestMessage, { role: "user" }>["content"][number]>
+type AuxiliaryContent = Array<Extract<SessionRequestMessage, { role: "user" }>["content"][number] | ToolResult>
 
 function auxiliaryLocalStatus(value: object) {
   // Core 2.6 uses native where older hosts used providerMetadata.
@@ -32,6 +32,7 @@ function visibleAuxiliaryRow<T extends SessionRequestMessage>(row: T): T {
 
 function auxiliaryFiles(part: ToolResult, content: AuxiliaryContent) {
   if (part.result.type !== "content") return
+  const files = []
   for (const file of part.result.value) {
     if (file.type !== "file" || !file.mime || !file.uri) continue
     // As in Core's Media.fromToolFile, the declared MIME wins. Only
@@ -39,8 +40,13 @@ function auxiliaryFiles(part: ToolResult, content: AuxiliaryContent) {
     const data = Media.parseDataUrl(file.uri)?.source
     const base64 = data?.type === "base64" ? data.data : file.uri
     if (!/^[A-Za-z0-9+/_\s-]+={0,2}$/.test(base64.trim())) continue
-    content.push({ type: "media", media: Media.base64(base64, file.mime), filename: file.name })
+    files.push({ ...file, uri: `data:${file.mime};base64,${base64}` })
   }
+  // Core checks `instanceof` against its own Media.Asset class, not the
+  // plugin's copy. Its assistant tool-result path lowers inline files in
+  // place, without creating an extra user turn or replaying a tool call.
+  if (files.length) content.push({ type: "tool-result", id: part.id, name: part.name,
+    result: { type: "content", value: files } })
 }
 
 function flagToolError(part: ToolResult): ToolResult {
@@ -268,8 +274,7 @@ export default Plugin.define({
             else for (const part of m.content) {
               if (part.type === "text") content.push({ type: "text", text: part.text })
               if (part.type === "tool-call" || part.type === "tool-result") {
-                // Core only lowers executable results on tool rows. Carry
-                // their original role on the flattened evidence instead.
+                // Preserve the original role on the flattened evidence.
                 const marker = { [ACP_PROVIDER_ID]: { auxiliaryTool: true } }
                 content.push({ type: "text", text: evidence.shift()!,
                   ...(m.role === "tool" && { providerMetadata: marker, native: marker }) })
@@ -290,7 +295,9 @@ export default Plugin.define({
               content.unshift({ type: "text", text: "<user>\n" })
               content.push({ type: "text", text: "\n</user>" })
             }
-            return [{ role, id: m.id, content }]
+            return role === "assistant"
+              ? [{ role, id: m.id, content }]
+              : [{ role, id: m.id, content: content.filter(p => p.type !== "tool-result") }]
           })
         })
       yield* ctx.session.hook("compaction", input => auxiliaryInput(input, true))
