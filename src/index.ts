@@ -1,9 +1,13 @@
 import { Plugin } from "@opencode/plugin/effect"
-import type { SessionContext, SessionRequest } from "@opencode/plugin/effect/session"
-import { Effect, Stream } from "effect"
+import { Media } from "@opencode/ai/effect"
+import type { SessionContext, SessionRequest, SessionRequestMessage } from "@opencode/plugin/effect/session"
+import { Effect, Schema, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
 import {
   ACP_PROVIDER_ID,
+  confirmedHostedTools,
+  isLocalStatusPart,
+  needsHostedToolLookup,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
@@ -12,6 +16,42 @@ import { AcpRpc } from "./rpc.js"
 import type { HarnessContext } from "./steering.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 import { HOST_WINDOW, toolEvidence } from "./history-sync.js"
+
+const isAbortedError = Schema.is(Schema.Struct({ error: Schema.Struct({ type: Schema.Literal("aborted") }) }))
+type ToolResult = Extract<SessionRequestMessage["content"][number], { type: "tool-result" }>
+type AuxiliaryContent = Array<Extract<SessionRequestMessage, { role: "user" }>["content"][number]>
+
+function auxiliaryLocalStatus(value: object) {
+  // Core 2.6 uses native where older hosts used providerMetadata.
+  return isLocalStatusPart(value) || ("native" in value && isLocalStatusPart({ providerMetadata: value.native }))
+}
+
+function visibleAuxiliaryRow<T extends SessionRequestMessage>(row: T): T {
+  return { ...row, content: row.content.filter(part => !auxiliaryLocalStatus(part)) }
+}
+
+function auxiliaryFiles(part: ToolResult, content: AuxiliaryContent) {
+  if (part.result.type !== "content") return
+  for (const file of part.result.value) {
+    if (file.type !== "file" || !file.mime || !file.uri) continue
+    // As in Core's Media.fromToolFile, the declared MIME wins. Only
+    // inline payloads cross this boundary; never materialize a URL.
+    const data = Media.parseDataUrl(file.uri)?.source
+    const base64 = data?.type === "base64" ? data.data : file.uri
+    if (!/^[A-Za-z0-9+/_\s-]+={0,2}$/.test(base64.trim())) continue
+    content.push({ type: "media", media: Media.base64(base64, file.mime), filename: file.name })
+  }
+}
+
+function flagToolError(part: ToolResult): ToolResult {
+  if (part.result.type !== "error") return part
+  const flags = {
+    ...part.providerMetadata?.[ACP_PROVIDER_ID],
+    toolError: true,
+    toolAborted: isAbortedError(part.result.value),
+  }
+  return { ...part, providerMetadata: { ...part.providerMetadata, [ACP_PROVIDER_ID]: flags } }
+}
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => ({
@@ -27,7 +67,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
     // limit} and never evicts on plugin reload, so a reloaded plugin would
     // otherwise keep resolving to the disposed bridge's stale LM. Bumping this
     // inert settings field forces a cache miss so turns resolve to the live
-    // bridge. Ignored semantically (our sdk/language hooks override everything).
+    // bridge. The SDK hook ignores the marker itself.
     settings: { antigravityBridgeGeneration: bridgeGeneration },
     capabilities: {
       tools: true,
@@ -37,12 +77,13 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
     variants: m.variants.map((v) => ({ id: v.id })),
     time: { released: 0 },
     cost: [],
-    status: "active",
+    status: m.hidden ? "deprecated" : "active",
     enabled: true,
     limit: {
       // Core applies explicit per-model config after external plugins.
-      ...HOST_WINDOW,
-      output: 65536,
+      ...(m.contextWindow && Number.isSafeInteger(m.contextWindow) && m.contextWindow > 0
+        ? { context: m.contextWindow } : HOST_WINDOW),
+      output: 0,
     },
   }))
 }
@@ -78,7 +119,6 @@ export default Plugin.define({
         })
       })
 
-      // Both sdk and language AISDK hooks are required when using "aisdk:antigravity-acp"
       yield* ctx.aisdk.hook(
         "sdk",
         (input) =>
@@ -90,15 +130,31 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
-      yield* ctx.aisdk.hook(
-        "language",
-        (input) =>
-          Effect.sync(() => {
-            const id = String(input.model.modelID ?? input.model.id)
-            input.language = bridge.createLanguageModel(id)
-          }),
+      // Replaying an ACP prompt can repeat tool effects, even on a transient error.
+      yield* ctx.session.hook(
+        "retry",
+        (event) => Effect.sync(() => { event.decision = { retry: false } }),
         { providerID: ACP_PROVIDER_ID as any },
       )
+
+      yield* (ctx.tool?.hook?.("execute.after", (event) => Effect.sync(() => {
+        if (event.tool !== "question" || event.status !== "completed") return
+        const answers = (event.result.output as any)?.answers ?? (event.result.metadata as any)?.answers
+        if (Array.isArray(answers) && answers.every(row => Array.isArray(row) && row.every(a => typeof a === "string"))) {
+          bridge.recordQuestionToolAnswers(event.sessionID, event.id, answers)
+        }
+      })) ?? Effect.void)
+
+      const sanitizeOtherProvider = ({ sessionID, messages }: SessionRequest) =>
+        Effect.gen(function* () {
+          const confirmed = sessionID && needsHostedToolLookup(messages)
+            ? yield* Effect.suspend(() => ctx.session.context({ sessionID })).pipe(
+                Effect.map(rows => confirmedHostedTools(messages, rows)),
+                Effect.catchCause(() => Effect.succeed(undefined)),
+              )
+            : undefined
+          sanitizeForNonAcpModel(messages, confirmed)
+        })
 
       // Stage the host role, rendered instructions and live tools before the
       // SDK loses their provenance. Do not serialize the provider request.
@@ -107,27 +163,31 @@ export default Plugin.define({
           const { sessionID, messages } = input
           if (input.model.providerID !== ACP_PROVIDER_ID) {
             bridge.steering.leave(sessionID, messages)
-            sanitizeForNonAcpModel(messages)
-            return
+            return yield* sanitizeOtherProvider(input)
           }
 
-          // Claim the request before the context read: an inbox commit can race
-          // both that read and the subsequent handoff to LanguageModelV3.
+          // Remove effort-only rows before looking for the last assistant
+          // boundary. Preserve tool errors before SDK lowering flattens them.
+          sanitizeForAcpModel(messages)
+          for (const [i, row] of messages.entries()) {
+            if (row.role === "tool") messages[i] = { ...row, content: row.content.map(flagToolError) }
+            if (row.role === "assistant") messages[i] = {
+              ...row, content: row.content.map(part => part.type === "tool-result" ? flagToolError(part) : part),
+            }
+          }
           const { request, verify } = bridge.steering.begin(sessionID, messages)
           input.options ??= {}
           input.options.acpRequest = request
           input.options.acpDeliveredUserIds = []
-          sanitizeForAcpModel(messages)
           {
             // Stage on this request; only its owned doStream may commit it.
-            const system = input.system
             const get = ctx.agent?.get
             let snapshot: HarnessContext | null = null
             const resolve = (role?: string): HarnessContext => {
               const data = { agent: input.agent, tools: input.tools }
               try {
                 return { ...data,
-                  systemText: harnessPersona(input.agent, role, Array.isArray(system) ? system : [], ctx.location.directory) }
+                  systemText: harnessPersona(role, input.system ?? [], ctx.location.directory) }
               } catch (error) {
                 if (!(error instanceof GuidanceError)) throw error
                 return { ...data, systemText: "", instructionError: error.message }
@@ -172,9 +232,9 @@ export default Plugin.define({
 
       // Side requests have no live relay. Retain their system text and
       // visible transcript; historical calls are evidence, not dispatches.
-      const auxiliaryInput = (input: SessionRequest | SessionContext) =>
+      const auxiliaryInput = (input: SessionRequest | SessionContext, compaction = false) =>
         Effect.gen(function* () {
-          if (input.model.providerID !== ACP_PROVIDER_ID) return sanitizeForNonAcpModel(input.messages)
+          if (input.model.providerID !== ACP_PROVIDER_ID) return yield* sanitizeOtherProvider(input)
           input.options ??= {}
           if ("agent" in input && typeof input.agent === "string") {
             const get = ctx.agent?.get
@@ -187,7 +247,7 @@ export default Plugin.define({
                 (info.system !== undefined && typeof info.system !== "string"))) input.options.acpAuxiliaryInvalid = true
             try {
               const body = input.options.acpAuxiliaryInvalid === true ? "" :
-                harnessPersona(input.agent, info?.system, input.system ?? [], ctx.location.directory)
+                harnessPersona(info?.system, input.system ?? [], ctx.location.directory)
               input.system = body ? [{ type: "text", text: body }] : []
             } catch (error) {
               if (!(error instanceof GuidanceError)) throw error
@@ -198,24 +258,44 @@ export default Plugin.define({
             input.system = (input.system ?? []).flatMap(p => typeof p?.text === "string" ? [{ type: "text" as const, text: p.text }] : [])
           }
           if ("tools" in input) input.tools = {}
+          // Remove local markers before sanitization can merge neighboring text.
+          input.messages = input.messages.filter(m => !auxiliaryLocalStatus(m)).map(visibleAuxiliaryRow)
           sanitizeForAcpModel(input.messages)
           input.messages = input.messages.flatMap((m): SessionRequest["messages"] => {
-            if (m.role === "system") {
-              return [{ role: "user", content: [{ type: "text", text: systemUpdate(m.content) }] }]
-            }
             const evidence = toolEvidence(m)
-            const content: Array<Extract<SessionRequest["messages"][number], { role: "user" }>["content"][number]> = []
-            for (const part of m.content) {
+            const content: AuxiliaryContent = []
+            if (m.role === "system") content.push({ type: "text", text: systemUpdate(m.content) })
+            else for (const part of m.content) {
               if (part.type === "text") content.push({ type: "text", text: part.text })
-              if (part.type === "tool-call" || part.type === "tool-result") content.push({ type: "text", text: evidence.shift()! })
+              if (part.type === "tool-call" || part.type === "tool-result") {
+                // Core only lowers executable results on tool rows. Carry
+                // their original role on the flattened evidence instead.
+                const marker = { [ACP_PROVIDER_ID]: { auxiliaryTool: true } }
+                content.push({ type: "text", text: evidence.shift()!,
+                  ...(m.role === "tool" && { providerMetadata: marker, native: marker }) })
+                if (part.type === "tool-result") auxiliaryFiles(part, content)
+              }
               if (part.type === "media") content.push(part)
             }
-            return content.length ? [{ role: m.role === "user" ? "user" : "assistant", id: m.id, content }] : []
+            if (!content.length) return []
+            const role = m.role === "system" || m.role === "user" ? "user" : "assistant"
+            // Only history is present here. Core appends its request and
+            // optional reminder later, with no role change between them.
+            if (compaction && role === "user") {
+              if (content.every(p => p.type === "text")) {
+                const body = content.map(p => p.text).join("\n")
+                if (!body.trim()) return []
+                return [{ role, id: m.id, content: [{ type: "text", text: `<user>\n${body}\n</user>` }] }]
+              }
+              content.unshift({ type: "text", text: "<user>\n" })
+              content.push({ type: "text", text: "\n</user>" })
+            }
+            return [{ role, id: m.id, content }]
           })
         })
-      yield* ctx.session.hook("compaction", auxiliaryInput)
-      yield* ctx.session.hook("generate", auxiliaryInput)
-      yield* ctx.session.hook("title", auxiliaryInput)
+      yield* ctx.session.hook("compaction", input => auxiliaryInput(input, true))
+      yield* ctx.session.hook("generate", input => auxiliaryInput(input))
+      yield* ctx.session.hook("title", input => auxiliaryInput(input))
 
       // Pass exact sessionID, request kind, and selected variant into LanguageModelV3.doStream via headers
       yield* ctx.session.hook(
@@ -224,7 +304,6 @@ export default Plugin.define({
           Effect.sync(() => {
             input.headers["x-opencode-session-id"] = input.sessionID
             input.headers["x-opencode-request-kind"] = input.kind
-            input.headers["x-opencode-agent"] = input.agent
             input.headers["x-opencode-variant"] = input.model.variant ?? ""
           }),
         { providerID: ACP_PROVIDER_ID as any },
@@ -234,13 +313,6 @@ export default Plugin.define({
         getState: (input) => {
           const { sessionID } = input as { sessionID: string }
           return Effect.sync(() => bridge.getState(sessionID))
-        },
-        setMode: (input) => {
-          const { sessionID, mode } = input as {
-            sessionID: string
-            mode: "auto" | "accept-edits" | "default" | "plan"
-          }
-          return Effect.promise(() => bridge.setMode(sessionID, mode))
         },
         resetSession: (input, context) => {
           const { sessionID } = input as { sessionID: string }
@@ -253,15 +325,12 @@ export default Plugin.define({
             ),
           })
         },
-        warmSession: (input) => {
-          const { sessionID } = input as { sessionID?: string }
-          return Effect.sync(() => bridge.getState(sessionID ?? ""))
-        },
         reloadModels: () =>
           Effect.gen(function* () {
-            const { models } = yield* Effect.promise(() => bridge.refreshModels({ force: true }))
+            const { models, refreshed } = yield* Effect.promise(() => bridge.refreshModels({ force: true }))
             yield* ctx.provider.reload()
-            return { modelCount: models.length }
+            const modelCount = models.filter((m) => !m.hidden).length
+            return { modelCount, refreshed }
           }).pipe(Effect.orDie),
       }) ?? Effect.succeed(undefined))
 
@@ -288,15 +357,13 @@ export default Plugin.define({
         )
       }
 
-      // `prompt` is an editable draft. Only the committed inbox can authorize
-      // a yield. Keep consuming admissions while a previous cancel settles.
-      const yieldToUser = (sessionID: string) => bridge.handleAcceptedSteer(sessionID)
+      // Inbox admission is not a turn boundary. Core delivers new rows in
+      // the next context alongside tool results or after the answer ends.
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({
             types: [
-              "session.inbox.enqueued", "session.inbox.delivery.changed",
-              "session.inbox.delivered", "session.inbox.cancelled",
+              "session.renamed",
               "session.tool.called", "session.execution.succeeded",
               "session.execution.interrupted", "session.execution.failed", "session.deleted",
             ],
@@ -305,38 +372,29 @@ export default Plugin.define({
             Stream.runForEach((evt) => Effect.sync(() => {
               const sid = evt?.data?.sessionID
               if (typeof sid !== "string" || !sid.trim()) return
-              if (evt.type !== "session.deleted" && evt.type !== "session.execution.failed" &&
-                  evt.type !== "session.execution.interrupted") {
-                if (evt.durable?.aggregateID !== sid || !Number.isSafeInteger(evt.durable.seq)) return
-                if (evt.type === "session.tool.called" || evt.type === "session.execution.succeeded") {
-                  bridge.handleHostToolEvent(
-                    sid, evt.type, evt.durable.seq,
-                    evt.type === "session.tool.called" ? evt.data.id : undefined,
-                  )
-                  return
-                }
-                bridge.steering.observe(evt.type, evt.data, evt.durable.seq, bridge.hasActiveTurn(sid), yieldToUser)
+              if (evt.durable?.aggregateID !== undefined && evt.durable.aggregateID !== sid) return
+              if (evt.type === "session.renamed") return bridge.handleSessionRenamed(sid)
+              if (evt.type === "session.deleted") {
+                void bridge.deleteSession(sid).catch(() => {})
                 return
               }
-              if (evt.durable?.aggregateID !== undefined && evt.durable.aggregateID !== sid) return
+              if (evt.type === "session.tool.called" || evt.type === "session.execution.succeeded") {
+                if (evt.durable?.aggregateID !== sid || !Number.isSafeInteger(evt.durable.seq)) return
+                bridge.handleHostToolEvent(
+                  sid, evt.type, evt.durable.seq,
+                  evt.type === "session.tool.called" ? evt.data.id : undefined,
+                )
+                return
+              }
               if (evt.type === "session.execution.interrupted" && evt.data.reason === "superseded") return
-              if (evt.type === "session.deleted") bridge.steering.clear(sid)
-              else bridge.steering.invalidate(sid)
+              bridge.steering.invalidate(sid)
               if (!bridge.hasSession(sid)) return
-              const cleanup = evt.type === "session.deleted"
-                ? bridge.deleteSession(sid)
-                : bridge.handleInterrupt(sid, evt.type === "session.execution.interrupted"
-                    ? "Interrupted by user"
-                    : "Session execution failed")
-              void cleanup.catch(() => {})
+              void bridge.handleInterrupt(sid, evt.type === "session.execution.interrupted"
+                ? "Interrupted by user" : "Session execution failed").catch(() => {})
             })),
             Effect.catch(() => Effect.void),
           ),
       )
 
-      yield* Effect.logInfo("Antigravity ACP plugin loaded", {
-        directory: ctx.location.directory,
-        models: bridge.getModels().length,
-      })
     }).pipe(Effect.orDie),
 })

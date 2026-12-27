@@ -32,6 +32,7 @@ export class AuxiliaryRequests {
   constructor(
     private readonly createProc: (options: AcpProcessOptions) => AcpProcess,
     private readonly usage: (raw?: AcpPromptResult["usage"]) => LanguageModelV3Usage,
+    private readonly requestFailure: (err: unknown, fallback: string, status: 422) => APICallError,
   ) {}
 
   dispose(): void {
@@ -114,15 +115,12 @@ export class AuxiliaryRequests {
           check()
           await proc.authenticate()
           check()
-          const setup = await proc.newSession({ cwd, mcpServers: [] })
+          const setup: { sessionId: string } = await proc.newSession({ cwd, mcpServers: [] })
           check()
           sessionId = setup.sessionId
-          if (!sessionId) throw new Error("Missing auxiliary session")
           config = new AcpSessionConfig(setup)
           const catalog = buildModelCatalog(setup)
-          // An unscoped thought_level select describes only the initial model.
-          const low = catalog.find(m => m.id === model)?.variants.some(v => v.id === "low")
-          const effort = variant && variant !== "default" ? variant : low ? "low" : undefined
+          const effort = variant && variant !== "default" ? variant : undefined
           await config.applyModel(proc, sessionId, resolveAcpModelTarget(catalog, model, effort), check)
           check()
           if (invalid) throw new Error("Invalid auxiliary setup")
@@ -145,9 +143,11 @@ export class AuxiliaryRequests {
           controller.close()
         }
         void run().catch(err => {
+          if (done) return
           const code = (err as { acpCode?: number })?.acpCode
-          finish(failure(typeof code === "number" ? `agy rejected the ${kind} request (ACP ${code}).` :
-            `Antigravity ${kind} could not complete.`))
+          const fallback = typeof code === "number" ? `agy rejected the ${kind} request (ACP ${code}).` :
+            `Antigravity ${kind} could not complete.`
+          finish(this.requestFailure(err, fallback, 422))
         })
       },
       cancel: () => cancel?.(),

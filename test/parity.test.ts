@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { Steering } from "../src/steering.js"
-import { Projection, historyImages, historyText, snapshot } from "../src/history-sync.js"
+import { Projection, historyBlocks, historyText, snapshot } from "../src/history-sync.js"
 import { auxiliaryPrompt, auxiliarySystem, buildThinAcpPromptBlocks, extractToolResultsFromPrompt, sanitizeForNonAcpModel } from "../src/history-sanitizer.js"
 import { harnessPersona } from "../src/harness-persona.js"
 
@@ -16,21 +16,15 @@ function project(messages: any[], raw: any[]) {
     providerOptions: { "antigravity-acp": { acpRequest: request, acpDeliveredUserIds: ids } } })!
 }
 const content = (delivery: any) => delivery.inputs.flatMap((m: any) => m.content.map((p: any) => p.text))
-test("batch4: a provider departure prunes closed inboxes without losing a pending delivery", () => {
+test("provider departure invalidates the old projection without suppressing new input", () => {
   const s = new Steering()
-  const event = (name: string, id: string, seq: number) => s.observe(`session.inbox.${name}`,
-    { sessionID: sid, inboxID: id, item: { type: "user", delivery: "queue" } }, seq, false, () => {})
-  event("enqueued", "other", 1)
-  event("delivered", "other", 2)
-  expect((s as any).inboxes.has(sid)).toBe(false)
-  s.begin(sid, [])
-  event("enqueued", "old", 3)
-  event("enqueued", "pending", 4)
-  event("cancelled", "old", 5)
-  s.leave(sid, [])
-  expect([...(s as any).inboxes.get(sid).items.keys()]).toEqual(["pending"])
-  event("delivered", "pending", 6)
-  expect((s as any).inboxes.has(sid)).toBe(false)
+  const rows: any[] = [human("old", "already handled")]
+  const old = s.begin(sid, rows)
+  s.leave(sid, rows)
+  rows.push(human("new", "next"))
+  const raw = rows.map(m => ({ type: "user", id: m.id, text: m.content[0].text }))
+  expect(s.project(sid, old.request, rows, raw)).toEqual([])
+  expect(s.project(sid, s.begin(sid, rows).request, rows, raw)).toEqual(["new"])
 })
 test("parity: chronological updates are escaped in place without checking durable system text", () => {
   const value = "Change <&> now."
@@ -91,19 +85,29 @@ test("parity: history carries original call and result evidence, not executable 
 })
 test("parity: switching away retains full hosted input and output and native host parts", () => {
   const value = "data".repeat(5000) + "END"
-  const tool = { name: "acp_legacy", id: "x", providerExecuted: true }
+  const tool = { name: "read", id: "x", providerExecuted: true }
+  const native = [{ ...tool, name: "acp_legacy", type: "tool-call" }, { type: "compaction" }, { type: "effort" }]
   const rows: any[] = [{ role: "assistant", content: [
-    { ...tool, type: "tool-call", input: { value } }, { ...tool, type: "tool-result", result: { type: "text", value } },
+    { ...tool, type: "tool-call", input: { value }, providerMetadata: { "antigravity-acp": {} } },
+    { ...tool, type: "tool-result", result: { type: "text", value }, providerOptions: { "antigravity-acp": { acp: true } } },
+    ...native,
   ] }]
   sanitizeForNonAcpModel(rows)
-  expect(JSON.stringify(rows).includes(value)).toBe(true)
+  expect(rows[0].content).toHaveLength(2 + native.length)
+  const [callText, resultText, ...rest] = rows[0].content
+  expect(callText).toEqual({ type: "text", text: `[Antigravity tool call \`read\`: ${JSON.stringify({ value })}]` })
+  expect(resultText).toEqual({ type: "text", text: `[Antigravity tool \`read\` result: ${JSON.stringify({ type: "text", value })}]` })
+  expect(rest).toEqual(native)
+  expect(rest.every((part: any, i: number) => part === native[i])).toBe(true)
 })
 test("parity: auxiliary inputs keep system text and do not silently crop long history", () => {
   const prompt = [{ role: "system" as const, content: "role and instructions" }, { role: "user" as const, content: [text("query")] }]
   expect(auxiliarySystem(prompt)).toBe("role and instructions")
-  expect(auxiliaryPrompt("generate", [{ role: "assistant", content: [text("z".repeat(100_000))] }, ...prompt]))
-    .toContain("z".repeat(100_000))
-  expect(harnessPersona("build", "role", [])).toBe("# Agent role (from OpenCode)\nrole")
+  expect(auxiliaryPrompt("generate", prompt)).toBe("query")
+  const history = "z".repeat(100_000)
+  expect(auxiliaryPrompt("generate", [{ role: "assistant", content: [text(history)] }, ...prompt]))
+    .toBe(`<assistant>\n${history}\n</assistant>\n\nquery`)
+  expect(harnessPersona("role", [])).toBe("# Agent role (from OpenCode)\nrole")
 })
 test("parity: deferred reports survive a missing projection and rejoin only after revalidation", () => {
   const steering = new Steering()
@@ -131,8 +135,8 @@ test("parity: historical user and result images replay as real labeled blocks, n
   p.response({ role: "tool", content: [{ type: "tool-result", name: "read", id: "id", result: {
     type: "content", value: [{ type: "file", name: "result.png", mime: "image/png", uri: "data:image/png;base64,Ag==" }],
   } }] } as any)
-  const images = historyImages(p.groups, 0)
+  const images = historyBlocks(p.groups, 0)
   expect(images.filter(x => x.type === "image").map(x => x.data)).toEqual(["AQ==", "Ag=="])
-  expect(JSON.stringify(images)).toMatch(/photo\.png.*result\.png/)
+  expect(JSON.stringify(images)).toMatch(/photo\.png.*AQ==.*tool-result.*result\.png.*Ag==/)
   expect(JSON.stringify(snapshot(p.frame([], false)))).not.toMatch(/AQ==|Ag==|photo|result/)
 })

@@ -1,9 +1,9 @@
 const plugin = require("@opencode/plugin")
 const id = "antigravity-acp"
-/** @typedef {{ modelCount: number }} ReloadResult */
+/** @typedef {{ modelCount: number, refreshed?: boolean }} ReloadResult */
 /** @typedef {{ sessionID: string, server: string, directory: string }} RpcTarget */
 /** @typedef {"resetSession" | "reloadModels"} RpcMethod */
-/** @typedef {({ sessionID: string, modelCount: number }) | ReloadResult} RpcResult */
+/** @typedef {{ sessionID: string } | ReloadResult} RpcResult */
 /** @typedef {RpcResult | { output: RpcResult } | { data: { output: RpcResult } }} RpcJson */
 const resetHelp = "The next prompt starts a fresh ACP session from OpenCode history, including visible tool results and attachments. The transcript stays intact. Historical calls are not executed again. Private reasoning is excluded."
 
@@ -46,13 +46,35 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!res.ok || !res.json) throw new Error("ACP request failed")
     const body = res.json
     const output = "output" in body ? body.output : "data" in body ? body.data.output : body
-    if (!output || (method !== "reloadModels" && (!("sessionID" in output) || output.sessionID !== t.sessionID))) {
+    if (!output || typeof output !== "object" ||
+        (method !== "reloadModels" && (!("sessionID" in output) || output.sessionID !== t.sessionID))) {
       throw new Error("ACP request failed")
     }
-    if (method === "reloadModels" && (!("modelCount" in output) || typeof output.modelCount !== "number")) {
+    if (method === "reloadModels" && (
+      !("modelCount" in output) || !Number.isSafeInteger(output.modelCount) || output.modelCount < 0 ||
+      (output.refreshed !== undefined && typeof output.refreshed !== "boolean")
+    )) {
       throw new Error("ACP request failed")
     }
     return output
+  }
+
+  /** @param {ReloadResult} result */
+  function announceReload(result) {
+    if (result.modelCount === 0) {
+      Toast.Info(
+        "No verified Antigravity models available",
+        result.refreshed === false
+          ? "Could not verify a model list; check the Antigravity CLI sign-in and try /agy-reload again."
+          : "Check the Antigravity CLI sign-in and try /agy-reload again.",
+      )
+      return
+    }
+    if (result.refreshed === false) {
+      Toast.Info("Could not verify a new model list; using the previous list", `${result.modelCount} Antigravity models available`)
+    } else {
+      Toast.Success(`${result.modelCount} Antigravity models available`)
+    }
   }
 
   /** @type {RpcTarget | undefined} */
@@ -78,7 +100,7 @@ module.exports = plugin.defineWindow((ctx) => {
       const result = await rpc(target, method)
       if (pending !== target || !matches(target, selected())) return
       if (method === "resetSession") Toast.Success("ACP session reset", resetHelp)
-      if (method === "reloadModels") Toast.Success(`${result.modelCount} Antigravity models available`)
+      if (method === "reloadModels") announceReload(/** @type {ReloadResult} */ (result))
     } catch {
       if (pending === target && matches(target, selected())) Toast.Error("ACP action failed", "Check the session status and try again when idle.")
     } finally {
@@ -104,7 +126,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const target = { server: session.serverId, directory: session.directory, sessionID: session.id }
         try {
           const result = await rpc(target, method)
-          if (!disposed && matches(target, Sessions.Routed())) Toast.Success(`${result.modelCount} Antigravity models available`)
+          if (!disposed && matches(target, Sessions.Routed())) announceReload(/** @type {ReloadResult} */ (result))
         } catch {
           if (!disposed && matches(target, Sessions.Routed())) Toast.Error("Could not reload Antigravity models")
         }

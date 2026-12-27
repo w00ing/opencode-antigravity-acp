@@ -88,7 +88,7 @@ describe("model configOptions", () => {
     const only = [model("m1", ["m1", "m2-high"])]; const cfg2 = new Cfg({ configOptions: only }); const p2 = new Proc(only)
     await cfg2.applyModel(p2, "s", t("m2", "high"), ck); expect(p2.calls).toEqual(["cfg:model=m2-high"])
   })
-  test("explicit config-only thoughtLevel targets may reuse acpModelId===baseModelId; absent selector rejects before mutation", async () => {
+  test("explicit config-only thoughtLevel targets may reuse acpModelId===baseModelId; legacy-only sessions reject before mutation", async () => {
     const withThought = [model("m1", ["m1", "m2"]), thought("low", ["low", "high"])]
     const cfg = new Cfg({ configOptions: withThought }); const p = new Proc(withThought)
     await cfg.applyModel(p, "s", { acpModelId: "m2", baseModelId: "m2", thoughtLevel: "high" }, ck)
@@ -98,6 +98,30 @@ describe("model configOptions", () => {
       await expect(c.applyModel(q, "s", { acpModelId: "m2", baseModelId: "m2", thoughtLevel: "high" }, ck)).rejects.toThrow("ACP session does not advertise a selectable thought level option.")
       expect(q.calls).toEqual([])
     }
+  })
+  test("Neon #4: a config-only effort must be advertised after switching from a model without a selector", async () => {
+    for (const level of ["high", "unknown"]) {
+      const cfg = new Cfg({ configOptions: [model()] })
+      const p = new Proc()
+      p.h.cfg = (id, value) => ({ configOptions: [model("m2"), thought(id === "model" ? "low" : value)] })
+      const applied = cfg.applyModel(p, "s", { ...t("m2"), thoughtLevel: level }, ck)
+      if (level === "high") {
+        await applied
+        expect(p.calls).toEqual(["cfg:model=m2", "cfg:thought_level=high"])
+      } else {
+        await expect(applied).rejects.toThrow("ACP thought level is not available for this model.")
+        expect(p.calls).toEqual(["cfg:model=m2"])
+      }
+    }
+  })
+  test("Neon #4: advertised efforts require both valid current selections in one receipt", () => {
+    const cfg = new Cfg({ configOptions: [model(), thought()] })
+    for (const options of [[thought()], [model()], [model("unknown"), thought()], [model(), thought("unknown")]]) {
+      cfg.update(options)
+      expect(cfg.advertisedEfforts).toBeUndefined()
+    }
+    cfg.update([model(), thought("low", ["low", "high", "low"])])
+    expect(cfg.advertisedEfforts).toEqual({ model: "m1", levels: ["low", "high"] })
   })
   test("accurate refusals and RPC failures leave no mutation/fallback", async () => {
     const opts = [model("m2", ["m1", "m2"]), thought("low", ["low"])]; const cfg = new Cfg({ configOptions: opts }); const p = new Proc(opts)
@@ -353,6 +377,16 @@ describe("mixed protocol, contradictory replies, and legacy guards", () => {
     await expect(cfg4.applyModel(p4, "s", t("m2"), ck)).rejects.toThrow("quota")
     p4.h.cfg = undefined; await cfg4.applyModel(p4, "s", t("m1"), ck)
     expect(p4.calls).toEqual(["cfg:model=m2", "cfg:model=m1"])
+  })
+  test("legacy model receipt preserves startup mode verification alongside effort", async () => {
+    const cfg = new Cfg({ models: { availableModels: [{ modelId: "m2-high" }] } })
+    const p = new Proc()
+    p.h.mode = () => ({ configOptions: [mode("plan", ["plan", "default"])] })
+    const chosen = await cfg.applyMode(p, "s", "plan", ck)
+    cfg.assertMode(chosen)
+    p.h.model = () => ({ configOptions: [model("m2"), thought("high"), mode("default", ["plan", "default"])] })
+    await cfg.applyModel(p, "s", t("m2", "high"), ck)
+    expect(() => cfg.assertMode(chosen)).toThrow("ACP session mode could not be verified.")
   })
   test("legacy setters reject contradictory returned configOptions without legacy current fields", async () => {
     const legacy = () => new Cfg({ models: { availableModels: [{ modelId: "m2-high" }] } })

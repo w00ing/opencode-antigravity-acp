@@ -12,82 +12,90 @@ function hostedText(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value) ?? ""
 }
 
+function isToolPart(part: any) {
+  return part?.type === "tool-call" || part?.type === "tool-result"
+}
+
+function markedHostedTool(part: any) {
+  return Boolean(part.providerMetadata?.[ACP_PROVIDER_ID]) ||
+    part.providerOptions?.[ACP_PROVIDER_ID]?.acp === true
+}
+
+function strippedHostedTool(part: any) {
+  return isToolPart(part) && part.providerExecuted === true &&
+    typeof part.id === "string" && part.id.length > 0 &&
+    typeof part.name === "string" && part.name.length > 0 &&
+    part.native === undefined && part.providerMetadata === undefined && part.providerOptions === undefined
+}
+
+export function needsHostedToolLookup(messages: readonly any[]): boolean {
+  return messages.some(row => row?.role === "assistant" && typeof row.id === "string" && row.id.length > 0 &&
+    Array.isArray(row.content) && row.content.some(strippedHostedTool))
+}
+
+function uniqueById<T extends { readonly id?: string }>(items: readonly T[]) {
+  const index = new Map<string, T | undefined>()
+  for (const item of items) {
+    if (typeof item?.id === "string" && item.id) index.set(item.id, index.has(item.id) ? undefined : item)
+  }
+  return index
+}
+
+// Core drops native data on provider switches. Match the projected pair to
+// one stored tool in one assistant message, never to a session-wide call ID.
+export function confirmedHostedTools(messages: readonly any[], stored: unknown) {
+  const confirmed = new Map<string, Set<string>>()
+  if (!Array.isArray(stored)) return confirmed
+  const history = uniqueById(stored)
+  for (const [id, row] of uniqueById(messages)) {
+    if (row?.role !== "assistant" || !Array.isArray(row.content)) continue
+    const source = history.get(id)
+    if (source?.type !== "assistant" || source.model?.providerID !== ACP_PROVIDER_ID ||
+        !Array.isArray(source.content)) continue
+    const tools = uniqueById<{ id: string; name: string; executed?: boolean }>(
+      source.content.filter((item: any) => item?.type === "tool"),
+    )
+    const calls = new Set<string>()
+    const results = new Set<string>()
+    const matches = new Set<string>()
+    for (const part of row.content) {
+      if (!isToolPart(part)) continue
+      const tool = tools.get(part.id)
+      const seen = part.type === "tool-call" ? calls : results
+      if (tool?.executed !== true || tool.name !== part.name || part.providerExecuted !== true ||
+          seen.has(part.id) || (!strippedHostedTool(part) && !markedHostedTool(part))) {
+        tools.delete(part.id)
+        matches.delete(part.id)
+      } else if (strippedHostedTool(part)) matches.add(part.id)
+      seen.add(part.id)
+    }
+    if (matches.size) confirmed.set(id, matches)
+  }
+  return confirmed
+}
+
 /**
  * Rewrites Antigravity providerExecuted (hosted) tool calls/results into plain text blocks
  * when a non-Antigravity model runs next, preventing Anthropic/OpenAI protocol serializers
  * from rejecting unfamiliar server-executed tool names.
  */
-export function sanitizeForNonAcpModel(messages: any[]): void {
+export function sanitizeForNonAcpModel(messages: any[], confirmed?: Map<string, Set<string>>): void {
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]
-    if (!msg || !Array.isArray(msg.content)) continue
+    if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue
 
     let changed = false
-    const nextContent: any[] = []
-    for (const part of msg.content) {
-      if (!part || typeof part !== "object") {
-        nextContent.push(part)
-        continue
-      }
-
-      if (part.type === "compaction") {
-        changed = true
-        nextContent.push({
-          type: "text",
-          text: part.text
-            ? `[Prior conversation summary]\n${String(part.text)}`
-            : "[Prior conversation checkpoint]",
-        })
-        continue
-      }
-
-      if (part.type === "effort") {
-        changed = true
-        continue
-      }
-
-      if (msg.role === "assistant") {
-        const toolName = String(part.name ?? part.toolName ?? "")
-        const isAcpHosted =
-          (part.type === "tool-call" || part.type === "tool-result") &&
-          part.providerExecuted === true &&
-          (Boolean(part.providerMetadata?.[ACP_PROVIDER_ID]) ||
-            part.providerOptions?.[ACP_PROVIDER_ID]?.acp === true ||
-            toolName.startsWith("acp_"))
-
-        if (isAcpHosted) {
-          changed = true
-          if (part.type === "tool-call") {
-            nextContent.push({
-              type: "text",
-              text: `[Antigravity tool call \`${toolName}\`: ${hostedText(part.input)}]`,
-            })
-          } else {
-            nextContent.push({
-              type: "text",
-              text: `[Antigravity tool \`${toolName}\` result: ${hostedText(part.result)}]`,
-            })
-          }
-          continue
-        }
-      }
-
-      nextContent.push(part)
-    }
-
-    if (changed) {
-      const merged = mergeAdjacentTextParts(nextContent)
-      messages[i] =
-        merged.length > 0
-          ? { ...msg, content: merged }
-          : {
-              ...msg,
-              content: [{
-                type: "text",
-                text: msg.role === "assistant" ? "[Antigravity turn completed]" : "[Checkpoint]",
-              }],
-            }
-    }
+    const content = msg.content.map((part: any) => {
+      if (!isToolPart(part) || part.providerExecuted !== true) return part
+      if (!markedHostedTool(part) &&
+          !(confirmed?.get(msg.id)?.has(part.id) && strippedHostedTool(part))) return part
+      changed = true
+      const name = String(part.name ?? part.toolName ?? "")
+      return { type: "text", text: part.type === "tool-call"
+        ? `[Antigravity tool call \`${name}\`: ${hostedText(part.input)}]`
+        : `[Antigravity tool \`${name}\` result: ${hostedText(part.result)}]` }
+    })
+    if (changed) messages[i] = { ...msg, content }
   }
 }
 
@@ -96,9 +104,13 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
  * OpenCode's AI SDK adapter serializes history into LanguageModelV3Prompt.
  */
 export function sanitizeForAcpModel(messages: any[]): void {
-  for (let i = 0; i < messages.length; i++) {
+  for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]
     if (!msg || !Array.isArray(msg.content)) continue
+    if (msg.content.length && msg.content.every((part: any) => part?.type === "effort")) {
+      messages.splice(i, 1)
+      continue
+    }
 
     let changed = false
     const nextContent: any[] = []
@@ -132,13 +144,7 @@ export function sanitizeForAcpModel(messages: any[]): void {
       nextContent.push(part)
     }
 
-    if (changed) {
-      const merged = mergeAdjacentTextParts(nextContent)
-      messages[i] =
-        msg.role === "assistant" && merged.length === 0
-          ? { ...msg, content: [{ type: "text", text: "[Prior assistant step]" }] }
-          : { ...msg, content: merged }
-    }
+    if (changed) messages[i] = { ...msg, content: mergeAdjacentTextParts(nextContent) }
   }
 }
 
@@ -234,8 +240,6 @@ function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
       const text = output.value.flatMap(c => c.type === "text" ? [c.text] : []).join("\n")
       return { text, isError: false, blocks }
     }
-    default:
-      return { text: hostedText(output), isError: false }
   }
 }
 
@@ -289,12 +293,7 @@ export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpCont
   return blocks
 }
 
-/**
- * Detects OpenCode session history produced by non-ACP models.
- * In Thin ACP Mode Antigravity owns its own session history, so a thread that
- * already contains non-ACP assistant turns must not be replayed into `agy acp`
- * — the user should start a fresh session or run `/agy-reset`.
- */
+/** Detect foreign assistant turns anywhere in the projected history. */
 export function hasNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolean {
   for (const msg of prompt) {
     if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue
@@ -314,17 +313,10 @@ export function isLocalStatusPart(holder: unknown): boolean {
     providerOptions?.[ACP_PROVIDER_ID]?.localStatus === true
 }
 
-/**
- * Local plugin status replies (restart-skip, missing
- * CLI) are emitted by `createImmediateTextStream` with a
- * `{ [ACP_PROVIDER_ID]: { localStatus: true } }` marker. They are neither ACP
- * turns nor foreign model turns and must be skipped when scanning history.
- */
+/** Local status replies are neither ACP nor foreign turns. Keep mixed model prose. */
 export function isLocalStatusMessage(msg: LanguageModelV3Prompt[number]): boolean {
   if (msg.role !== "assistant") return false
   if (isLocalStatusPart(msg)) return true
-  if (isLocalStatusPart((msg as any).providerOptions)) return true
-  if (isLocalStatusPart((msg as any).providerMetadata)) return true
   if (!Array.isArray(msg.content)) return false
   let hasStatus = false
   for (const part of msg.content) {
@@ -368,18 +360,6 @@ export function hasUnseenNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): 
   return false
 }
 
-function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
-  const chunks: string[] = []
-  for (const part of msg.content) {
-    if (!part || typeof part !== "object") continue
-    if (msg.role === "assistant" && isLocalStatusPart(part)) continue
-    if (part.type === "text" && typeof part.text === "string") {
-      chunks.push(part.text)
-    }
-  }
-  return chunks.join("\n")
-}
-
 export type AuxiliaryKind = "title" | "generate" | "compaction"
 
 /** No session lookup or thin-prompt assumptions. A host summary must not
@@ -388,42 +368,71 @@ export function auxiliarySystem(prompt: LanguageModelV3Prompt) {
   return prompt.flatMap(m => m.role === "system" ? [m.content] : []).join("\n\n")
 }
 
+/** Test helper: all text blocks of the rendered request in order. */
 export function auxiliaryPrompt(kind: AuxiliaryKind, prompt: LanguageModelV3Prompt): string | undefined {
-  const end = prompt.findLastIndex(m => m.role !== "system")
-  const request = prompt[end]
-  if (request?.role !== "user") return
-  const text = extractHistoryText(request)
-  if (!text) return
-  const final = `[Final request]\n${text}`
-  const history: string[] = []
-  for (let i = 0; i < end; i++) {
-    const row = prompt[i]
-    if ((row.role !== "user" && row.role !== "assistant") || isLocalStatusMessage(row)) continue
-    const body = extractHistoryText(row)
-    if (!body) continue
-    history.push(`[Historical ${row.role}]: ${body}\n\n`)
-  }
-  if (kind === "compaction" && !history.length) return
-  return history.join("") + final
+  const text = renderAuxiliary(kind, prompt, false)
+    .flatMap(block => block.type === "text" ? [block.text] : []).join("")
+  return text || undefined
 }
 
-/** Text-only requests stay a single block; media keeps its relative
- * position in a single ACP prompt rather than becoming a placeholder. */
+/** Emit one ordered block list for a single ACP prompt; media keeps its
+ * relative position rather than becoming a placeholder. */
 export function auxiliaryBlocks(kind: AuxiliaryKind, prompt: LanguageModelV3Prompt): AcpContentBlock[] {
-  const rows = prompt.filter(row => row.role !== "system" && !isLocalStatusMessage(row))
-  if (!rows.some(row => row.role !== "system" && row.content.some(p => p.type === "file"))) {
-    const text = auxiliaryPrompt(kind, prompt)
-    return text ? [{ type: "text", text }] : []
-  }
+  return renderAuxiliary(kind, prompt, true)
+}
+
+function renderAuxiliary(kind: AuxiliaryKind, prompt: LanguageModelV3Prompt, media: boolean): AcpContentBlock[] {
+  const rows = prompt.filter(row => row.role !== "system")
   if (rows.at(-1)?.role !== "user") return []
-  const blocks: AcpContentBlock[] = []
-  for (const [i, row] of rows.entries()) {
-    if (row.role !== "user" && row.role !== "assistant") continue
-    blocks.push({ type: "text", text: i === rows.length - 1 ? "[Final request]\n" : `[Historical ${row.role}]: ` })
+  const turns: { role: string; blocks: AcpContentBlock[] }[] = []
+  for (const row of rows) {
+    if (isLocalStatusMessage(row)) continue
+    const blocks: AcpContentBlock[] = []
     for (const part of row.content) {
-      if (part.type === "text" && !isLocalStatusPart(part)) blocks.push({ type: "text", text: part.text })
-      if (part.type === "file") blocks.push(toolAttachment(part.mediaType, part.data, part.filename))
+      if (isLocalStatusPart(part)) continue
+      if (part.type === "text") blocks.push({ type: "text", text: part.text })
+      if (media && part.type === "file") blocks.push(toolAttachment(part.mediaType, part.data, part.filename))
+      if (part.type === "tool-result") {
+        const result = formatToolResultOutput(part.output)
+        if (media && result.blocks) blocks.push(...result.blocks)
+        else blocks.push({ type: "text", text: result.text })
+      }
+    }
+    if (!media && blocks.length) {
+      const text = blocks.flatMap(b => b.type === "text" ? [b.text] : []).join("\n")
+      blocks.length = 0
+      if (text) blocks.push({ type: "text", text })
+    }
+    const role = row.role === "assistant" && row.content.some(part =>
+      part.type === "text" && part.providerOptions?.[ACP_PROVIDER_ID]?.auxiliaryTool === true) ? "tool" : row.role
+    if (blocks.some(b => b.type !== "text" || b.text.trim())) turns.push({ role, blocks })
+    else if (row === rows.at(-1)) return []
+  }
+  if (kind === "compaction" && turns.length < 2) return []
+  // The compaction hook already framed every historical user row before
+  // Core appended the template and optional nudge. Never infer that boundary
+  // from the text or number of consecutive user messages.
+  const blocks: AcpContentBlock[] = []
+  let framedText: string[] = []
+  function append(content: AcpContentBlock[]) {
+    if (blocks.length) blocks.push({ type: "text", text: "\n\n" })
+    blocks.push(...content)
+  }
+  function flush() {
+    if (framedText.length) append([{ type: "text", text: framedText.join("\n\n") }])
+    framedText = []
+  }
+  for (const [i, { role, blocks: content }] of turns.entries()) {
+    if (role === "user" && (kind === "compaction" || i === turns.length - 1)) {
+      flush()
+      append(content)
+    } else if (content.every(block => block.type === "text")) {
+      framedText.push(`<${role}>\n${content.map(block => block.text).join("\n")}\n</${role}>`)
+    } else {
+      flush()
+      append([{ type: "text", text: `<${role}>\n` }, ...content, { type: "text", text: `\n</${role}>` }])
     }
   }
+  flush()
   return blocks
 }

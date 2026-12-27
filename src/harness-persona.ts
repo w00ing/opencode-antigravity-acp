@@ -10,7 +10,7 @@ function field(value: unknown, key: string): unknown {
   return Object.getOwnPropertyDescriptor(value, key)?.value
 }
 
-export function harnessPersona(_agent: string, agentSystem: string | undefined, system: readonly unknown[], cwd?: string): string {
+export function harnessPersona(agentSystem: string | undefined, system: readonly unknown[], cwd?: string): string {
   const sections: string[] = []
   let environment = false
   if (agentSystem) {

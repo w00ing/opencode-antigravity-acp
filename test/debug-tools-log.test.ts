@@ -89,7 +89,7 @@ test("logNativeTool redacts without clipping and warns once per process", () => 
 
     expect(warnSpy).toHaveBeenCalledTimes(1)
     expect(warnSpy.mock.calls[0]?.[0]).toBe(
-      `antigravity-acp: tool debug log enabled -> ${logFile}; it may contain command and file snippets`,
+      `antigravity-acp: tool debug log enabled -> ${logFile}; it records fixed harness denial reason codes only`,
     )
 
     const stat = statSync(logFile)

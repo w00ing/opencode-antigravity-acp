@@ -38,7 +38,7 @@ export function mcpSchemaSafe(input: unknown): boolean {
 
 type Shape = Record<string, any>
 
-export class UnsupportedToolSchema extends Error {
+class UnsupportedToolSchema extends Error {
   constructor() { super("Cannot represent this tool input as an ACP object schema.") }
 }
 
@@ -171,9 +171,8 @@ export interface McpCallToolResult {
   readonly content: ReadonlyArray<AcpContentBlock>
   readonly isError?: boolean
 }
-export type McpImage = { readonly type: "image"; readonly mimeType: string; readonly data: string }
 
-export interface McpRelayHandlers {
+interface McpRelayHandlers {
   // Fresh per provision, even when reusing the same OpenCode session ID.
   readonly sessionOwner?: (sessionID: string) => object | undefined
   readonly turnOwner?: (sessionID: string) => object | undefined

@@ -30,7 +30,7 @@ async function fixture(
     this: SessionBridgeManager,
   ) {
     bridge = this
-    return { stale: false, changed: false }
+    return { stale: false }
   })
   const ctx = {
     location,
@@ -39,7 +39,7 @@ async function fixture(
       remove: () => Effect.void,
       set: () => Effect.void,
     },
-    provider: { transform: () => Effect.void },
+    provider: { transform: () => Effect.void, reload: () => Effect.void },
     aisdk: { hook: () => Effect.void },
     session: {
       hook: (name: string, fn: Function) => Effect.sync(() => { hooks.set(name, fn) }),
@@ -84,12 +84,10 @@ test("registered status snapshots and session-only invalidations use the public 
     const input = { sessionID, kind: "prompt", agent: "mock", headers: {}, model: { variant: "test" } }
     await Effect.runPromise(hooks.get("model.request")!(input))
     expect(input.headers).toMatchObject({ "x-opencode-session-id": sessionID, "x-opencode-variant": "test" })
-    await Effect.runPromise(rpc.setMode({ sessionID, mode: "plan" }, call))
-    await Effect.runPromise(Effect.sleep(0))
-    expect(events).toEqual([{ type: "rpc.antigravity-acp.stateChanged", location, data: { sessionID } }])
+    expect(input.headers).not.toHaveProperty("x-opencode-agent")
     const state = async () => encode(AcpRpc.methods.getState.output, await Effect.runPromise(rpc.getState({ sessionID }, call)))
-    expect(await state()).toMatchObject({ phase: null, waitMs: null, firstUpdateMs: null, mode: "plan" })
-    const session = (bridge as any).sessions.get(sessionID)
+    expect(await state()).toMatchObject({ phase: null, waitMs: null, firstUpdateMs: null, mode: "auto" })
+    const session = (bridge as any).getOrCreateSession(sessionID)
     try {
       session.proc = { isClosed: false }
       session.acpSessionId = "test"
@@ -112,7 +110,10 @@ test("registered status snapshots and session-only invalidations use the public 
     expect(await state()).toMatchObject({ phase: null, waitMs: null, firstUpdateMs: 123 })
     const reset = await Effect.runPromise(rpc.resetSession({ sessionID }, call))
     expect(reset).toMatchObject({ phase: null, firstUpdateMs: null, busy: false })
-    expect("setCodeMode" in AcpRpc.methods).toBe(false)
+    await Effect.runPromise(Effect.sleep(0))
+    expect(events).toEqual([{ type: "rpc.antigravity-acp.stateChanged", location, data: { sessionID } }])
+    expect(Object.keys(AcpRpc.methods).sort()).toEqual(["getState", "reloadModels", "resetSession"])
+    expect(Object.keys(rpc).sort()).toEqual(Object.keys(AcpRpc.methods).sort())
   })
 })
 
@@ -136,7 +137,7 @@ test("reset refuses a live turn without interruption", async () => {
 })
 
 test.each(["missing", "reject"] as const)("event support: %s does not break hooks or RPC", async (support) => {
-  await fixture(async (_, rpc, hooks, events) => {
+  await fixture(async (bridge, rpc, hooks, events) => {
     const input = { sessionID, kind: "primary", agent: "mock", headers: {}, model: { variant: "test" } }
     await Effect.runPromise(hooks.get("model.request")!(input))
     expect(input.headers).toMatchObject({
@@ -144,13 +145,14 @@ test.each(["missing", "reject"] as const)("event support: %s does not break hook
       "x-opencode-request-kind": "primary",
       "x-opencode-variant": "test",
     })
-    const state = await Effect.runPromise(rpc.setMode({ sessionID, mode: "plan" }, call))
-    expect(state).toMatchObject({ sessionID, mode: "plan" })
+    bridge.updateContextSnapshot(sessionID, { agent: "build", systemText: "", tools: {} })
+    const state = await Effect.runPromise(rpc.resetSession({ sessionID }, call))
+    expect(state).toMatchObject({ sessionID, mode: "auto", connected: false })
     expect(events).toEqual([])
   }, support)
 })
 
-test("warmSession RPC leaves a cached harness snapshot alone", async () => {
+test.each([true, false])("reloadModels reports refreshed=%s without starting a cached harness", async (refreshed) => {
   await fixture(async (bridge, rpc) => {
     bridge.updateContextSnapshot(sessionID, {
       systemText: "cached stale persona",
@@ -158,14 +160,20 @@ test("warmSession RPC leaves a cached harness snapshot alone", async () => {
       tools: { execute: { description: "Run code", input: { type: "object" } } },
     })
     expect(bridge.getState(sessionID).relayedToolCount).toBe(1)
-    const warm = spyOn(bridge, "warmSession").mockImplementation(async () => bridge.getState(sessionID))
+    const models = [
+      { id: "cached", name: "Cached", defaultAcpModelId: "cached", variants: [] },
+      { id: "retired", name: "Retired", defaultAcpModelId: "retired", variants: [], hidden: true },
+    ]
+    ;(bridge as any).catalog = models
+    const refresh = spyOn(bridge, "refreshModels").mockResolvedValue({ models, changed: false, refreshed })
     try {
-      const harnessState = await Effect.runPromise(rpc.warmSession({ sessionID }, call))
-      expect(warm.mock.calls).toEqual([])
-      expect(harnessState).toMatchObject({ sessionID, starting: false, connected: false, acpSessionId: null })
-      expect(encode(AcpRpc.methods.warmSession.output, harnessState)).toMatchObject({ sessionID, starting: false })
+      const result = await Effect.runPromise(rpc.reloadModels({}, call))
+      expect(refresh.mock.calls).toEqual([[{ force: true }]])
+      expect(encode(AcpRpc.methods.reloadModels.output, result)).toEqual({ modelCount: 1, refreshed })
+      expect(await Effect.runPromise(rpc.getState({ sessionID }, call))).toMatchObject({ modelCount: 1 })
+      expect(bridge.getState(sessionID)).toMatchObject({ starting: false, connected: false, acpSessionId: null, relayedToolCount: 1 })
     } finally {
-      warm.mockRestore()
+      refresh.mockRestore()
     }
   })
 })

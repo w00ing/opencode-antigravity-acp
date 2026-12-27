@@ -7,7 +7,7 @@ import * as acpClient from "../src/acp-client.js"
 import plugin from "../src/index.js"
 import { resetSharedCatalogForTests, SessionBridgeManager } from "../src/session-bridge.js"
 
-const { buildModelCatalog, FALLBACK_MODELS } = acpClient
+const { buildModelCatalog, resolveAcpAccountScope } = acpClient
 const liveID = "gemini-4-carbon"
 const models = { availableModels: [{ modelId: liveID, name: "Gemini 4 Carbon" }] }
 const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME"
@@ -34,7 +34,7 @@ function context(cache?: unknown) {
   return {
     location: { directory },
     storage: {
-      get: (key: string) => Effect.succeed(key === "antigravity-acp:model-catalog:v1" ? cache : undefined),
+      get: (key: string) => Effect.succeed(key === `antigravity-acp:model-catalog:v2:${resolveAcpAccountScope()}` ? cache : undefined),
       set: () => Effect.void,
       remove: () => Effect.void,
     },
@@ -48,13 +48,21 @@ function context(cache?: unknown) {
 test.each(["missing", "stale", "fresh"])("%s catalog at plugin startup", async (state) => {
   resetSharedCatalogForTests()
   const fresh = state === "fresh"
-  const cached = { updatedAt: fresh ? Date.now() : 0, models: [FALLBACK_MODELS[0]] }
+  const cached = { version: 2, updatedAt: fresh ? Date.now() : 0, models: buildModelCatalog({
+    models: { availableModels: [{ modelId: "cached", name: "Cached" }] },
+  }) }
   let discoveries = 0
   let reloads = 0
   let transform!: (editor: any) => void
   const visible = () => {
     let ids: string[] = []
-    transform({ get: () => undefined, add: ({ models }: any) => { ids = models.map((m: any) => m.id) } })
+    transform({ get: () => undefined, add: ({ models }: any) => {
+      ids = models.map((m: any) => m.id)
+      for (const model of models) {
+        expect(model.limit.output).toBe(0)
+        expect(model.capabilities.input).toEqual(["text", "image"])
+      }
+    } })
     return ids
   }
   const ctx = {
@@ -81,13 +89,13 @@ test.each(["missing", "stale", "fresh"])("%s catalog at plugin startup", async (
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       yield* (plugin as any).effect(ctx)
       yield* Effect.sleep(0)
-      expect(visible()).toEqual((state === "missing" ? FALLBACK_MODELS : cached.models).map((m) => m.id))
+      expect(visible()).toEqual(state === "missing" ? [] : ["cached"])
       release()
       yield* Effect.promise(async () => await pending)
       yield* Effect.sleep(0)
       expect(discoveries).toBe(state === "missing" ? 1 : 0)
       expect(reloads).toBe(state === "missing" ? 1 : 0)
-      expect(visible()).toEqual([state === "missing" ? liveID : FALLBACK_MODELS[0].id])
+      expect(visible()).toEqual([state === "missing" ? liveID : "cached"])
     })))
   } finally {
     release()
@@ -114,18 +122,26 @@ test("session/new updates live catalog", async () => {
         return { sessionId: "live", models }
       },
       setMode: async () => {},
+      setModel: async () => ({}),
+      prompt: async () => {
+        calls.push("prompt")
+        return { stopReason: "end_turn" }
+      },
       closeSession: async () => {},
       dispose: async () => {},
     }) as any,
   })
   try {
     bridge.updateContextSnapshot("startup", { agent: "build", systemText: "", tools: {} })
-    expect(bridge.getModels().some((m) => m.id === liveID)).toBe(false)
-    await bridge.warmSession("startup")
-    const deadline = Date.now() + 2000
-    while (bridge.getState("startup").starting && Date.now() < deadline) await new Promise(r => setTimeout(r, 5))
+    expect(bridge.getModels()).toEqual([])
+    const { stream } = await bridge.createLanguageModel(liveID).doStream({
+      headers: { "x-opencode-session-id": "startup" },
+      prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }],
+    })
+    const parts = await Array.fromAsync(stream)
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "end_turn" } })
     expect(bridge.getState("startup")).toMatchObject({ starting: false, connected: true, acpSessionId: "live" })
-    expect(calls).toEqual(["initialize", "authenticate", "new", "changed"])
+    expect(calls).toEqual(["initialize", "authenticate", "new", "changed", "prompt"])
     expect(names).toEqual(["oc"])
     expect(bridge.getModels().map((m) => m.id)).toEqual([liveID])
   } finally {

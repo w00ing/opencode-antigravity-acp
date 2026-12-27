@@ -74,32 +74,10 @@ export const AcpRpc = Rpc.define({
       input: sessionIdSchema,
       output: stateSchema,
     },
-    setMode: {
-      input: {
-        type: "object",
-        properties: {
-          sessionID: { type: "string" },
-          mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
-        },
-        required: ["sessionID", "mode"],
-        additionalProperties: false,
-      },
-      output: stateSchema,
-    },
     resetSession: {
       input: sessionIdSchema,
       output: stateSchema,
       errors: idleChangeErrors,
-    },
-    warmSession: {
-      input: {
-        type: "object",
-        properties: {
-          sessionID: { type: "string" },
-        },
-        additionalProperties: false,
-      },
-      output: stateSchema,
     },
     reloadModels: {
       input: {
@@ -111,8 +89,9 @@ export const AcpRpc = Rpc.define({
         type: "object",
         properties: {
           modelCount: { type: "number" },
+          refreshed: { type: "boolean" },
         },
-        required: ["modelCount"],
+        required: ["modelCount", "refreshed"],
         additionalProperties: false,
       },
     },

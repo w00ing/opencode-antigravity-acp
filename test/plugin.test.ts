@@ -10,7 +10,7 @@ import { Effect, Stream } from "effect"
 import {
   AcpProcess,
   AgyNotFoundError,
-  FALLBACK_MODELS,
+  resolveAcpAccountScope,
   buildAgySpawnEnv,
   buildAgySpawnOptions,
   buildModelCatalog,
@@ -78,9 +78,23 @@ function stored(id: string) {
   return { profile: "opencode-harness-v2", id }
 }
 
-function warm(bridge: SessionBridgeManager, sid: string) {
-  bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools: {} })
-  return bridge.warmSession(sid)
+function catalogKey() {
+  return `antigravity-acp:model-catalog:v2:${resolveAcpAccountScope()}`
+}
+
+function expectFailure(parts: any[], statusCode: number) {
+  expect(parts.at(-1)).toMatchObject({ type: "error", error: {
+    name: "AI_APICallError", statusCode, isRetryable: false, responseHeaders: { "x-should-retry": "false" },
+  } })
+  expect(parts.some(p => p.type === "finish")).toBe(false)
+  return parts.at(-1).error.message as string
+}
+
+async function initialTurn(bridge: SessionBridgeManager, sid: string) {
+  const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+    headers: { "x-opencode-session-id": sid }, prompt: [{ role: "user", content: [{ type: "text", text: "Initial request" }] }],
+  })
+  expect((await readAllParts(stream)).at(-1)?.finishReason?.raw).toBe("end_turn")
 }
 
 function makeMockCtx(initialStorage?: Record<string, unknown>) {
@@ -116,7 +130,7 @@ async function readAllParts(stream: ReadableStream<any>) {
 async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
   const t0 = Date.now()
   while (!cond()) {
-    if (Date.now() - t0 > ms) throw new Error("timed out waiting for background warm")
+    if (Date.now() - t0 > ms) throw new Error("timed out waiting for bridge state")
     await new Promise((r) => setTimeout(r, 10))
   }
 }
@@ -695,7 +709,7 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
     expect(midFinish?.finishReason?.raw).toBe("plugin_unloaded")
   })
 
-  test("surfaces AgyNotFoundError as non-retryable agy_unavailable stream", async () => {
+  test("surfaces AgyNotFoundError as a non-retryable 503 error", async () => {
     const bridge = new SessionBridgeManager(makeMockCtx(), directory, undefined, {
       createProc: () => { throw new AgyNotFoundError("/missing/agy") },
     })
@@ -705,14 +719,8 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
       headers: { "x-opencode-session-id": "sess-missing" },
     } as any)
     const parts = await readAllParts(res.stream)
-    expect(parts.some((p) => p.type === "error")).toBe(false)
-    const text = parts
-      .filter((p) => p.type === "text-delta")
-      .map((p) => p.delta)
-      .join("")
-    expect(text).toContain("Antigravity CLI")
-    const finish = parts.find((p) => p.type === "finish")
-    expect(finish?.finishReason?.raw).toBe("agy_unavailable")
+    expect(expectFailure(parts, 503)).toContain("Antigravity CLI")
+    expect(JSON.stringify(parts)).not.toContain("/missing/agy")
     await bridge.disposeAll()
   })
 
@@ -748,6 +756,7 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
 
     const c1 = await b1.loadCachedModels()
     const c2 = await b2.loadCachedModels()
+    expect(b1.getModels()).toEqual([])
     expect(c1.stale).toBe(true)
     expect(c2.stale).toBe(true)
 
@@ -771,8 +780,7 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
       },
     })
     const c3 = await b3.loadCachedModels()
-    expect(c3.stale).toBe(false)
-    expect(c3.changed).toBe(true)
+    expect(c3).toEqual({ stale: false })
     expect(b3.getModels().map((m) => m.id)).toEqual(["gemini-4-carbon"])
     expect(warmDiscoverCalls).toBe(0)
 
@@ -781,27 +789,12 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
 })
 
 describe("Model catalog & family visibility", () => {
-  test("FALLBACK_MODELS has 9 distinct families and all 23 (model, variant) targets", () => {
-    expect(FALLBACK_MODELS).toHaveLength(9)
-    const families = new Set<string>()
-    let totalTargets = 0
-    for (const m of FALLBACK_MODELS) {
-      expect(m.name).not.toContain("(ACP)")
-      expect(m.family).toBe(m.id)
-      expect(families.has(m.family!)).toBe(false)
-      families.add(m.family!)
-      totalTargets += m.variants.length > 0 ? m.variants.length : 1
-    }
-    expect(totalTargets).toBe(23)
-    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-neon")?.name).toBe(
-      "Orchestrator (Neon)",
-    )
-    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-g1-pro")?.name).toBe(
-      "Orchestrator (Argon)",
-    )
+  test("model discovery does not invent an initial catalog", () => {
+    expect(buildModelCatalog({})).toEqual([])
+    expect(buildModelCatalog({ models: { availableModels: [] } })).toEqual([])
   })
 
-  test("buildModelCatalog strips (ACP), discovers extra suffixes and standalone models", () => {
+  test("buildModelCatalog strips (ACP), groups only advertised suffixes and standalone models", () => {
     const cat1 = buildModelCatalog({
       models: {
         availableModels: [{ modelId: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium) (ACP)" }],
@@ -826,11 +819,9 @@ describe("Model catalog & family visibility", () => {
         { id: "thought_level", options: [{ value: "low" }, { value: "high" }] },
       ],
     })
-    expect(cat2).toHaveLength(2)
-    expect(cat2[0].variants.map((v) => v.id)).toEqual(["low", "minimal"])
-    expect(cat2[0].family).toBe("gemini-4-neon")
-    expect(cat2[1].id).toBe("gemini-4-carbon")
-    expect(cat2[1].family).toBe("gemini-4-carbon")
+    expect(cat2.map(m => m.id)).toEqual(["gemini-4-neon", "gemini-4-neon-minimal", "gemini-4-carbon"])
+    expect(cat2[0].variants.map(v => v.id)).toEqual(["low"])
+    expect(cat2[1].variants).toEqual([])
   })
 })
 
@@ -953,8 +944,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     })
     expect(bridge.getState("thin-sess").relayedToolCount).toBe(1)
 
-    await bridge.warmSession("thin-sess")
-    await waitFor(() => bridge.getState("thin-sess").connected)
+    await initialTurn(bridge, "thin-sess")
     const originalId = bridge.getState("thin-sess").acpSessionId
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
@@ -1102,7 +1092,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect((thinOnly![0] as any).text).toBe("Hello fresh thread")
   })
 
-  test("foreground joins in-flight warm; reset causes one fresh install", async () => {
+  test("reset during foreground setup causes one fresh install", async () => {
     const procs: any[] = []
     const servers: string[][] = []
     let release!: () => void
@@ -1121,12 +1111,10 @@ describe("History sanitizer & cross-model context handoff", () => {
     })
     const sid = "race-sess"
     try {
-      await warm(bridge, sid)
-      await waitFor(() => procs.length === 1)
       const opening = bridge.createLanguageModel("gemini-4-neon").doStream({
         headers: { "x-opencode-session-id": sid }, prompt: [{ role: "user", content: [{ type: "text", text: "Start" }] }],
       })
-      await waitFor(() => bridge.getState(sid).phase === "preparing")
+      await waitFor(() => procs.length === 1 && bridge.getState(sid).phase === "preparing")
       expect(procs).toHaveLength(1)
       const reset = bridge.resetSession(sid)
       release()
@@ -1144,66 +1132,8 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(procs.every(p => p.disposed)).toBe(true)
   })
 
-  test("warmSession(sessionID) pre-warms so the first turn reuses it without a second spawn", async () => {
-    const factoryCalls: any[] = []
-    const makeFakeProc = () => {
-      const state = { disposed: false, closed: false, prompts: [] as any[] }
-      const fake: any = {
-        get disposed() {
-          return state.disposed
-        },
-        get isClosed() {
-          return state.closed
-        },
-        initialize: async () => ({}),
-        authenticate: async () => ({}),
-        newSession: async () => ({ sessionId: "acp-warm-1" }),
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setModel: async () => {},
-        setMode: async () => {},
-        setConfigOption: async () => {},
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        cancel: async () => {},
-        prompt: async (_sid: string, prompt: any[]) => {
-          state.prompts.push(prompt)
-          return { stopReason: "end_turn" }
-        },
-        dispose: async () => {
-          state.disposed = true
-          state.closed = true
-        },
-        _prompts: state.prompts,
-      }
-      factoryCalls.push(fake)
-      return fake
-    }
-    const bridge = new SessionBridgeManager(makeMockCtx(), directory, undefined, {
-      createProc: () => makeFakeProc(),
-    })
-
-    const st = await warm(bridge, "ses-warm-1")
-    expect(st.sessionID).toBe("ses-warm-1")
-    await waitFor(() => bridge.getState("ses-warm-1").connected)
-    expect(factoryCalls.length).toBe(1)
-    expect(bridge.getState("ses-warm-1").connected).toBe(true)
-
-    // First real turn must reuse the warmed session — no second spawn.
-    const lm = bridge.createLanguageModel("gemini-4-neon")
-    const res = await lm.doStream({
-      prompt: [{ role: "user", content: [{ type: "text", text: "hello warmed ACP" }] }],
-      headers: { "x-opencode-session-id": "ses-warm-1" },
-    } as any)
-    const parts = await readAllParts(res.stream)
-    expect(parts.some((p) => p.type === "error")).toBe(false)
-    expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
-    expect(factoryCalls.length).toBe(1)
-    expect(factoryCalls[0]._prompts).toHaveLength(1)
-    await bridge.disposeAll()
-  })
-
-  test("Code Mode skips anonymous and context-free warms until a workspace snapshot exists", async () => {
-    const procs: any[] = []
+  test("a second turn reuses the connected session without a second spawn", async () => {
+    const procs: ReturnType<typeof makeIdleFakeProc>[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), directory, undefined, {
       createProc: () => {
         const proc = makeIdleFakeProc()
@@ -1212,72 +1142,36 @@ describe("History sanitizer & cross-model context handoff", () => {
       },
     })
     try {
-      await bridge.warmSession("")
-      const state = await bridge.warmSession("ses-claim-1")
-      expect(state.starting).toBe(false)
+      const sid = "ses-reuse"
+      bridge.updateContextSnapshot(sid, { agent: "build", systemText: "", tools: {} })
       expect(procs).toHaveLength(0)
-      await warm(bridge, "ses-claim-1")
-      await waitFor(() => bridge.getState("ses-claim-1").connected)
-      await bridge.warmSession("")
+      await initialTurn(bridge, sid)
+      const id = bridge.getState(sid).acpSessionId
+      expect(id).toBeTruthy()
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const result = await model.doStream({ headers: { "x-opencode-session-id": sid },
+        prompt: [{ role: "user", content: [{ type: "text", text: "Second request" }] }],
+      })
+      expect((await readAllParts(result.stream)).at(-1)?.finishReason?.raw).toBe("end_turn")
       expect(procs).toHaveLength(1)
-    } finally {
-      await bridge.disposeAll()
-    }
+      expect(bridge.getState(sid).acpSessionId).toBe(id)
+      expect(procs[0]._state.prompts).toHaveLength(2)
+    } finally { await bridge.disposeAll() }
     expect(procs[0].disposed).toBe(true)
   })
 
-  test("warmSession does not reinstall after a reset invalidates it", async () => {
-    const factoryCalls: any[] = []
-    let openInit!: () => void
-    const makeFakeProc = () => {
-      const callIndex = factoryCalls.length
-      const state = { disposed: false, closed: false }
-      let resolveInit!: () => void
-      const gate = new Promise<void>((r) => {
-        resolveInit = r
-      })
-      if (callIndex === 0) openInit = () => resolveInit()
-      const fake: any = {
-        get disposed() {
-          return state.disposed
-        },
-        get isClosed() {
-          return state.closed
-        },
-        initialize: () => (callIndex === 0 ? gate : Promise.resolve()),
-        authenticate: async () => ({}),
-        newSession: async () => ({ sessionId: `acp-warm-${callIndex}` }),
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setMode: async () => {},
-        setConfigOption: async () => {},
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        cancel: async () => {},
-        dispose: async () => {
-          state.disposed = true
-          state.closed = true
-        },
-      }
-      factoryCalls.push(fake)
-      return fake
-    }
-    const bridge = new SessionBridgeManager(makeMockCtx(), directory, undefined, {
-      createProc: () => makeFakeProc(),
-    })
-
-    // Kick off a background warm, then reset while it is still starting.
-    const warmP = warm(bridge, "ses-quiet-1")
-    await waitFor(() => factoryCalls.length === 1)
-    const resetP = bridge.resetSession("ses-quiet-1")
-    // Let the stale warm proceed: it must dispose itself and NOT reinstall.
-    openInit()
-    await resetP
-    await warmP
-    await new Promise((r) => setTimeout(r, 50))
-    expect(factoryCalls.length).toBe(1)
-    expect(factoryCalls[0].disposed).toBe(true)
-    expect(bridge.getState("ses-quiet-1").connected).toBe(false)
-    await bridge.disposeAll()
+  test("non-ACP history retains unrelated prefixed tools, compaction and effort", () => {
+    const messages = [{ role: "assistant", content: [
+      { type: "tool-call", name: "acp_unrelated", providerExecuted: true, input: {} },
+      { type: "tool-result", name: "acp_unrelated", providerExecuted: true, result: "ok" },
+      { type: "compaction", text: "Summary" }, { type: "effort", value: "high" },
+    ] }]
+    const original = structuredClone(messages)
+    sanitizeForNonAcpModel(messages)
+    expect(messages).toEqual(original)
+    const effortOnly = [{ role: "assistant", content: [{ type: "effort", value: "high" }] }]
+    sanitizeForAcpModel(effortOnly)
+    expect(effortOnly).toEqual([])
   })
 
   test("sanitizes cross-provider parts safely", () => {
@@ -1418,7 +1312,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
       },
     })
     for (const sid of ["w1", "w2", "w3"]) {
-      await warm(bridge, sid)
+      await initialTurn(bridge, sid)
       await waitFor(() => bridge.getState(sid).connected)
     }
     expect(bridge.getState("w1").connected).toBe(true)
@@ -1431,7 +1325,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
       headers: { "x-opencode-session-id": "w2" }, prompt: [{ role: "user", content: [{ type: "text", text: "busy" }] }],
     })
     for (const sid of ["w4", "w5", "w6"]) {
-      await warm(bridge, sid)
+      await initialTurn(bridge, sid)
       await waitFor(() => bridge.getState(sid).connected)
     }
     expect(bridge.getState("w2").connected).toBe(true)
@@ -1444,7 +1338,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     await bridge.disposeAll()
   })
 
-  test("finding 4: warm-installed fresh session triggers text handoff on first turn", async () => {
+  test("finding 4: missing session triggers text handoff on first turn", async () => {
     const SESSION_ID = "ses-handoff-warm"
     const ctx = makeMockCtx({ [`antigravity-acp:session:${SESSION_ID}`]: stored("acp-stale") })
     let captured: any[] | undefined
@@ -1460,8 +1354,6 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
         return fake as any
       },
     })
-    await warm(bridge, SESSION_ID)
-    await waitFor(() => bridge.getState(SESSION_ID).connected)
 
     const acpPrompt = [
       { role: "user", content: [{ type: "text", text: "First ACP question" }] },
@@ -1498,8 +1390,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
         return fake as any
       },
     })
-    await warm(bridge2, "ses-handoff-ok")
-    await waitFor(() => bridge2.getState("ses-handoff-ok").connected)
+
     const lm2 = bridge2.createLanguageModel("gemini-4-neon")
     const res2 = await lm2.doStream({
       prompt: acpPrompt,
@@ -1710,8 +1601,8 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
       flush()
       const parts = await readAllParts(stream)
       expect(parts.some(p => p.type === "tool-call")).toBe(false)
-      expect(parts.at(-1)?.finishReason?.unified).toBe("stop")
-      expect(parts.at(-1)?.finishReason?.raw).toBe(outcome === "unloaded" ? "plugin_unloaded" : "acp_transport_lost")
+      if (outcome === "unloaded") expect(parts.at(-1)?.finishReason).toEqual({ unified: "stop", raw: "plugin_unloaded" })
+      else expectFailure(parts, 502)
       expect((await (await reply).json() as any).result.isError).toBe(true)
     } finally {
       release()
@@ -1789,7 +1680,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     }
   }, 30000)
 
-  test("an empty warm can refresh; later description and schema changes keep the populated session id", async () => {
+  test("an empty tool catalog can refresh; later description and schema changes keep the populated session id", async () => {
     const catalogs: any[][] = []
     const resumed: string[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), directory, undefined, {
@@ -1817,7 +1708,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
       expect((await readAllParts(stream)).at(-1)?.finishReason?.raw).toBe("end_turn")
     }
     try {
-      await warm(bridge, sid)
+      await initialTurn(bridge, sid)
       await waitFor(() => bridge.getState(sid).connected)
       const a = { type: "object", properties: { x: { type: "string" } } }
       const b = { type: "object", properties: { y: { type: "number" } } }
@@ -2010,7 +1901,7 @@ describe("CodeRabbit final 8 findings", () => {
     await bridge.disposeAll()
   })
 
-  test("warmup pendingFreshHandoff survives simulated restart before turn 1", async () => {
+  test("a pending handoff survives simulated restart before turn 1", async () => {
     const SESSION_ID = "ses-restart-handoff"
     const SESSION_KEY = `antigravity-acp:session:${SESSION_ID}`
     const store = new Map<string, unknown>([[SESSION_KEY, stored("acp-stale-restart")]])
@@ -2049,9 +1940,9 @@ describe("CodeRabbit final 8 findings", () => {
     const bridge1 = new SessionBridgeManager(ctx, directory, undefined, {
       createProc: () => failingResume() as any,
     })
-    await warm(bridge1, SESSION_ID)
-    await waitFor(() => bridge1.getState(SESSION_ID).connected)
-    // Deferred persist: storage still holds the prior id, not the fresh one.
+    // Merely staging the workspace must not replace a stored session before a turn.
+    bridge1.updateContextSnapshot(SESSION_ID, { agent: "build", systemText: "", tools: {} })
+    expect(bridge1.getState(SESSION_ID).connected).toBe(false)
     expect(store.get(SESSION_KEY)).toEqual(stored("acp-stale-restart"))
     await bridge1.disposeAll()
 
@@ -2242,10 +2133,10 @@ describe("Token/context window usage reporting", () => {
     await bridge.disposeAll()
   })
 
-  test("d) finishTurnCleanStop preserves lastContextUsed after interrupt/error", async () => {
+  test("d) a quota failure after a usage sample does not fabricate a finish", async () => {
     const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
       onUpdate?.(sid, { sessionUpdate: "usage_update", used: 7777 })
-      throw Object.assign(new Error("Request failed"), { acpData: { code: 429 } })
+      throw Object.assign(new Error("Request failed"), { acpData: { code: 429, retryAfterMs: 1200 } })
     })
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
@@ -2253,9 +2144,9 @@ describe("Token/context window usage reporting", () => {
       headers: { "x-opencode-session-id": "ses-usage-d" },
     } as any)
     const parts = await readAllParts(res.stream)
-    const finish = parts.find((p) => p.type === "finish")
-    expect(finish?.finishReason?.raw).toBe("quota_exhausted")
-    expect(finish?.usage.inputTokens.total).toBe(7777)
+    expectFailure(parts, 429)
+    expect(parts.at(-1).error.responseHeaders["retry-after-ms"]).toBe("1200")
+    expect(JSON.parse(parts.at(-1).error.responseBody).error.code).toBe("insufficient_quota")
     await bridge.disposeAll()
   })
 })
@@ -2303,7 +2194,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     expect(bridged.questions).toEqual([
       {
         header: "Question 1",
-        question: "What is your favorite color?",
+        question: "What is your favorite color?\nFree text is allowed.",
         options: [
           { label: "(Recommended) Blue", description: "" },
           { label: "Red", description: "" },
@@ -2311,14 +2202,14 @@ describe("Antigravity questions via OpenCode's question tool", () => {
       },
       {
         header: "Question 2",
-        question: "Which pets?",
+        question: "Which pets?\nFree text is allowed.",
         options: [
           { label: "Cat", description: "" },
           { label: "Dog, small", description: "" },
         ],
         multiple: true,
       },
-      { header: "Question 3", question: "Anything else?", options: [] },
+      { header: "Question 3", question: "Anything else?\nFree text is allowed.", options: [] },
     ])
     expect(bridged.respond([["Red"], ["Cat", "Dog, small", "a fish"], ["no"]])).toEqual({
       q1: "2",
@@ -2339,12 +2230,30 @@ describe("Antigravity questions via OpenCode's question tool", () => {
 
   test("parses OpenCode question tool output with labels that contain commas", () => {
     const questions = elicitationToQuestions(agyForm)!.questions
-    const text =
-      'User has answered your questions: "What is your favorite color?"="Unanswered", ' +
-      '"Which pets?"="Dog, small, a fish, really", "Anything else?"="yes, \\"quoted\\"". ' +
+    const [color, pets, notes] = questions.map(q => q.question)
+    const display = (answers: string[]) =>
+      `User has answered your questions: "${color}"="${answers[0]}", ` +
+      `"${pets}"="${answers[1]}", "${notes}"="${answers[2]}". ` +
       "You can now continue with the user's answers in mind."
-    expect(parseQuestionToolAnswers(text, questions)).toEqual([[], ["Dog, small", "a fish, really"], ['yes, \\"quoted\\"']])
+    expect(parseQuestionToolAnswers(display(["Red", "Dog, small", 'yes, \\"quoted\\"']), questions))
+      .toEqual([["Red"], ["Dog, small"], ['yes, \\"quoted\\"']])
+    // Selecting a label and adding typed text reads the same as typing the
+    // whole phrase, and "Unanswered" is also a possible typed answer.
+    expect(parseQuestionToolAnswers(display(["Unanswered", "Dog, small, a fish", "no"]), questions)).toBeUndefined()
+    expect(parseQuestionToolAnswers(display(["Red", "Dog, small, a fish", "no"]), questions)).toBeUndefined()
+    expect(parseQuestionToolAnswers(display(["Red", "Cat, Dog, small", "no"]), questions)).toBeUndefined()
     expect(parseQuestionToolAnswers("something else", questions)).toBeUndefined()
+  })
+
+  test("a listed-only variant still needs structured answers for joined labels", () => {
+    const bridge = elicitationToQuestions({
+      requestedSchema: { type: "object", properties: { q2: agyForm.requestedSchema.properties.q2 } },
+    })!
+    const display = `User has answered your questions: "${bridge.questions[0].question}"="Cat, Dog, small". ` +
+      "You can now continue with the user's answers in mind."
+    expect(parseQuestionToolAnswers(display, bridge.questions)).toBeUndefined()
+    expect(bridge.respond([["Cat, Dog, small"]])).toBeUndefined()
+    expect(bridge.respond([["Cat", "Dog, small"]])).toEqual({ q2: ["1", "2"] })
   })
 
   test("parses answers when a question title contains quotes", async () => {
@@ -2374,7 +2283,9 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
     resetSharedCatalogForTests()
     const ctx: any = {
       ...makeMockCtx({
-        "antigravity-acp:model-catalog:v1": { version: 1, updatedAt: Date.now(), models: FALLBACK_MODELS },
+        [catalogKey()]: { version: 2, updatedAt: Date.now(), models: buildModelCatalog({
+          models: { availableModels: [{ modelId: "gemini-4-neon", name: "Neon" }] },
+        }) },
       }),
       session: {
         get: () => Effect.succeed({ location: { directory } }),
@@ -2382,7 +2293,7 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
         hook: (name: string, fn: any, opts?: any) => (regs.push({ name, fn, opts }), Effect.void),
       },
       provider: { transform: () => Effect.void, reload: () => Effect.void },
-      aisdk: { hook: () => Effect.void },
+      aisdk: { hook: (name: string, fn: any) => (regs.push({ name: `aisdk.${name}`, fn }), Effect.void) },
       rpc: { register: () => Effect.void },
       event: { subscribe: () => Stream.empty },
     }
@@ -2398,6 +2309,17 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
   }
 
   const unscoped = (regs: Reg[], name: string) => regs.filter((r) => r.name === name && !r.opts)
+
+  test("registers only the SDK hook and rejects non-streaming generation", async () => {
+    await withPluginHooks(async regs => {
+      expect(regs.map(r => r.name).filter(name => name.startsWith("aisdk."))).toEqual(["aisdk.sdk"])
+    })
+    const bridge = new SessionBridgeManager(makeMockCtx(), directory)
+    try {
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      await expect(model.doGenerate({ prompt: [] })).rejects.toThrow("Antigravity ACP models only support streaming")
+    } finally { await bridge.disposeAll() }
+  })
 
   test("already-current Neon medium needs no setter for omitted, default or explicit medium", async () => {
     const neon = "gemini-4-neon"
@@ -2462,9 +2384,9 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
           setMode: async () => { events.push("legacy mode") },
           setConfigOption: async (_sid: string, key: keyof typeof current, value: string) => {
             events.push(`${key}=${value}`)
-            if (scenario === "rejected model") throw new Error("SYNTHETIC_PRIVATE_DETAIL")
+            if (key === "model" && scenario === "rejected model") throw new Error("SYNTHETIC_PRIVATE_DETAIL")
             current[key] = value
-            if (scenario === "contradictory model") return { ...receipt(), models: { currentModelId: "other" } }
+            if (key === "model" && scenario === "contradictory model") return { ...receipt(), models: { currentModelId: "other" } }
             return receipt()
           },
           prompt: async (_sid: string, blocks: unknown[]) => {
@@ -2475,7 +2397,7 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
         } as any),
       })
       try {
-        await bridge.setMode(sessionID, "default")
+        expect("setMode" in bridge).toBe(false)
         const lm = bridge.createLanguageModel(neon)
         let sequence = 0
         const turn = async (text: string) => {
@@ -2498,11 +2420,8 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
           return readAllParts(stream)
         }
         const first = await turn("First")
-        expect(first.at(-1)?.finishReason?.raw).toBe(expected ? "end_turn" : "acp_preflight_failed")
         if (!expected) {
-          expect(first.filter(p => p.type === "error")).toHaveLength(0)
-          expect(first.at(-1)?.finishReason).toMatchObject({ unified: "stop", raw: "acp_preflight_failed" })
-          const message = first.filter(p => p.type === "text-delta").map(p => p.delta).join("")
+          const message = expectFailure(first, 422)
           if (variant === "xhigh") {
             expect(current.model).toBe(neon)
             expect(message).toContain("ACP thought level is not available for this model.")
@@ -2511,11 +2430,12 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
           }
           expect(message).toContain("Your prompt was not sent.")
           expect(JSON.stringify([first, bridge.getState(sessionID)])).not.toContain("SYNTHETIC_PRIVATE_DETAIL")
-          expect(events).toEqual([`model=${neon}`])
+          expect(events).toEqual(["mode=auto", `model=${neon}`])
           return
         }
-        const dispatch = `prompt:${neon}:${expected}:default`
-        const configured = [`model=${neon}`, `thought_level=${expected}`, dispatch]
+        expect(first.at(-1)?.finishReason?.raw).toBe("end_turn")
+        const dispatch = `prompt:${neon}:${expected}:auto`
+        const configured = ["mode=auto", `model=${neon}`, `thought_level=${expected}`, dispatch]
         expect(events).toEqual(configured)
         expect((await turn("Follow-up")).at(-1)?.finishReason?.raw).toBe("end_turn")
         expect(events).toEqual([...configured, dispatch])
@@ -2530,8 +2450,8 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
     role: "assistant",
     content: [
       { type: "text", text: "LEAD" },
-      { type: "tool-call", id: "c1", name: "acp_run_command", input: { CommandLine: "echo CMD" }, providerExecuted: true },
-      { type: "tool-result", id: "c1", name: "acp_run_command", result: { type: "text", value: "OUT" }, providerExecuted: true },
+      { type: "tool-call", id: "c1", name: "acp_run_command", input: { CommandLine: "echo CMD" }, providerExecuted: true, providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } } },
+      { type: "tool-result", id: "c1", name: "acp_run_command", result: { type: "text", value: "OUT" }, providerExecuted: true, providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } },
     ],
   })
 
@@ -2541,12 +2461,17 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
         expect(unscoped(regs, hook)).toHaveLength(1)
         const run = (input: any) => Effect.runPromise(unscoped(regs, hook)[0].fn(input))
 
-        const other: any[] = [{ role: "user", content: [{ type: "text", text: "U" }] }, acpTurn()]
+        const turn = acpTurn()
+        const lead = turn.content[0]
+        const other: any[] = [{ role: "user", content: [{ type: "text", text: "U" }] }, turn]
         await run({ model: { providerID: "anthropic" }, messages: other })
-        expect(other[1].content).toHaveLength(1)
-        expect(other[1].content[0].type).toBe("text")
-        expect(other[1].content[0].text).toContain("[Antigravity tool call `acp_run_command`")
-        expect(other[1].content[0].text).toContain(`"value":"OUT"`)
+        expect(other[1].content).toHaveLength(3)
+        expect(other[1].content[0]).toBe(lead)
+        expect(other[1].content[0]).toEqual({ type: "text", text: "LEAD" })
+        expect(other[1].content[1]).toEqual({ type: "text",
+          text: `[Antigravity tool call \`acp_run_command\`: {"CommandLine":"echo CMD"}]` })
+        expect(other[1].content[2]).toEqual({ type: "text",
+          text: `[Antigravity tool \`acp_run_command\` result: {"type":"text","value":"OUT"}]` })
 
         const own = { model: { providerID: ACP_PROVIDER_ID }, messages: [acpTurn()], system: ["private"], tools: { bash: {} } }
         await run(own)
@@ -2607,7 +2532,7 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
       const applied: string[] = []
       const attempts: string[] = []
       const ctx = makeMockCtx()
-      ctx.session.get = () => Effect.succeed({ title: opts.currentTitle(), location: { directory } })
+      ctx.session.get = () => Effect.succeed({ title: opts.currentTitle(), time: { created: Date.parse("2026-01-02T03:04:05.678Z") }, location: { directory } })
       ctx.session.update = ({ title }: { title: string }) =>
         Effect.suspend(() => {
           attempts.push(title)
@@ -2650,6 +2575,8 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
     test("replaces the placeholder title but never a title the user set", async () => {
       for (const [current, expected] of [
         [DEFAULT_TITLE, ["Agy Title"]],
+        ["Child session - 2026-01-02T03:04:05.678Z", ["Agy Title"]],
+        ["New session - 2026-01-02T03:04:05.679Z", []],
         [undefined, ["Agy Title"]],
         ["My renamed session", []],
         [`  ${DEFAULT_TITLE}`, []],
@@ -2834,13 +2761,12 @@ describe("session/resume results and errors, cached catalog on empty discovery",
       const { bridge, store, calls, turn } = makeResumeBridge(async () => {
         throw makeErr()
       })
-      // A rejected stream would make OpenCode Core retry the model call (up to 10 times), so the failure is a local status message.
       const parts = await turn()
-      const text = parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
-      expect(text).toContain("Could not resume the Antigravity session")
-      expect(text).toMatch(/send.*again/i)
+      const quota = label === "structured quota error"
+      const text = expectFailure(parts, quota ? 429 : 503)
+      if (quota) expect(JSON.parse(parts.at(-1).error.responseBody).error.code).toBe("insufficient_quota")
+      else expect(text).toMatch(/Could not resume the Antigravity session.*send.*again/i)
       expect(text).not.toMatch(/agy-reset|ACP code|acp error/)
-      expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("resume_failed")
       expect(calls.resume).toBe(1)
       expect(calls.newSession).toBe(0)
       expect(calls.prompts).toEqual([])
@@ -2849,7 +2775,7 @@ describe("session/resume results and errors, cached catalog on empty discovery",
     })
   }
 
-  test("a resume failure on the stale-install retry also ends the turn with a local status message", async () => {
+  test("a resume failure on the stale-install retry also ends the turn with a typed error", async () => {
     let reset = false
     const { bridge, store, calls, turn } = makeResumeBridge(
       async () => {
@@ -2867,7 +2793,7 @@ describe("session/resume results and errors, cached catalog on empty discovery",
       },
     )
     const parts = await turn()
-    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("resume_failed")
+    expectFailure(parts, 503)
     expect(calls.resume).toBe(2)
     expect(calls.prompts).toEqual([])
     expect(store.get(KEY)).toMatchObject(stored("acp-stored"))
@@ -2893,7 +2819,7 @@ describe("session/resume results and errors, cached catalog on empty discovery",
     const live: AcpDiscoveredModel[] = [
       { id: "gemini-4-neon", name: "Gemini 4 Neon", family: "gemini-4-neon", defaultAcpModelId: "gemini-4-neon", variants: [] },
     ]
-    store.set("antigravity-acp:model-catalog:v1", { updatedAt: Date.now(), models: live })
+    store.set(catalogKey(), { version: 2, updatedAt: Date.now(), models: live })
     await bridge.loadCachedModels()
     expect(bridge.getModels()).toEqual(live)
     await turn()

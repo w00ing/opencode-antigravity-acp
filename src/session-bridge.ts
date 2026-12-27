@@ -1,3 +1,4 @@
+import { APICallError } from "@ai-sdk/provider"
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
@@ -8,21 +9,20 @@ import type {
 } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin/effect"
 import { createHash } from "node:crypto"
-import { Effect } from "effect"
+import { DateTime, Effect } from "effect"
 import {
   AcpProcess,
   AcpStartupBudget,
   AcpProtocolError,
   AcpTransportClosedError,
   AgyNotFoundError,
-  FALLBACK_MODELS,
+  resolveAcpAccountScope,
   buildModelCatalog,
   discoverAcpModels,
   hasLiveModelCatalog,
   isMeaningfulFirstResponseUpdate,
   isStructuredQuotaError,
   resolveAcpModelTarget,
-  type AcpContentBlock,
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
   type AcpElicitationResponse,
@@ -44,7 +44,7 @@ import {
   hasUnseenNonAcpAssistantHistory,
   isLocalStatusMessage,
 } from "./history-sanitizer.js"
-import { verifyHarnessProfile, harnessProfileId, HARNESS_PROFILE_ID } from "./harness-profile.js"
+import { verifyHarnessProfile, harnessProfileId } from "./harness-profile.js"
 import { GuidanceError } from "./harness-persona.js"
 import {
   McpRelayServer,
@@ -55,7 +55,7 @@ import {
 } from "./mcp-relay.js"
 import { Steering } from "./steering.js"
 import {
-  decision, historyText, historyImages, replyCheckpoint, snapshot, validMessageID, restoreRecord,
+  decision, historyBlocks, replyCheckpoint, snapshot, validMessageID, restoreRecord,
   type Frame, type RecordState,
 } from "./history-sync.js"
 import {
@@ -69,10 +69,11 @@ const OPENCODE_QUESTION_TOOL = "question"
 const TRANSPORT_LOST = "The connection to Antigravity ACP closed. Please send your message again."
 const DELIVERY_UNAVAILABLE = "Could not verify the new message for Antigravity ACP. Please resend it."
 const STEER_UNCONFIRMED = "Antigravity ACP could not confirm delivery of your follow-up. Check the result before resending."
-const STEER_STATUS = "Continuing with your new message."
+const INCOMPLETE = "Antigravity ACP could not complete the turn. Check the result before resending."
+const STOP_REASONS = new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"])
 type Delivery = NonNullable<ReturnType<Steering["delivery"]>>
 
-export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
+type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
 class AcpPreflightError extends Error {}
 
@@ -100,26 +101,12 @@ function selectionFailure(err: unknown, stage: "Mode" | "Model"): AcpPreflightEr
   return new AcpPreflightError(`${reason} Your prompt was not sent.`)
 }
 
-const MODE_FAILED = "Antigravity ACP could not apply the requested mode. Select a mode before sending."
+const MODE_FAILED = "Antigravity ACP could not verify the default approval mode. Your prompt was not sent."
 
 function clearModeFailure(s: BridgeSession): void {
   s.modeChangeFailed = undefined
   s.reportedMode = undefined
   if (s.lastError === MODE_FAILED) s.lastError = null
-}
-
-function verifiedMode(config: AcpSessionConfig, observed: unknown): AcpMode | undefined {
-  if (observed !== "auto" && observed !== "default" && observed !== "plan" && observed !== "accept-edits") return
-  try { config.assertMode(observed) } catch { return }
-  // Metadata-free legacy sessions accept every assertion; require positive evidence.
-  try { config.assertMode(observed === "auto" ? "default" : "auto") } catch { return observed }
-}
-
-function genericModeFailure(err: unknown): boolean {
-  return err instanceof Error && !(err instanceof AcpProtocolError || err instanceof AcpPreflightError) &&
-    (!("acpCode" in err) || err.acpCode === -32603) && !("acpData" in err && err.acpData != null) &&
-    !classifyRequestError(err) &&
-    !/auth|denied|forbidden|permission|quota|rate.?limit|cancel|refus|user.*reject|reject.*user|401|403|429/i.test(err.name + " " + err.message)
 }
 
 function confirmMode(s: BridgeSession, config: AcpSessionConfig, requested: AcpMode, applied = requested): void {
@@ -149,6 +136,10 @@ function nonBlank(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0
 }
 
+function validStop(reason: unknown): reason is string {
+  return typeof reason === "string" && STOP_REASONS.has(reason)
+}
+
 function isConfigUpdate(update: AcpSessionUpdate): boolean {
   return update.sessionUpdate === "config_option_update" || update.sessionUpdate === "current_mode_update"
 }
@@ -166,28 +157,23 @@ class PluginDisposedError extends Error {
   }
 }
 
-/**
- * Thrown when an in-flight `ensureAcpSession` start is invalidated by a
- * concurrent `resetSession()` generation change.
- * The stale proc is disposed without being installed; the caller retries once
- * with the current mode.
- */
+/** An explicit reset invalidated a start. Only its foreground owner may retry. */
 class StaleAcpStartError extends Error {
   constructor() {
-    super("ACP session start superseded by a mode change; retrying")
+    super("ACP session start superseded by a reset")
     this.name = "StaleAcpStartError"
   }
 }
 
 /** A newer prompt superseded this setup before its turn was dispatched. */
 class SetupSupersededError extends Error {
-  constructor(readonly steered = false) {
+  constructor() {
     super("Superseded by new prompt")
     this.name = "SetupSupersededError"
   }
 }
 
-export interface SessionContextSnapshot {
+interface SessionContextSnapshot {
   readonly systemText: string
   readonly agent: string
   readonly toolSignature: string
@@ -197,7 +183,7 @@ export interface SessionContextSnapshot {
   readonly unavailableSchemas?: readonly string[]
 }
 
-export interface SessionPublicState {
+interface SessionPublicState {
   readonly sessionID: string
   readonly mode: AcpMode
   readonly starting: boolean
@@ -256,7 +242,7 @@ interface HarnessTurn {
 }
 
 interface ActiveTurn {
-  history?: { state: RecordState; output: string; messageId?: string; settled: boolean }
+  history?: { state: RecordState; output: string; messageId?: string; settled: boolean; wasInterrupted?: boolean }
   usageSamples?: number
   usageSum?: number
   readonly harness: HarnessTurn
@@ -267,18 +253,14 @@ interface ActiveTurn {
   readonly primary?: boolean
   /** Visible output in this host step (a reasoning block alone does not count). */
   visible?: boolean
-  /** Reader yielded at an inbox boundary; no tool pairs cross this boundary. */
-  awaitingSteer?: ReturnType<typeof setTimeout>
   writingSteers?: boolean
   /** Owns the completed host batch until its HTTP callers have been released. */
   heldStep?: {
     readonly done: Promise<boolean>
     finish(outcome: "resume" | "halt" | "discard"): void
-    check?(): void
     fail?(stop: () => void): void
   }
   hasFollowUp?: boolean
-  yieldAfterWrites?: boolean
   readonly modelID: string
   dispatchedAt?: number
   cancelled?: boolean
@@ -306,14 +288,9 @@ interface PromptOwner {
   readonly proc: AcpProcess
   readonly acpSessionId: string
   readonly generation: number
-  readonly modelID: string
   readonly release: () => void
   pending: number
   dispatched: number
-  readonly pendingReplies: Set<number>
-  /** Dispatched guidance deltas in wire order, including overlapping steers. */
-  guidance?: GuidanceWrite[]
-  winningDispatch: number
   cancelTimer?: ReturnType<typeof setTimeout>
 }
 
@@ -324,8 +301,6 @@ interface BridgeSession {
   /** Identity of the installed process and any retained in-memory resume ID. */
   profile?: string
   guidance?: GuidanceReceipt
-  /** In-memory only. Preserve the original agent file across relay rebinds. */
-  launchBody?: string
   /** Only a never-dispatched session/new can be replaced for free. */
   pristine?: boolean
   acpSessionId?: string
@@ -344,24 +319,23 @@ interface BridgeSession {
   /** Non-rejecting barrier for an in-flight model/config mutation RPC on `proc`. */
   pendingModelChange?: Promise<void>
   lastModeApplied?: AcpMode
-  modeRequest?: { observing?: boolean; observed?: unknown }
-  /** Only an explicit selection or confirmation of this requested mode can unblock dispatch. */
+  /** Do not dispatch if the agent has changed its advertised approval mode. */
   modeChangeFailed?: AcpMode
   reportedMode?: AcpMode
   lastError: string | null
   lastTitleSent?: string
   /** A title lookup/update is running: later suggestions are dropped so they cannot race it. */
-  titleUpdating?: boolean
+  titleUpdating?: AbortController
+  questionAnswers?: Map<string, string[][]>
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
-  /** Failure between yielding a plain host reader and receiving its successor. */
-  pendingSteerFailure?: string
+  /** Primary readers queued by the host before the previous step closes. */
+  boundaryWaiters?: Set<() => void>
   /**
    * Terminal outputs of turns whose tool-calls finish already closed their
    * stream, retained for their matching late tool-result continuation.
-   * Multiple turns can be steered/retired before their continuations arrive.
    */
-  detachedStops?: Array<{ readonly callIds: Set<string>; readonly parts: LanguageModelV3StreamPart[]; readonly failed: boolean }>
+  detachedStops?: Array<{ readonly callIds: Set<string>; readonly parts: LanguageModelV3StreamPart[] }>
   /** Unblock foreground setup even if it is waiting on storage, not an RPC. */
   stopSetup?: (error: Error, proc?: AcpProcess) => void
   startLock?: Promise<void>
@@ -395,7 +369,7 @@ interface BridgeSession {
   settlingPrompt?: Promise<void>
   /** The turn + proc that currently own `settlingPrompt` (for late API errors). */
   settlingOwner?: PromptOwner
-  /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
+  /** Keep the child alive until foreground setup hands it to the turn. */
   foregroundCount?: number
   lastContextUsed?: number
   occupancy?: { contextUsed: number; contextSize: number }
@@ -412,15 +386,7 @@ const digest = (text: string) => createHash("sha256").update(text).digest("hex")
 interface GuidanceReceipt {
   agent: string
   baseline: string
-  through?: string
-  pendingCatalog?: string
   partial?: { kind: "baseline" | "catalog"; key: string; offset: number }
-}
-
-interface GuidanceWrite {
-  receipt: GuidanceReceipt
-  profile?: string
-  confirmed?: boolean
 }
 
 interface StoredBinding {
@@ -432,31 +398,28 @@ interface StoredBinding {
   handoff: boolean
   legacyMarker?: boolean
 }
-const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
-// OpenCode's placeholder title: absent, or exactly "New session - <ISO time>" / "Child session - <ISO time>".
-const DEFAULT_SESSION_TITLE_RE =
-  /^(New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
-
-function isDefaultSessionTitle(title: unknown): boolean {
-  return title === undefined || (typeof title === "string" && DEFAULT_SESSION_TITLE_RE.test(title))
+function isDefaultSessionTitle(title: unknown, created: unknown): boolean {
+  if (title === undefined) return true
+  const ms = created instanceof Date ? created.getTime() :
+    DateTime.isDateTime(created) ? DateTime.toEpochMillis(created) : created
+  if (typeof ms !== "number" || !Number.isSafeInteger(ms) || !Number.isFinite(new Date(ms).getTime())) return false
+  const iso = new Date(ms).toISOString()
+  return title === `New session - ${iso}` || title === `Child session - ${iso}`
 }
 
-// `session/resume` may fall back to `session/new` only when the stored session itself is the problem: unknown
-// session (-32002) or unsupported method (-32601) per the ACP error codes, or the -32603 "Failed to read session"
+// A replacement needs evidence of a missing session (-32002), an unsupported fork (-32601),
+// or the -32603 "Failed to read session"
 // that `agy acp` 1.5.25 answers for a stored session it cannot read. Auth (-32000), quota, timeouts, process exits
 // and other internal errors say nothing about the stored session and must not start a new conversation.
-function mayFallBackToNewSession(err: unknown): boolean {
+function mayFallBackToNewSession(err: unknown, fork = false): boolean {
   if (isPermissionError(err) || isQuotaError(err)) return false
   const e = err as { acpCode?: unknown; message?: unknown } | null | undefined
-  if (e?.acpCode === -32002 || e?.acpCode === -32601) return true
+  if (e?.acpCode === -32002 || (fork && e?.acpCode === -32601)) return true
   // AcpProcess normalizes only recognized unreadable-session responses.
   return e?.acpCode === -32603 && e.message === "Failed to read session (ACP code -32603)"
 }
 
-/**
- * Thrown when `session/resume` fails for a reason that is not about the stored session. It is turned into a local
- * status message instead of a rejected stream, because OpenCode Core retries a failed model call.
- */
+/** A resume error that does not establish that the stored conversation is missing. */
 class AcpResumeFailedError extends Error {}
 
 class AcpRefreshFailedError extends Error {
@@ -474,7 +437,6 @@ const IDLE_MS = 5 * 60_000
  * proc. If it hangs, the proc is torn down so the replacement starts clean.
  */
 const SETTLING_PROMPT_TIMEOUT_MS = 10_000
-const STEER_HANDOFF_CAP_MS = 10_000
 
 async function settlementTimedOut(settling: Promise<void>): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -512,25 +474,62 @@ function classifyRequestError(err: unknown): "permission" | "quota" | null {
   return null
 }
 
-let sharedCatalog: readonly AcpDiscoveredModel[] | undefined
-let sharedDiscoveryPromise: Promise<readonly AcpDiscoveredModel[]> | undefined
+function apiFailure(statusCode: 403 | 422 | 429 | 502 | 503, message: string, retryAfterMs?: number) {
+  const code = statusCode === 429 ? "insufficient_quota" : statusCode === 403 ? "permission_denied" : undefined
+  return new APICallError({
+    message, url: "https://ai-sdk.local/antigravity/acp", requestBodyValues: {}, statusCode,
+    responseHeaders: {
+      "content-type": "application/json", "x-should-retry": "false",
+      ...(retryAfterMs !== undefined && { "retry-after-ms": String(retryAfterMs) }),
+    },
+    responseBody: JSON.stringify({ error: { code, message } }),
+    isRetryable: false,
+  })
+}
+
+// Never reflect peer error text, relay headers or binary paths into history.
+function requestFailure(err: unknown, fallback = INCOMPLETE, status: 422 | 502 | 503 = 502): APICallError {
+  const kind = classifyRequestError(err)
+  if (kind === "permission") return apiFailure(403, "Antigravity ACP permission denied. Check your account access.")
+  if (kind === "quota") {
+    const retry = (err as { acpData?: { retryAfterMs?: number } })?.acpData?.retryAfterMs
+    return apiFailure(429, "Antigravity ACP quota exhausted.",
+      typeof retry === "number" && Number.isSafeInteger(retry) && retry > 0 ? retry : undefined)
+  }
+  if (err instanceof AcpPreflightError || err instanceof GuidanceError) return apiFailure(422, err.message)
+  if (err instanceof AcpProtocolError) return apiFailure(502, err.message)
+  if (err instanceof AcpTransportClosedError) return apiFailure(502, TRANSPORT_LOST)
+  if (err instanceof AcpResumeFailedError) return apiFailure(503, "Could not resume the Antigravity session. Please send your message again.")
+  if (err instanceof AcpRefreshFailedError) return apiFailure(503, err.message)
+  if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+    return apiFailure(503, "Antigravity CLI was not found. Install agy and check PATH or AGY_BIN.")
+  }
+  if ((err as { acpTimeout?: unknown })?.acpTimeout) return apiFailure(503, "The Antigravity ACP request timed out.")
+  return apiFailure(status, fallback)
+}
+
+interface CatalogCache {
+  models?: readonly AcpDiscoveredModel[]
+  discovery?: Promise<readonly AcpDiscoveredModel[]>
+  writing?: Promise<void>
+}
+const sharedCatalogs = new Map<string, CatalogCache>()
 
 export function resetSharedCatalogForTests(): void {
-  sharedCatalog = undefined
-  sharedDiscoveryPromise = undefined
+  sharedCatalogs.clear()
 }
 
 function isValidCatalog(raw: unknown): raw is readonly AcpDiscoveredModel[] {
   if (!Array.isArray(raw) || raw.length === 0) return false
-  return raw.every(
-    (item) =>
-      item &&
-      typeof item === "object" &&
-      typeof (item as any).id === "string" &&
-      typeof (item as any).name === "string" &&
-      typeof (item as any).defaultAcpModelId === "string" &&
-      Array.isArray((item as any).variants),
-  )
+  const validMetadata = (m: AcpDiscoveredModel) =>
+    (m.contextWindow === undefined || (Number.isSafeInteger(m.contextWindow) && m.contextWindow > 0)) &&
+    (m.hidden === undefined || typeof m.hidden === "boolean")
+  return raw.every(m => m && typeof m === "object" && !Array.isArray(m) &&
+    nonBlank(m.id) && nonBlank(m.name) && nonBlank(m.defaultAcpModelId) &&
+    (m.family === undefined || typeof m.family === "string") && validMetadata(m) &&
+    Array.isArray(m.variants) && m.variants.every((v: any) => v && typeof v === "object" && !Array.isArray(v) &&
+      nonBlank(v.id) && nonBlank(v.acpModelId) && (v.thoughtLevel === undefined || typeof v.thoughtLevel === "string") &&
+      validMetadata(v)))
 }
 
 function normalizeCatalog(models: readonly AcpDiscoveredModel[]): readonly AcpDiscoveredModel[] {
@@ -541,7 +540,17 @@ function normalizeCatalog(models: readonly AcpDiscoveredModel[]): readonly AcpDi
 }
 
 function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
-  return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants]))
+  return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants, m.contextWindow, !!m.hidden]))
+}
+
+function withEfforts(model: AcpDiscoveredModel, levels: readonly string[]): AcpDiscoveredModel {
+  const variants = levels.map(id => {
+    const combined = model.variants.find(v => v.acpModelId !== model.id && v.thoughtLevel === id)
+    return combined ?? { id, acpModelId: model.id, thoughtLevel: id }
+  })
+  const defaultAcpModelId = variants.some(v => v.acpModelId === model.defaultAcpModelId)
+    ? model.defaultAcpModelId : model.id
+  return { ...model, variants, defaultAcpModelId }
 }
 
 function primaryUsage(s: BridgeSession, turn: ActiveTurn): LanguageModelV3Usage {
@@ -624,8 +633,7 @@ function buildUsage(
 }
 
 function sanitizeMcpToolName(name: string, used: Set<string>): string {
-  let base = name.replace(/[^a-zA-Z0-9_-]/g, "_")
-  if (!base) base = "tool"
+  const base = name.replace(/[^a-zA-Z0-9_-]/g, "_")
   let candidate = base
   let n = 2
   while (used.has(candidate)) {
@@ -710,23 +718,6 @@ function acpToolsSignatureFor(s: BridgeSession): string {
   return `code:${snap.toolSignature}`
 }
 
-function extractToolContentText(update: AcpSessionUpdate): unknown {
-  if (update.rawOutput !== undefined) return update.rawOutput
-  if (Array.isArray(update.content)) {
-    const texts: string[] = []
-    for (const block of update.content as any[]) {
-      if (block?.type === "text" && typeof block.text === "string") texts.push(block.text)
-      else if (block?.content?.type === "text" && typeof block.content.text === "string") {
-        texts.push(block.content.text)
-      } else {
-        texts.push(JSON.stringify(block))
-      }
-    }
-    if (texts.length > 0) return texts.join("\n")
-  }
-  return { status: update.status ?? "completed", title: update.title }
-}
-
 // A primary projection can append both tool media and real inbox users to
 // the result batch. Never search past its assistant into earlier batches.
 function latestToolStep(prompt: LanguageModelV3Prompt, primary: boolean): LanguageModelV3Prompt {
@@ -737,6 +728,25 @@ function latestToolStep(prompt: LanguageModelV3Prompt, primary: boolean): Langua
   const assistant = prompt[start - 1]
   if (assistant?.role === "assistant" && assistant.content.some((part) => part.type === "tool-result")) start--
   return prompt.slice(start, end)
+}
+
+function collectStep(step: LanguageModelV3Prompt, waiting: ReadonlySet<string>, delivery?: Delivery) {
+  const results = extractToolResultsFromPrompt(step, waiting)
+  let aborted = false
+  // The context hook's matched IDs survive lossy SDK lowering. Direct SDK
+  // callers may instead carry the same flags on the tool result itself.
+  for (const row of step) {
+    if (row.role !== "assistant" && row.role !== "tool") continue
+    for (const part of row.content) {
+      if (part.type !== "tool-result") continue
+      const result = results.get(part.toolCallId)
+      if (!result) continue
+      const flags = !delivery ? part.providerOptions?.[ACP_PROVIDER_ID] : undefined
+      result.isError ||= flags?.toolError === true || delivery?.toolErrorIds?.has(part.toolCallId) === true
+      aborted ||= flags?.toolAborted === true || delivery?.toolAbortedIds?.has(part.toolCallId) === true
+    }
+  }
+  return { results, aborted, missing: results.size !== waiting.size }
 }
 
 function hasImage(inputs: LanguageModelV3Prompt): boolean {
@@ -755,8 +765,7 @@ function returnToolResults(turn: ActiveTurn, results: ReturnType<typeof extractT
     call.resolved = true
     const result = results.get(id)! // Only complete batches enter this function.
     // The SDK can lower a typed host denial to text. Keep its verified ID.
-    const isError = result.isError || delivery?.toolErrorIds?.has(id) === true ||
-      (!!turn.harness && !!turn.primary && !delivery?.toolErrorIds)
+    const isError = result.isError || (!!turn.primary && !delivery?.toolErrorIds)
     const files = delivery?.toolMedia?.get(id) ?? []
     const positions = delivery?.toolMediaPositions?.get(id)
     const content = result.blocks ? [...result.blocks] :
@@ -775,25 +784,27 @@ function configurationReady(s: BridgeSession, target: ReturnType<typeof resolveA
 }
 
 export class SessionBridgeManager {
-  private preflight(cwd: string): boolean {
+  private preflight(cwd: string): void {
     try {
       verifyHarnessProfile(cwd)
     } catch (err) {
       throw new AcpPreflightError(err instanceof Error ? err.message : "Antigravity harness profile verification failed.")
     }
-    return true
   }
 
   readonly mcpRelay: McpRelayServer
   readonly steering = new Steering()
   private sessions = new Map<string, BridgeSession>()
   private bindingWrites = new Map<string, Promise<void>>()
-  private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
+  private readonly catalogScope = resolveAcpAccountScope()
+  private readonly catalogKey = `antigravity-acp:model-catalog:v2:${this.catalogScope}`
+  private readonly cache: CatalogCache
+  private catalog: readonly AcpDiscoveredModel[] = []
   private onStateChanged?: (sessionID: string) => void
   private onCatalogChanged?: () => void
   private discoverModelsFn: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
-  private readonly auxiliary = new AuxiliaryRequests(options => this.createProcFn(options), buildUsage)
+  private readonly auxiliary = new AuxiliaryRequests(options => this.createProcFn(options), buildUsage, requestFailure)
   private disposed = false
   private activeProcs = new Set<AcpProcess>()
   private intentionallyDisposed = new WeakSet<AcpProcess>()
@@ -815,9 +826,9 @@ export class SessionBridgeManager {
     this.onCatalogChanged = options?.onCatalogChanged
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
-    if (sharedCatalog && sharedCatalog.length > 0) {
-      this.catalog = sharedCatalog
-    }
+    this.cache = sharedCatalogs.get(this.catalogScope) ?? {}
+    sharedCatalogs.set(this.catalogScope, this.cache)
+    this.catalog = this.cache.models ?? []
     this.mcpRelay = new McpRelayServer({
       sessionOwner: (sessionID) => {
         const s = this.sessions.get(sessionID)
@@ -862,7 +873,7 @@ export class SessionBridgeManager {
           // Slow POST bodies and permission candidates from the previous
           // catalog cannot acquire a changed same-name contract.
           if (s.settlingOwner?.proc === p.proc) s.settlingOwner.harnessStep = {}
-          for (const observed of s.activeTurn?.harness?.observations.values() ?? []) {
+          for (const observed of s.activeTurn?.harness.observations.values() ?? []) {
             if (!observed) continue
             const name = observed.name.slice(OC_PREFIX.length)
             if (p.catalog.contracts.get(name) !== next.contracts.get(name)) observed.used = true
@@ -877,95 +888,104 @@ export class SessionBridgeManager {
     })
   }
 
-  async start(): Promise<void> {
-    if (this.sessions.size) await this.mcpRelay.start()
-  }
-
   getModels(): readonly AcpDiscoveredModel[] {
     return this.catalog
   }
 
-  async loadCachedModels(): Promise<{ readonly stale: boolean; readonly changed: boolean }> {
-    if (sharedCatalog && sharedCatalog.length > 0) {
-      const prevSig = catalogSignature(this.catalog)
-      this.catalog = sharedCatalog
-      return {
-        stale: false,
-        changed: prevSig !== catalogSignature(sharedCatalog),
-      }
+  async loadCachedModels(): Promise<{ readonly stale: boolean }> {
+    if (!this.cache.models) {
+      try {
+        const raw = await Effect.runPromise(this.ctx.storage.get(this.catalogKey)) as { models?: unknown } | undefined
+        if (isValidCatalog(raw?.models)) this.cache.models ??= normalizeCatalog(raw.models)
+      } catch {}
     }
-
-    try {
-      const raw = (await Effect.runPromise(
-        this.ctx.storage.get(MODEL_CATALOG_STORAGE_KEY),
-      )) as { readonly updatedAt?: unknown; readonly models?: unknown } | undefined
-      if (raw && typeof raw === "object" && isValidCatalog(raw.models)) {
-        const normalized = normalizeCatalog(raw.models)
-        const prevSig = catalogSignature(this.catalog)
-        sharedCatalog = normalized
-        this.catalog = normalized
-        return {
-          stale: false,
-          changed: prevSig !== catalogSignature(normalized),
-        }
-      }
-    } catch {}
-
-    return { stale: true, changed: false }
+    if (!this.cache.models) return { stale: true }
+    this.catalog = this.cache.models
+    return { stale: false }
   }
 
-  private async persistCatalog(
-    models: readonly AcpDiscoveredModel[],
-    updatedAt: number,
-  ): Promise<void> {
-    try {
-      await Effect.runPromise(
-        this.ctx.storage.set(MODEL_CATALOG_STORAGE_KEY, {
-          version: 1,
-          updatedAt,
-          models: models as unknown as any,
-        }),
-      )
-    } catch {}
+  private persistCatalog(models: readonly AcpDiscoveredModel[]): Promise<void> {
+    this.cache.models = models
+    // Discovery and usage notifications can arrive during a previous write.
+    const write = async () => {
+      try {
+        await Effect.runPromise(this.ctx.storage.set(this.catalogKey, {
+          version: 2, updatedAt: Date.now(), models: models as any,
+        }))
+      } catch {}
+    }
+    return this.cache.writing = this.cache.writing ? this.cache.writing.then(write) : write()
+  }
+
+  private mergeCatalog(discovered: readonly AcpDiscoveredModel[]): readonly AcpDiscoveredModel[] {
+    const prior = new Map((this.cache.models ?? this.catalog).map(m => [m.id, m]))
+    const models = normalizeCatalog(discovered).map(m => {
+      const previous = prior.get(m.id)
+      prior.delete(m.id)
+      if (!previous) return m
+      const next = previous.contextWindow ? { ...m, contextWindow: previous.contextWindow } : m
+      // A config-only peer advertises levels for just one model. Absence
+      // elsewhere is not a revocation of previously verified choices.
+      if (previous.variants.length && m.variants.every(v => v.acpModelId === m.id && v.id === v.thoughtLevel)) {
+        const retained = { ...next, variants: previous.variants, defaultAcpModelId: previous.defaultAcpModelId }
+        return m.variants.length ? withEfforts(retained, m.variants.map(v => v.id)) : retained
+      }
+      return next
+    })
+    for (const m of prior.values()) models.push({ ...m, hidden: true })
+    return models
+  }
+
+  private publishEfforts(
+    config: AcpSessionConfig,
+    before: AcpSessionConfig["advertisedEfforts"],
+    live?: readonly AcpDiscoveredModel[],
+  ): void {
+    const observed = config.advertisedEfforts
+    if (observed && observed !== before) {
+      const catalog = live ?? this.cache.models ?? this.catalog
+      this.publishCatalog(catalog.map(m => m.id === observed.model ? withEfforts(m, observed.levels) : m))
+    } else if (live) {
+      this.publishCatalog(live)
+    }
+  }
+
+  private publishCatalog(models: readonly AcpDiscoveredModel[]): void {
+    if (this.disposed || catalogSignature(models) === catalogSignature(this.catalog)) return
+    this.catalog = models
+    void this.persistCatalog(models)
+    this.onCatalogChanged?.()
   }
 
   async refreshModels(options?: {
     readonly force?: boolean
-  }): Promise<{ readonly models: readonly AcpDiscoveredModel[]; readonly changed: boolean }> {
-    if (
-      !options?.force &&
-      sharedCatalog &&
-      sharedCatalog.length > 0
-    ) {
-      const changed = catalogSignature(this.catalog) !== catalogSignature(sharedCatalog)
-      this.catalog = sharedCatalog
-      return { models: this.catalog, changed }
+  }): Promise<{ readonly models: readonly AcpDiscoveredModel[]; readonly changed: boolean; readonly refreshed: boolean }> {
+    if (!options?.force && this.cache.models) {
+      const changed = catalogSignature(this.catalog) !== catalogSignature(this.cache.models)
+      this.catalog = this.cache.models
+      return { models: this.catalog, changed, refreshed: false }
     }
 
-    if (!sharedDiscoveryPromise) {
-      sharedDiscoveryPromise = (async () => {
+    if (!this.cache.discovery) {
+      this.cache.discovery = (async () => {
         const discovered = await this.discoverModelsFn(this.defaultCwd)
-        const normalized = normalizeCatalog(discovered)
-        if (normalized.length > 0) {
-          const updatedAt = Date.now()
-          sharedCatalog = normalized
-          await this.persistCatalog(normalized, updatedAt)
-        }
-        return normalized
+        if (!isValidCatalog(discovered)) return []
+        await this.persistCatalog(this.mergeCatalog(discovered))
+        return this.cache.models!
       })().finally(() => {
-        sharedDiscoveryPromise = undefined
+        this.cache.discovery = undefined
       })
     }
 
-    const normalized = await sharedDiscoveryPromise
+    const normalized = await this.cache.discovery
     if (normalized.length === 0) {
-      return { models: this.catalog, changed: false }
+      return { models: this.catalog, changed: false, refreshed: false }
     }
 
     const prevSig = catalogSignature(this.catalog)
     this.catalog = normalized
     const changed = prevSig !== catalogSignature(normalized)
-    return { models: normalized, changed }
+    return { models: this.catalog, changed, refreshed: true }
   }
 
   async refreshModelsInBackground(): Promise<boolean> {
@@ -984,7 +1004,7 @@ export class SessionBridgeManager {
     return this.sessions.has(sessionID)
   }
 
-  private desiredProfile(s: BridgeSession): string | undefined {
+  private desiredProfile(s: BridgeSession): string {
     if (s.contextSnapshot?.systemText && typeof process.getuid !== "function") {
       throw new AcpPreflightError("Generated harness personas require POSIX user IDs. Your prompt was not sent.")
     }
@@ -995,7 +1015,7 @@ export class SessionBridgeManager {
     }
   }
 
-  private launchIdentity(s: BridgeSession): string | undefined {
+  private launchIdentity(s: BridgeSession): string {
     // Domain-separated from the legacy rendered-persona profile. Includes
     // the verified template version and digest even for an empty persona.
     return digest(harnessProfileId(JSON.stringify(["agent", s.contextSnapshot?.agent ?? ""])))
@@ -1010,7 +1030,7 @@ export class SessionBridgeManager {
       dir = (info as any)?.location?.directory ?? (info as any)?.directory
     } catch {}
     if (!nonBlank(dir)) throw new AcpPreflightError("Could not verify the OpenCode project. Your prompt was not sent.")
-    return nonBlank(dir) ? dir : s.cwd
+    return dir
   }
 
   private commitHarnessContext(s: BridgeSession, delivery?: Delivery): void {
@@ -1038,8 +1058,9 @@ export class SessionBridgeManager {
     const s = this.sessions.get(sessionID)
     if (!s || !Number.isSafeInteger(seq) || seq < 0 || seq <= (s.hostToolSeq ?? -1)) return
     s.hostToolSeq = seq
+    if (type === "session.execution.succeeded") s.detachedStops = undefined
     const turn = this.liveTurn(s, true)
-    if (!turn?.harness || turn.controller || !turn.dispatchedCallIds.size) return
+    if (!turn || turn.controller || !turn.dispatchedCallIds.size) return
     const { called } = turn.harness
     if (type === "session.tool.called") {
       if (callId && turn.dispatchedCallIds.has(callId)) called.set(callId, seq)
@@ -1049,52 +1070,6 @@ export class SessionBridgeManager {
     // dispatched ID in this detached batch must have entered host execution.
     if (![...called].some(([id, at]) => at < seq && turn.dispatchedCallIds.has(id))) return
     void this.yieldActiveTurn(sessionID, "OpenCode finished without returning a tool result.", "host_execution_finished")
-  }
-
-  async handleSteer(sessionID: string): Promise<void> {
-    await this.yieldActiveTurn(sessionID, "Steered by new prompt", "steered")
-  }
-
-  handleAcceptedSteer(sessionID: string): void {
-    const s = this.sessions.get(sessionID)
-    if (!s || this.disposed) return
-    s.stopSetup?.(new SetupSupersededError(true))
-    // A dispatched tool owns the next host boundary. It must receive the
-    // actual result, not a synthetic cancellation at inbox admission.
-    const turn = s.activeTurn
-    if (!turn?.controller) return
-    if (turn.writingSteers) {
-      turn.yieldAfterWrites = true
-      return
-    }
-    // Never split a relay call/result or carry a pending tool step
-    // into another host step. A plain text/reasoning reader can safely yield
-    // while its RPC keeps running until the verified context arrives.
-    if (turn.promptSettled) {
-      this.clearTurnWaits(turn, "Turn ended before OpenCode tool dispatch.")
-      this.finishYieldedStep(s, turn, "steered")
-      s.activeTurn = undefined
-      this.notifyChanged(sessionID)
-      return
-    }
-    if (this.liveTurn(s) !== turn) return this.rejectLostRelay(s, turn)
-    if (!turn.primary || turn.pendingMcpCalls.size) {
-      void this.handleSteer(sessionID)
-      return
-    }
-    this.finishYieldedStep(s, turn, "steered", true)
-    turn.visible = false
-    const markOutputLoss = this.steering.parkOutput(sessionID)
-    const timeout = setTimeout(() => {
-      if (s.activeTurn !== turn || turn.awaitingSteer !== timeout) return
-      // Only output since the yield counts, before cleanup adds any local status.
-      if (turn.visible) markOutputLoss()
-      if (turn.promptSettled) this.finalizeTurnStop(s, turn)
-      else void this.handleSteer(sessionID)
-      turn.bufferedParts.length = 0
-    }, SETTLING_PROMPT_TIMEOUT_MS)
-    timeout.unref?.()
-    turn.awaitingSteer = timeout
   }
 
   private getOrCreateSession(sessionID: string): BridgeSession {
@@ -1141,27 +1116,6 @@ export class SessionBridgeManager {
     }
   }
 
-  /** Warm only named sessions. Harness launches require their actual persona and catalog. */
-  async warmSession(sessionID?: string): Promise<SessionPublicState> {
-    if (this.disposed || !sessionID) return this.getState(sessionID ?? "")
-    const owner = this.sessions.get(sessionID)
-    if (owner?.resetLock) return this.getState(sessionID)
-    if (!owner?.contextSnapshot) return this.getState(sessionID)
-    const s = owner
-    if (!s.proc && !s.startLock && !s.settlingPrompt) {
-      // A real turn joins via startLock or reuses the install. Never retry
-      // behind a reset. Preserve a failed resume's old stored id until a
-      // real turn can deliver the handoff.
-      void this.ensureAcpSession(s, { retryOnStale: false })
-        .then(({ proc }) => {
-          proc.finishStartup?.()
-          return this.trackWarmedIdle(sessionID)
-        })
-        .catch(() => {})
-    }
-    return this.getState(sessionID)
-  }
-
   private createBridgeProc(session: BridgeSession, startupBudget: AcpStartupBudget, harnessContext?: string): AcpProcess {
     const owner = (sid?: string): BridgeSession | undefined => {
       // isClosed can precede the final stdout updates; onExit retires ownership.
@@ -1174,7 +1128,6 @@ export class SessionBridgeManager {
       cwd: session.cwd,
       startupBudget,
       harness: true, harnessContext,
-      dangerouslySkipPermissions: false,
       onUpdate: (sid, update) => {
         const pending = session.setupUpdates
         if (pending && session.startProc === proc && isConfigUpdate(update)) {
@@ -1202,7 +1155,7 @@ export class SessionBridgeManager {
         const s = owner(params?.sessionId)
         return s ? this.handleElicitation(s, params) : Promise.resolve({ action: "decline" as const })
       },
-      onExit: (_code, _signal, _tail) => {
+      onExit: () => {
         this.activeProcs.delete(proc)
         if (session.proc !== proc) return
         // A final reply may already have resolved the prompt in this same tick.
@@ -1233,16 +1186,26 @@ export class SessionBridgeManager {
 
   // Same idle interval as ClaudeSessions.IDLE_MS. Only retire the child,
   // never an active reader, a pending setup or its persisted conversation.
+  private isIdle(s: BridgeSession): boolean {
+    return !s.activeTurn && !s.stopSetup && !s.foregroundCount && !s.startLock && !s.resetLock &&
+      !s.settlingPrompt && !s.settlingOwner && !s.pendingModelChange
+  }
+
+  private maybeTrackIdle(sessionID: string): void {
+    const s = this.sessions.get(sessionID)
+    if (s?.proc && this.isIdle(s)) this.trackWarmedIdle(sessionID)
+  }
+
   private trackWarmedIdle(sessionID: string): void {
     const s = this.sessions.get(sessionID)
     const proc = s?.proc
-    if (!s || !proc || this.disposed || proc.isClosed || s.activeTurn || s.startLock || s.stopSetup) return
+    if (!s || !proc || this.disposed || proc.isClosed) return
     this.untrackWarmedIdle(sessionID)
     const timer = setTimeout(() => {
       if (this.idleTimers.get(sessionID) !== timer) return
       this.idleTimers.delete(sessionID)
-      if (this.sessions.get(sessionID) !== s || s.proc !== proc || s.activeTurn || s.stopSetup ||
-          s.foregroundCount || s.settlingOwner || s.startLock || s.resetLock || s.pendingModelChange) return
+      if (this.sessions.get(sessionID) !== s || s.proc !== proc || this.disposed) return
+      if (!this.isIdle(s)) return this.trackWarmedIdle(sessionID)
       s.relayOwner = undefined
       s.proc = undefined
       this.disposeRetired(proc)
@@ -1273,69 +1236,10 @@ export class SessionBridgeManager {
       waitMs: phase === "waiting" && dispatch !== undefined ? elapsed(dispatch) : null,
       firstUpdateMs: s?.firstUpdateMs ?? null,
       ...(s?.proc && !s.proc.isClosed && s.acpSessionId ? s.occupancy : undefined),
-      modelCount: this.catalog.length,
+      modelCount: this.catalog.filter((m) => !m.hidden).length,
       relayedToolCount: s?.contextSnapshot?.mcpDescriptors.length ?? 0,
       lastError: s?.lastError ?? null,
     }
-  }
-
-  async setMode(sessionID: string, mode: AcpMode): Promise<SessionPublicState> {
-    const s = this.getOrCreateSession(sessionID)
-    const { proc, acpSessionId, config, startGeneration } = s
-    if (!proc || proc.isClosed || !acpSessionId || !config) {
-      // Offline preference: setup must still confirm it before dispatch.
-      s.mode = mode
-      s.reportedMode = undefined
-      s.modeChangeFailed = undefined
-    } else {
-      const request: NonNullable<BridgeSession["modeRequest"]> = {}
-      s.modeRequest = request
-      const owns = () => !this.disposed && !s.resetLock && s.startGeneration === startGeneration &&
-        s.proc === proc && s.config === config && s.modeRequest === request &&
-        !proc.isClosed && this.activeProcs.has(proc)
-      const check = () => {
-        if (!owns()) throw new StaleAcpStartError()
-        this.requireOpen(proc)
-      }
-      const previous = s.pendingModelChange ?? s.startLock
-      const change = (async () => {
-        await previous
-        check()
-        s.lastModeApplied = undefined
-        s.lastModelId = undefined
-        request.observing = true
-        const applied = await config.applyMode(proc, acpSessionId, mode, check)
-        check()
-        confirmMode(s, config, mode, applied)
-        s.lastModeApplied = applied
-        s.mode = applied
-        clearModeFailure(s)
-      })()
-      const barrier = change.catch(() => {})
-      s.pendingModelChange = barrier
-      try {
-        await change
-      } catch (err) {
-        if (owns() && !(err instanceof AcpTransportClosedError || err instanceof StaleAcpStartError ||
-            err instanceof PluginDisposedError)) {
-          const observed = verifiedMode(config, request.observed)
-          if (observed === mode && genericModeFailure(err)) {
-            // Reconcile the notification, not the rejected RPC. Never retry it.
-            s.mode = s.lastModeApplied = observed
-            clearModeFailure(s)
-          } else {
-            if (observed) s.reportedMode = observed
-            s.modeChangeFailed = mode
-            s.lastError = MODE_FAILED
-          }
-        }
-      } finally {
-        if (s.pendingModelChange === barrier) s.pendingModelChange = undefined
-        if (s.modeRequest === request) s.modeRequest = undefined
-      }
-    }
-    this.notifyChanged(sessionID)
-    return this.getState(sessionID)
   }
 
   /** Public changes must never interrupt a prompt, including a detached tool roundtrip. */
@@ -1374,13 +1278,15 @@ export class SessionBridgeManager {
   }
 
   async resetSession(sessionID: string): Promise<SessionPublicState> {
-    return this.resetBinding(sessionID, false)
+    return this.resetBinding(sessionID)
   }
 
-  private async resetBinding(sessionID: string, keepStored: boolean): Promise<SessionPublicState> {
+  private async resetBinding(sessionID: string): Promise<SessionPublicState> {
     this.steering.reset(sessionID)
     const s = this.sessions.get(sessionID)
-    if (s) {
+    if (!s) {
+      await this.runStorageRemove(sessionID)
+    } else {
       const verify = s.verifyReset
       // Publish a completion barrier BEFORE doing anything async: joiners in
       // ensureAcpSession (and its stale-start retry) await this lock, so a
@@ -1393,8 +1299,8 @@ export class SessionBridgeManager {
       const prevReset = s.resetLock
       s.resetLock = resetGate
       s.relayOwner = undefined
-      // A torn-down session is idle-warmed no longer; drop it so stale
-      // entries can't inflate the cap or get evicted later.
+      this.handleSessionRenamed(sessionID)
+      s.questionAnswers = undefined
       this.untrackWarmedIdle(sessionID)
       try {
         // An explicit reset can be the first action after a worker restart.
@@ -1409,10 +1315,7 @@ export class SessionBridgeManager {
         }
         // Invalidate any in-flight ensureAcpSession start, then wait for it to
         // settle so it cannot install a stale proc after we clean up.
-        // Note: a foreground turn already awaiting ensureAcpSession transparently
-        // retries after this reset and installs with the current mode (seamless
-        // handoff) — that post-reset install is by design. Background
-        // warms never retry, so a user reset during a pure warm stays torn down.
+        // A foreground request may retry once after this barrier clears.
         s.startGeneration++
         const inFlight = s.startLock
         if (inFlight) {
@@ -1421,7 +1324,6 @@ export class SessionBridgeManager {
           } catch {}
         }
         await this.handleInterrupt(sessionID, "Session reset by user")
-        s.pendingSteerFailure = undefined
         s.detachedStops = undefined
         s.pendingModelChange = undefined
         // Only explicit idle reset can reach this point with a cancelled
@@ -1452,7 +1354,6 @@ export class SessionBridgeManager {
         s.profile = undefined
         s.guidance = undefined
         s.sync = undefined
-        s.launchBody = undefined
         s.pristine = undefined
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
@@ -1473,7 +1374,7 @@ export class SessionBridgeManager {
         s.occupancy = undefined
         s.firstUpdateMs = undefined
         this.untrackWarmedIdle(sessionID)
-        if (!keepStored) await this.runStorageRemove(sessionID)
+        await this.runStorageRemove(sessionID)
         if (verify) {
           const remaining = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
           if (remaining != null) throw new Error("Stored ACP session was not cleared")
@@ -1489,7 +1390,7 @@ export class SessionBridgeManager {
 
   async deleteSession(sessionID: string): Promise<void> {
     this.steering.clear(sessionID)
-    // Unlike a mode reset, deletion must not let a foreground caller
+    // Unlike an explicit reset, deletion must not let a foreground caller
     // transparently restart after the barrier.
     const setup = this.sessions.get(sessionID)
     if (setup?.stopSetup) {
@@ -1536,7 +1437,7 @@ export class SessionBridgeManager {
           } catch {}
         }
         await this.handleInterrupt(sessionID, "Session reset for handoff")
-        s.pendingSteerFailure = undefined
+        this.handleSessionRenamed(sessionID)
         s.detachedStops = undefined
         // Serialize even closeSession behind a
         // superseded setup's outstanding model/config RPC.
@@ -1563,7 +1464,7 @@ export class SessionBridgeManager {
           const previous = s.proc
           s.proc = undefined
           s.relayOwner = undefined
-          // A closed, unprompted warm ID can still have handoff:true.
+          // A closed, unprompted ID can still have handoff:true.
           // Do not mistake that ID for a restart after atomic publication.
           s.forceFreshStart = "retired"
           await this.retireRelayChild(previous)
@@ -1599,42 +1500,27 @@ export class SessionBridgeManager {
     return this.getState(sessionID)
   }
 
-  private finishYieldedStep(s: BridgeSession, turn: ActiveTurn, raw: string, parked = false): void {
+  private finishYieldedStep(s: BridgeSession, turn: ActiveTurn, raw: string): void {
     this.closeOpenBlocks(turn)
-    // An empty stop (even with reasoning) triggers a synthetic retry before
-    // OpenCode promotes its inbox. Never invent assistant history.
-    const local = turn.primary && !turn.visible
-    if (local) this.emitStatus(turn, raw === "host_execution_finished"
-      ? "OpenCode finished without returning a tool result."
-      : STEER_STATUS)
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified: "stop", raw },
-      // A parked reader is only an intermediate step of the same live prompt.
-      usage: parked ? buildUsage() : primaryUsage(s, turn),
-      providerMetadata: { [ACP_PROVIDER_ID]: local ? { localStatus: true } : { acp: true } },
+      usage: primaryUsage(s, turn),
+      providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } },
     })
     const ctrl = this.detachController(turn)
     try { ctrl?.close() } catch {}
   }
 
-  /**
-   * Cleanly yield an active turn so a steered prompt or a superseding
-   * `doStream` replaces it promptly: close open blocks/tools, finish the
-   * stream with a stop `finish` (never an `error` chunk, which OpenCode would
-   * surface as a false `provider.unknown` model error), cancel the in-flight
-   * `agy` prompt, and keep a settling barrier so the next dispatch waits for
-   * the cancelled prompt to settle server-side. Idempotent: a no-op when the
-   * session has no active turn (including rapid duplicate steers).
-   */
+  /** Clean replacement or host completion, never an inbox notification. */
   private async yieldActiveTurn(sessionID: string, mcpReason: string, rawFinish: string): Promise<void> {
     const s = this.sessions.get(sessionID)
     if (!s?.activeTurn) return
     const turn = s.activeTurn
-    const detachedCallIds =
+    const detachedCallIds = rawFinish !== "host_execution_finished" &&
       !turn.controller && turn.dispatchedCallIds.size > 0 ? new Set(turn.dispatchedCallIds) : undefined
 
-    this.clearTurnWaits(turn, mcpReason, "halt")
+    this.clearTurnWaits(s, turn, mcpReason, "halt")
     if (turn.controller || detachedCallIds) {
       this.finishYieldedStep(s, turn, rawFinish)
       if (detachedCallIds) this.recordDetachedStop(s, detachedCallIds, turn.bufferedParts)
@@ -1644,9 +1530,7 @@ export class SessionBridgeManager {
       this.detachController(turn)
     }
 
-    // Relinquish the turn synchronously before awaiting cancellation so rapid
-    // duplicate steers are idempotent no-ops. Never overwrite an existing
-    // `settlingPrompt` barrier owned by the in-flight `proc.prompt(...)`.
+    // Relinquish ownership before cancellation can settle the old prompt.
     turn.cancelled = true
     s.activeTurn = undefined
     this.cancelTurn(s, turn)
@@ -1664,32 +1548,33 @@ export class SessionBridgeManager {
       if (reader.request !== undefined) this.steering.invalidate(sessionID, reader.request)
     } else if (reason !== "Session reset for handoff" && reason !== "Session reset by user") {
       this.steering.invalidate(sessionID)
-      if (s) s.pendingSteerFailure = undefined
       s?.stopSetup?.(new SetupSupersededError())
     }
     if (!s?.activeTurn) return
     const turn = s.activeTurn
-    this.clearTurnWaits(turn, reason)
+    this.clearTurnWaits(s, turn, reason)
 
     // Relinquish the turn before cancellation can settle the prompt or cause
     // an exit. The settlingPrompt barrier still protects the next dispatch.
-    this.finishControllerWithError(turn, new Error(reason))
+    if (turn.controller) this.finishControllerWithError(turn, new DOMException(reason, "AbortError"))
     turn.cancelled = true
     s.activeTurn = undefined
     this.cancelTurn(s, turn)
     this.notifyChanged(sessionID)
   }
 
-  private clearTurnWaits(turn: ActiveTurn, text: string, outcome: "halt" | "discard" = "discard"): void {
+  private clearTurnWaits(s: BridgeSession, turn: ActiveTurn, text: string, outcome: "halt" | "discard" = "discard"): void {
     turn.heldStep?.finish(outcome)
-    if (turn.awaitingSteer) clearTimeout(turn.awaitingSteer)
-    turn.awaitingSteer = undefined
     if (turn.flushTimer) {
       clearImmediate(turn.flushTimer)
       turn.flushTimer = undefined
     }
     this.rejectPendingMcp(turn, text)
     turn.dispatchedCallIds.clear()
+    turn.harness.called.clear()
+    turn.harness.observations.clear()
+    turn.harness.available = () => false
+    this.maybeTrackIdle(s.sessionID)
   }
 
   private rejectPendingMcp(turn: ActiveTurn, text: string): void {
@@ -1707,35 +1592,20 @@ export class SessionBridgeManager {
     turn.pendingMcpCalls.clear()
   }
 
-  private finishTurnCleanStop(
-    s: BridgeSession,
-    turn: ActiveTurn,
-    text: string,
-    rawFinish: string,
-    local = false,
-  ): void {
-    if (turn.awaitingSteer) s.pendingSteerFailure = text
+  private failTurn(s: BridgeSession, turn: ActiveTurn, error: APICallError): void {
+    if (s.activeTurn !== turn) return
+    s.lastError = error.message
     const detachedCallIds =
       !turn.controller && turn.dispatchedCallIds.size > 0 ? new Set(turn.dispatchedCallIds) : undefined
-    this.clearTurnWaits(turn, text)
+    this.clearTurnWaits(s, turn, error.message, "halt")
     this.closeOpenBlocks(turn)
-    this.emitStatus(turn, text, local)
-    this.emitPart(turn, {
-      type: "finish",
-      finishReason: { unified: "stop", raw: rawFinish },
-      usage: primaryUsage(s, turn),
-      providerMetadata: { [ACP_PROVIDER_ID]: local ? { localStatus: true } : { acp: true } },
-    })
-    if (detachedCallIds) {
-      this.recordDetachedStop(s, detachedCallIds, turn.bufferedParts, true)
-    }
-    const ctrl = this.detachController(turn)
-    try {
-      ctrl?.close()
-    } catch {}
-    if (s.activeTurn === turn) {
-      s.activeTurn = undefined
-    }
+    this.finishControllerWithError(turn, error)
+    if (detachedCallIds) this.recordDetachedStop(s, detachedCallIds, turn.bufferedParts)
+    turn.history = undefined
+    turn.bufferedParts.length = 0
+    s.activeTurn = undefined
+    this.maybeTrackIdle(s.sessionID)
+    this.notifyChanged(s.sessionID)
   }
 
   async disposeAll(): Promise<void> {
@@ -1747,16 +1617,19 @@ export class SessionBridgeManager {
     const snapshot = [...this.sessions.values()]
     for (const s of snapshot) {
       s.relayOwner = undefined
+      this.handleSessionRenamed(s.sessionID)
+      for (const resume of s.boundaryWaiters ?? []) resume()
+      s.questionAnswers = undefined
+      s.detachedStops = undefined
       s.stopSetup?.(new PluginDisposedError())
       s.settlingOwner?.release()
       if (s.activeTurn) {
-        this.finishTurnCleanStop(
-          s,
-          s.activeTurn,
-          "Plugin reloaded (e.g. file saved during development) — agy sessions were torn down. Send a new message to continue; history restores via text handoff.",
-          "plugin_unloaded",
-          true,
-        )
+        const turn = s.activeTurn
+        this.clearTurnWaits(s, turn, "Plugin unloaded.")
+        if (turn.controller) this.finishYieldedStep(s, turn, "plugin_unloaded")
+        turn.bufferedParts.length = 0
+        turn.history = undefined
+        s.activeTurn = undefined
       }
     }
     const procs = new Set(this.activeProcs)
@@ -1788,7 +1661,25 @@ export class SessionBridgeManager {
     } catch {}
   }
 
+  private waitForBoundary(s: BridgeSession, signal?: AbortSignal): Promise<void> {
+    return new Promise(resolve => {
+      const waiters = s.boundaryWaiters ??= new Set()
+      const resume = () => {
+        signal?.removeEventListener("abort", resume)
+        waiters.delete(resume)
+        if (!waiters.size) s.boundaryWaiters = undefined
+        resolve()
+      }
+      waiters.add(resume)
+      signal?.addEventListener("abort", resume, { once: true })
+    })
+  }
+
   private notifyChanged(sessionID: string): void {
+    const s = this.sessions.get(sessionID)
+    if (s?.boundaryWaiters && !s.stopSetup && !s.activeTurn?.controller) {
+      for (const resume of s.boundaryWaiters) resume()
+    }
     try {
       this.onStateChanged?.(sessionID)
     } catch {}
@@ -1819,13 +1710,13 @@ export class SessionBridgeManager {
             typeof val.project !== "string" || !/^[a-f0-9]{64}$/.test(val.project)) throw invalid
         let guidance: GuidanceReceipt | undefined
         if ("guidance" in val) {
-          const g = val.guidance as Partial<GuidanceReceipt> | null
+          // Validate legacy fingerprints on read without carrying them into new receipts.
+          const g = val.guidance as (Partial<GuidanceReceipt> & { through?: unknown; pendingCatalog?: unknown }) | null
           const hash = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v)
           if (!profile || !g || !hash(g.agent) || !hash(g.baseline) ||
               (g.through !== undefined && !hash(g.through)) ||
               (g.pendingCatalog !== undefined && !hash(g.pendingCatalog))) throw invalid
-          guidance = { agent: g.agent, baseline: g.baseline, ...(g.through && { through: g.through }),
-            ...(g.pendingCatalog && { pendingCatalog: g.pendingCatalog }) }
+          guidance = { agent: g.agent, baseline: g.baseline }
           if (g.partial !== undefined) {
             const part = g.partial
             if (!part || !["baseline", "notice", "catalog"].includes(part.kind) || !hash(part.key) ||
@@ -1903,7 +1794,8 @@ export class SessionBridgeManager {
   /** A closed transport is not a rejected model option or an invalid stored session. */
   private requireOpen(proc: AcpProcess, err?: unknown): void {
     if (this.disposed) throw new PluginDisposedError()
-    if (err instanceof AcpTransportClosedError) throw err
+    if (err instanceof AcpTransportClosedError || err instanceof AcpProtocolError || err instanceof AgyNotFoundError ||
+        classifyRequestError(err) || (err as any)?.acpTimeout || (err as NodeJS.ErrnoException)?.code === "ENOENT") throw err
     if (proc.isClosed) throw new AcpTransportClosedError("process_exit")
   }
 
@@ -1912,6 +1804,7 @@ export class SessionBridgeManager {
       s.setupUpdates = undefined
       s.startProc = undefined
       s.startLock = undefined
+      this.maybeTrackIdle(s.sessionID)
     })
     return s.startLock
   }
@@ -1950,8 +1843,8 @@ export class SessionBridgeManager {
         }
         continue
       }
-      // A live session owns its original persona. Only project and selected
-      // agent are launch-scoped; mutable guidance travels with the prompt.
+      // Safe boundary: the selected agent and its entire rendered role are
+      // launch-scoped. Parked tool steps never reach process setup.
       const current = s.proc
       const moved = current && await this.sessionDirectory(s) !== s.cwd
       if (this.disposed) throw new PluginDisposedError()
@@ -1966,18 +1859,16 @@ export class SessionBridgeManager {
         await s.pendingModelChange
         continue
       }
-      if (s.proc && (moved || s.guidance?.agent !== this.launchIdentity(s) || rebind)) {
+      if (s.proc && (moved || s.guidance?.agent !== this.launchIdentity(s) ||
+          s.profile !== this.desiredProfile(s) || rebind)) {
         const previous = s.proc
         s.relayOwner = undefined
         s.proc = undefined
         s.cancelledResumeId = s.acpSessionId ?? s.cancelledResumeId
         s.acpSessionId = undefined
         s.pendingModelChange = undefined
-        if (rebind) {
-          await this.trackStart(s, this.retireRelayChild(previous))
-          continue
-        }
-        this.disposeRetired(previous)
+        await this.trackStart(s, this.retireRelayChild(previous))
+        continue
       }
       // A closed child may still owe us onExit. Unlink it before publishing
       // a replacement start; retain the conversation id for session/resume.
@@ -2003,11 +1894,8 @@ export class SessionBridgeManager {
     const startGeneration = s.startGeneration
     const profile = this.desiredProfile(s)
     const identity = this.launchIdentity(s)
-    const requested = s.contextSnapshot?.systemText ?? ""
-    const launchText = requested
-    let context = identity && s.guidance?.agent === identity && (s.proc || !s.forceFreshStart)
-      ? s.launchBody ?? launchText : launchText
-    // Only an empty, never dispatched warm session can reach refreshId.
+    const context = s.contextSnapshot?.systemText ?? ""
+    // A startup that failed pre-dispatch can have an unprompted binding.
     let installed = s.proc
     const refreshId = installed && s.acpSessionId
     s.startProc = installed
@@ -2021,7 +1909,7 @@ export class SessionBridgeManager {
       }
       if (installed && s.proc !== installed) throw new AcpTransportClosedError("process_exit")
       if (s.startProc) this.requireOpen(s.startProc, err)
-      if (profile && (identity !== this.launchIdentity(s) || requested !== (s.contextSnapshot?.systemText ?? ""))) {
+      if (identity !== this.launchIdentity(s) || context !== (s.contextSnapshot?.systemText ?? "")) {
         throw new AcpPreflightError("The OpenCode agent changed. Your prompt was not sent.")
       }
     }
@@ -2039,8 +1927,6 @@ export class SessionBridgeManager {
         checkStart()
         if (dir !== s.cwd) {
           if (installed) throw new AcpPreflightError(PROJECT_CHANGED)
-          context = launchText
-          s.launchBody = undefined
           // Re-read the last durable project binding, including on retry
           // after a failed replacement in a different directory.
           s.acpSessionId = undefined
@@ -2055,7 +1941,8 @@ export class SessionBridgeManager {
           try {
             proc = this.createBridgeProc(s, startupBudget, context)
           } catch (err) {
-            if (err instanceof AgyNotFoundError || err instanceof AcpProtocolError) throw err
+            if (err instanceof AgyNotFoundError || err instanceof AcpProtocolError || classifyRequestError(err) ||
+                (err as NodeJS.ErrnoException)?.code === "ENOENT" || (err as any)?.acpTimeout) throw err
             throw new AcpPreflightError("Could not verify or launch the OpenCode harness. Your prompt was not sent.")
           }
           s.startProc = proc
@@ -2094,18 +1981,17 @@ export class SessionBridgeManager {
         const previous: StoredBinding | undefined = refreshId && !s.deferredSessionId ? undefined :
           retained ? { id: retained, profile: s.profile, guidance: s.guidance, handoff: !!s.pendingFreshHandoff, sync: s.sync } :
             await this.runStorageGet(s.sessionID)
-        // A+B stored only a persona hash. Require that exact match once
-        // before upgrading to the stable template + selected agent identity.
-        const compatible = previous?.guidance
-          ? !previous.guidance.partial && previous.guidance.agent === identity && previous.profile?.split(":")[0] === HARNESS_PROFILE_ID
-          : previous?.profile === profile
+        // Pre-upgrade records may have only a profile. Never resume across
+        // a changed role or an incomplete legacy guidance delivery.
+        const compatible = previous?.profile === profile && (!previous.guidance ||
+          (!previous.guidance.partial && previous.guidance.agent === identity && previous.guidance.baseline === digest(context)))
         const sameLaunch = compatible && (!previous?.project || previous.project === digest(dir))
         const frame = opts?.frame
         const plan = frame && previous?.sync && decision(frame, previous.sync)
-        // Pre-sync bindings can resume in place once, except across a
-        // checkpoint: no old binding proves it saw a host replacement.
+        // Without a recorded prefix, an existing transcript cannot be
+        // assumed to belong to this native conversation.
         const changed = plan?.kind === "changed" ||
-          (!previous?.sync && frame && (opts?.foreign || frame.past.some(g => g.checkpoint)))
+          (!previous?.sync && frame && (opts?.foreign || frame.past.length > 0))
         const storedId = previous && sameLaunch && !changed &&
           (!s.forceFreshStart || (s.forceFreshStart === true && !installed && previous.handoff)) && proc.supportsResume !== false
           ? previous.id : undefined
@@ -2157,7 +2043,7 @@ export class SessionBridgeManager {
             if (opts?.signal?.aborted) throw new StaleAcpStartError()
             checkStart(err)
             if ((err as any)?.acpCode === -32602) throw new AcpPreflightError("agy rejected session/fork parameters while registering the OpenCode MCP catalog (ACP -32602).")
-            if ((err as any)?.acpTimeout || (err as any)?.acpCode === -32000 || err instanceof AcpPreflightError) throw err
+            if (!mayFallBackToNewSession(err, true)) throw err
           }
           if (!forked) s.setupUpdates = { generation: startGeneration, latest: new Map() }
         }
@@ -2211,8 +2097,7 @@ export class SessionBridgeManager {
           }
         }
 
-        // Mode flipped (or session reset) while this start was in flight:
-        // let the catch block dispose the stale proc without installing it.
+        // A reset during the RPC must prevent installation.
         checkStart()
         if (freshSession && !nonBlank(res?.sessionId)) {
           throw new AcpPreflightError("Antigravity ACP returned an invalid session ID. Your prompt was not sent.")
@@ -2241,10 +2126,8 @@ export class SessionBridgeManager {
         installed = proc
         s.occupancy = undefined
         s.sync = forked ?? (resumedSessionId ? previous?.sync : undefined)
-        s.profile = resumedSessionId ? previous?.profile : profile && harnessProfileId(context)
-        s.launchBody = identity ? context : undefined
-        s.guidance = identity ? (resumedSessionId && previous?.guidance
-          ? previous.guidance : { agent: identity, baseline: digest(context) }) : undefined
+        s.profile = profile
+        s.guidance = { agent: identity, baseline: digest(context) }
         s.pristine = freshSession
         s.acpSessionId = sessionId
         s.cancelledResumeId = undefined
@@ -2253,34 +2136,27 @@ export class SessionBridgeManager {
         s.lastModelId = undefined
         s.lastModeApplied = undefined
         if (s.lastError !== MODE_FAILED) s.lastError = null
-        // Warms don't yet know the transcript. A brand-new foreground
-        // conversation with no history has no handoff to commit or retry.
+        // A brand-new conversation with no history has no handoff to commit.
         s.pendingFreshHandoff = (freshSession ? !!previous || opts?.hasHistory !== false : previous?.handoff) || undefined
-        s.deferredSessionId = (freshSession || forked) && (previous || frame?.past.length || context !== requested) ? s.acpSessionId : undefined
+        s.deferredSessionId = (freshSession || forked) && (previous || frame?.past.length) ? s.acpSessionId : undefined
         s.forceFreshStart = undefined
-        // Replacements wait for a configured foreground request. Brand-new
-        // warms persist now for LRU eviction.
+        // Replacements wait for a configured foreground request.
         if (!s.deferredSessionId) {
           await this.runStorageSet(s, s.acpSessionId, { handoff: !!s.pendingFreshHandoff, cleanup: previous?.legacyMarker })
           checkStart()
         }
 
-        if (hasLiveModelCatalog(res)) {
-          const live = normalizeCatalog(buildModelCatalog(res))
-          if (live.length > 0 && catalogSignature(live) !== catalogSignature(this.catalog)) {
-            const updatedAt = Date.now()
-            this.catalog = live
-            sharedCatalog = live
-            void this.persistCatalog(live, updatedAt)
-            if (!this.disposed) {
-              this.onCatalogChanged?.()
-            }
-          }
-        }
+        // Keep explicit combined IDs from setup, but take config-only levels
+        // from the accepted snapshot after replay, not the raw setup reply.
+        const live = hasLiveModelCatalog(res) ? buildModelCatalog(res).map(m => ({
+          ...m, variants: m.variants.filter(v => v.acpModelId !== m.id),
+        })) : []
+        this.publishEfforts(config, undefined, isValidCatalog(live) ? this.mergeCatalog(live) : undefined)
 
         checkStart()
         {
-          const requested = s.modeChangeFailed ?? s.mode
+          const requested = "auto"
+          const before = config.advertisedEfforts
           let applied: AcpMode
           try {
             applied = await s.config.applyMode(proc, s.acpSessionId, requested, checkStart)
@@ -2290,11 +2166,10 @@ export class SessionBridgeManager {
           }
           checkStart()
           confirmMode(s, s.config, requested, applied)
+          this.publishEfforts(config, before)
           s.lastModeApplied = applied
-          if ((s.modeChangeFailed ?? s.mode) === requested) {
-            s.mode = applied
-            clearModeFailure(s)
-          }
+          s.mode = applied
+          clearModeFailure(s)
         }
       } catch (err) {
         if (s.relayOwner === relayOwner) s.relayOwner = undefined
@@ -2303,7 +2178,8 @@ export class SessionBridgeManager {
           // A reset must not turn an uncertain refresh into a retryable cold
           // start for either the owner or a waiter on this same startLock.
           if (this.disposed) err = new PluginDisposedError()
-          else if (!(err instanceof PluginDisposedError || err instanceof AcpTransportClosedError || err instanceof AcpPreflightError)) {
+          else if (!(err instanceof PluginDisposedError || err instanceof AcpTransportClosedError || err instanceof AcpPreflightError ||
+            err instanceof AcpProtocolError || classifyRequestError(err))) {
             err = proc.isClosed || (installed && s.proc !== proc)
               ? new AcpTransportClosedError("process_exit")
               : new AcpRefreshFailedError()
@@ -2323,11 +2199,7 @@ export class SessionBridgeManager {
     try {
       await this.trackStart(s, startPromise)
     } catch (err) {
-      // Our own start was superseded mid-flight (mode flip / reset): the stale
-      // proc was already disposed without being installed. Foreground turns
-      // retry once with the current mode (each retry needs a fresh
-      // invalidation, so no loop); background warms stay quiet so a reset
-      // really tears down instead of eagerly reinstalling behind it.
+      // Each retry requires a fresh generation change and a surviving owner.
       if (err instanceof StaleAcpStartError && !this.disposed) {
         if (opts?.retryOnStale === false || superseded()) throw err
         return this.ensureAcpSession(s, opts)
@@ -2353,11 +2225,10 @@ export class SessionBridgeManager {
   private beginPrompt(s: BridgeSession, turn: ActiveTurn): PromptOwner {
     let resolve!: () => void
     const barrier = new Promise<void>((done) => { resolve = done })
-    const { proc, acpSessionId, modelID, generation } = turn
+    const { proc, acpSessionId, generation } = turn
     const owner: PromptOwner = {
-      turn, proc, acpSessionId, modelID, generation, pending: 0, dispatched: 0, winningDispatch: 0,
-      pendingReplies: new Set(),
-      harnessStep: turn.harness ? {} : undefined,
+      turn, proc, acpSessionId, generation, pending: 0, dispatched: 0,
+      harnessStep: {},
       release() {
         if (owner.cancelTimer) clearTimeout(owner.cancelTimer)
         if (s.settlingPrompt === barrier) {
@@ -2398,6 +2269,8 @@ export class SessionBridgeManager {
   }
 
   private cancelTurn(s: BridgeSession, turn: ActiveTurn): void {
+    turn.bufferedParts.length = 0
+    turn.history = undefined
     const { proc, acpSessionId } = turn
     if (s.proc !== proc || s.acpSessionId !== acpSessionId ||
         (s.settlingOwner && s.settlingOwner.turn !== turn)) return
@@ -2409,10 +2282,11 @@ export class SessionBridgeManager {
       if (proc.isClosed) return done()
       void Promise.resolve(proc.cancel(acpSessionId)).then(done, done)
     } catch { done() }
+    finally { this.maybeTrackIdle(s.sessionID) }
   }
 
   private retireProc(s: BridgeSession, proc: AcpProcess, failure?: {
-    acpSessionId: string; notice: string; protocol?: boolean
+    acpSessionId: string; notice: string
   }): void {
     this.activeProcs.delete(proc)
     if (this.disposed || this.intentionallyDisposed.has(proc) || s.proc !== proc) return
@@ -2421,7 +2295,7 @@ export class SessionBridgeManager {
     s.lastError = notice
     s.relayOwner = undefined
     s.proc = undefined
-    // Local timeout and protocol failure retire the transport, not the native session.
+    // Protocol failure retires the transport, not the native session.
     s.acpSessionId = failure?.acpSessionId
     s.acpToolsSignature = undefined
     s.lastModelId = undefined
@@ -2432,29 +2306,18 @@ export class SessionBridgeManager {
     s.settlingOwner = undefined
     s.deferredSessionId = undefined
     if (failure) {
-      // Relinquish ownership before either call can cause an exit. Neither
-      // cancellation nor the old prompt may block an explicit session/resume.
+      // Relinquish ownership before terminating the malformed transport.
       this.intentionallyDisposed.add(proc)
-      if (!failure.protocol) {
-        try { void Promise.resolve(proc.notifyCancel(failure.acpSessionId)).catch(() => {}) } catch {}
-      }
       try { void Promise.resolve(proc.killImmediate()).catch(() => {}) } catch {}
     } else {
       s.stopSetup?.(new AcpTransportClosedError("process_exit"), proc)
     }
     const turn = s.activeTurn
     if (turn) {
-      if (turn.promptSettled && !turn.promptError) {
-        // A tool-calls finish closed the last controller. Keep only the output
-        // for its matching continuation, not the turn or pending MCP requests.
-        if (!turn.controller && turn.dispatchedCallIds.size) {
-          this.recordDetachedStop(s, new Set(turn.dispatchedCallIds), turn.bufferedParts)
-        }
+      if (turn.promptSettled && !turn.promptError && !failure) {
         return this.finalizeTurnStop(s, turn)
       }
-      // finishTurnCleanStop records any detached terminal record itself.
-      const reason = failure?.protocol ? "acp_protocol_error" : failure ? "acp_prompt_timeout" : "acp_transport_lost"
-      this.finishTurnCleanStop(s, turn, notice, reason, true)
+      return this.failTurn(s, turn, apiFailure(502, notice))
     }
     this.notifyChanged(s.sessionID)
   }
@@ -2463,10 +2326,10 @@ export class SessionBridgeManager {
     s: BridgeSession,
     callIds: Set<string>,
     parts: LanguageModelV3StreamPart[],
-    failed = false,
   ): void {
     const stops = (s.detachedStops ??= [])
-    stops.push({ callIds, parts, failed })
+    stops.push({ callIds, parts: parts.splice(0) })
+    if (stops.length > 8) stops.shift()
   }
 
   // Only the failing request receives the typed upstream reset hint.
@@ -2477,9 +2340,16 @@ export class SessionBridgeManager {
     message: string,
     kind: "permission" | "quota",
   ): void {
+    const turn = s.activeTurn
+    if (turn?.proc === proc && turn.history && !turn.history.wasInterrupted &&
+        !turn.partSeq && !turn.hasFollowUp && s.sync?.interrupted) {
+      // The server rejected this prompt before any visible work. Remove
+      // only our own provisional marker, never a prior tool interruption.
+      s.sync = { groups: s.sync.groups }
+      void this.runStorageSet(s, acpSessionId, { handoff: !!s.pendingFreshHandoff }).catch(() => {})
+    }
     if (kind === "permission") {
       s.lastError = message
-      void this.runStorageRemove(s.sessionID)
       this.intentionallyDisposed.add(proc)
       this.activeProcs.delete(proc)
       if (s.proc === proc) {
@@ -2537,16 +2407,15 @@ export class SessionBridgeManager {
         return this.retireProc(s, turn.proc)
       }
       if (s.settlingOwner?.turn === turn) s.settlingOwner.release()
-      this.finishTurnCleanStop(s, turn, TRANSPORT_LOST, "acp_transport_lost", true)
-      this.notifyChanged(s.sessionID)
+      this.failTurn(s, turn, apiFailure(502, TRANSPORT_LOST))
     })
   }
 
   private harnessTool(s: BridgeSession, turn: ActiveTurn, name: string): string | undefined {
     const h = turn.harness
-    const p = h?.provision
+    const p = h.provision
     const snap = s.contextSnapshot
-    if (!h || !p || !snap || this.liveTurn(s) !== turn ||
+    if (!snap || this.liveTurn(s) !== turn ||
         p !== s.relayOwner?.provision || p.proc !== turn.proc ||
         p.agent !== snap.agent || p.catalog.signature !== s.acpToolsSignature) return
     const original = p.catalog.names.get(name)
@@ -2555,7 +2424,8 @@ export class SessionBridgeManager {
     try {
       const info = snap.tools[original]
       if (p.catalog.contracts.get(name) !== JSON.stringify([original, info.description, info.input])) return
-      if (harnessSignature(snap.tools) !== snap.toolSignature || !this.preflight(s.cwd)) return
+      if (harnessSignature(snap.tools) !== snap.toolSignature) return
+      this.preflight(s.cwd)
     } catch {
       return
     }
@@ -2564,7 +2434,6 @@ export class SessionBridgeManager {
 
   private warnHarness(turn: ActiveTurn, reason: HarnessDenial): void {
     const h = turn.harness
-    if (!h) return
     if (reason === "relay_unlisted" || reason === "relay_stale") h.provision.stale = true
     // Never include a name, arguments, session/call IDs or upstream text.
     logNativeTool("harness_denial", reason, null, "blocked")
@@ -2578,14 +2447,14 @@ export class SessionBridgeManager {
   // or arguments, and never hold up an authenticated call for a terminal.
   private observeHarness(s: BridgeSession, turn: ActiveTurn, update: AcpSessionUpdate): void {
     if (this.liveTurn(s) !== turn) return
-    const observations = turn.harness!.observations
+    const observations = turn.harness.observations
     const id = update.toolCallId
     if (!nonBlank(id)) return this.warnHarness(turn, "invalid_observation")
     const old = observations.get(id)
     const start = update.sessionUpdate === "tool_call"
     const name = start || update.name !== undefined ? update.name : old?.name
     const terminal = ["completed", "failed", "error", "cancelled"].includes(update.status ?? "")
-    if (!nonBlank(name) || !name.startsWith(OC_PREFIX) || !turn.harness!.provision.catalog.names.has(name.slice(OC_PREFIX.length)) ||
+    if (!nonBlank(name) || !name.startsWith(OC_PREFIX) || !turn.harness.provision.catalog.names.has(name.slice(OC_PREFIX.length)) ||
         (start ? observations.has(id) : !old || old.name !== name || old.terminal && !terminal) ||
         (!terminal && update.status !== undefined && update.status !== "pending" && update.status !== "in_progress")) {
       observations.set(id, null)
@@ -2605,13 +2474,11 @@ export class SessionBridgeManager {
     const { options: opts, toolCall } = params
     const h = turn.harness
     const id = toolCall?.toolCallId
-    const observed = h && nonBlank(id) ? h.observations.get(id) : undefined
+    const observed = nonBlank(id) ? h.observations.get(id) : undefined
     const deny = (reason: HarnessDenial = "invalid_permission"): AcpPermissionOutcome => {
-      if (h) {
-        // Don't let a later list or corrected request revive a denied ID.
-        if (nonBlank(id)) h.observations.set(id, null)
-        this.warnHarness(turn, reason)
-      }
+      // Don't let a later list or corrected request revive a denied ID.
+      if (nonBlank(id)) h.observations.set(id, null)
+      this.warnHarness(turn, reason)
       return { outcome: "cancelled" }
     }
     if (!Array.isArray(opts) || !toolCall ||
@@ -2639,28 +2506,25 @@ export class SessionBridgeManager {
       }
     }
     if (!allowOpt) return deny()
-    if (h) {
-      // This only releases agy's MCP wrapper. The host independently decides
-      // whether to run the HTTP request and its denial remains an MCP error.
-      if (!observed) return deny("observation_missing")
-      if (observed.used || observed.terminal) return deny("observation_spent")
-      if (observed.name !== toolCall.name ||
-          ("status" in toolCall && toolCall.status !== undefined && toolCall.status !== "pending" && toolCall.status !== "in_progress")) {
-        return deny("wrapper_mismatch")
-      }
-      if (!h.provision.listed) return deny("relay_unlisted")
-      if (h.provision !== s.relayOwner?.provision || h.provision.proc !== turn.proc ||
-          h.provision.catalog.signature !== s.acpToolsSignature) return deny("relay_stale")
-      if (!this.harnessTool(s, turn, observed.name.slice(OC_PREFIX.length))) return deny("tool_unavailable")
-      observed.used = true
-      return { outcome: "selected", optionId: allowOpt }
+    // This only releases agy's MCP wrapper. The host independently decides
+    // whether to run the HTTP request and its denial remains an MCP error.
+    if (!observed) return deny("observation_missing")
+    if (observed.used || observed.terminal) return deny("observation_spent")
+    if (observed.name !== toolCall.name ||
+        ("status" in toolCall && toolCall.status !== undefined && toolCall.status !== "pending" && toolCall.status !== "in_progress")) {
+      return deny("wrapper_mismatch")
     }
-    return deny()
+    if (!h.provision.listed) return deny("relay_unlisted")
+    if (h.provision !== s.relayOwner?.provision || h.provision.proc !== turn.proc ||
+        h.provision.catalog.signature !== s.acpToolsSignature) return deny("relay_stale")
+    if (!this.harnessTool(s, turn, observed.name.slice(OC_PREFIX.length))) return deny("tool_unavailable")
+    observed.used = true
+    return { outcome: "selected", optionId: allowOpt }
   }
 
   private canAskHarness(turn: ActiveTurn, id?: string): boolean {
     const h = turn.harness
-    if (!h?.provision.listed) return false
+    if (!h.provision.listed) return false
     if (id === undefined) return true
     if (!nonBlank(id)) return false
     const observation = h.observations.get(id)
@@ -2675,62 +2539,35 @@ export class SessionBridgeManager {
     const turn = this.liveTurn(s)
     const owner = s.settlingOwner
     if (!turn) return { action: "cancel" }
-    if (turn.harness) {
-      // The transport validates form fields and responses. Only translate
-      // agy's qN form, never arbitrary metadata or an associated native call.
-      const properties = (params.requestedSchema as { properties?: unknown } | undefined)?.properties
-      if (params.mode !== "form" || !nonBlank(params.message) || !properties ||
-          !Object.keys(properties).every(key => /^q\d+(_other)?$/.test(key)) ||
-          !this.canAskHarness(turn, params.toolCallId) ||
-          this.harnessTool(s, turn, OPENCODE_QUESTION_TOOL) !== OPENCODE_QUESTION_TOOL) {
-        this.warnHarness(turn, turn.harness.provision.listed ? "invalid_form" : "relay_unlisted")
-        return { action: "decline" }
-      }
+    if (params.mode !== "form" || !nonBlank(params.message) || !this.canAskHarness(turn, params.toolCallId) ||
+        this.harnessTool(s, turn, OPENCODE_QUESTION_TOOL) !== OPENCODE_QUESTION_TOOL) {
+      this.warnHarness(turn, turn.harness.provision.listed ? "invalid_form" : "relay_unlisted")
+      return { action: "decline" }
     }
     let bridged
     try {
       bridged = elicitationToQuestions(params)
-    } catch (err) {
-      this.diag(s, "question bridge: failed to translate elicitation", err)
+    } catch {
       return { action: "cancel" }
     }
-    if (!bridged) {
-      this.diag(s, "question bridge: declined unsupported elicitation form", undefined, {
-        mode: params.mode,
-      })
-      return { action: "decline" }
-    }
+    if (!bridged) return { action: "decline" }
     const answers = await this.askOpenCodeQuestions(s, bridged.questions, params.toolCallId)
     if (s.settlingOwner !== owner || this.liveTurn(s) !== turn ||
-        (turn.harness && !this.canAskHarness(turn, params.toolCallId))) {
-      return { action: "cancel" }
-    }
-    if (!answers) {
-      this.diag(s, "question bridge: question cancelled or unavailable")
+        !this.canAskHarness(turn, params.toolCallId) || !answers) {
       return { action: "cancel" }
     }
     const content = bridged.respond(answers)
-    if (!content) {
-      this.diag(s, "question bridge: no answers, cancelling elicitation")
-      return { action: "cancel" }
-    }
+    if (!content) return { action: "cancel" }
     return { action: "accept", content }
   }
 
-  /** Non-fatal diagnostic for the question bridge; never surfaces as an error. */
-  private diag(
-    s: BridgeSession,
-    message: string,
-    err?: unknown,
-    meta?: Record<string, unknown>,
-  ): void {
-    const detail = err instanceof Error ? err.message : err === undefined ? undefined : String(err)
-    try {
-      console.warn(
-        `[antigravity-acp:${s.sessionID}] ${message}${detail ? ` (${detail})` : ""}`,
-        meta ?? "",
-      )
-    } catch {}
+  recordQuestionToolAnswers(sessionID: string, callId: string, answers: string[][]): void {
+    const s = this.sessions.get(sessionID)
+    const pending = s?.activeTurn?.pendingMcpCalls.get(callId)
+    if (this.disposed || !s || !pending?.userQuestion || !pending.emittedToOpenCode || pending.resolved) return
+    const recorded = s.questionAnswers ??= new Map<string, string[][]>()
+    recorded.set(callId, answers.map(row => [...row]))
+    if (recorded.size > 64) recorded.delete(recorded.keys().next().value!)
   }
 
   /**
@@ -2742,10 +2579,9 @@ export class SessionBridgeManager {
     s: BridgeSession,
     questions: readonly OpenCodeQuestion[],
     toolCallIdHint?: string,
-  ): Promise<Array<string[] | undefined> | undefined> {
+  ): Promise<string[][] | undefined> {
     const turn = this.liveTurn(s)
     if (!turn || !s.contextSnapshot?.tools[OPENCODE_QUESTION_TOOL]) {
-      this.diag(s, "question bridge: OpenCode question tool unavailable")
       return undefined
     }
     const toolCallId = `oc_question_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
@@ -2755,7 +2591,7 @@ export class SessionBridgeManager {
         mcpName: OPENCODE_QUESTION_TOOL,
         openCodeToolName: OPENCODE_QUESTION_TOOL,
         args: { questions },
-        contract: turn.harness?.provision.catalog.contracts.get(OPENCODE_QUESTION_TOOL),
+        contract: turn.harness.provision.catalog.contracts.get(OPENCODE_QUESTION_TOOL),
         emittedToOpenCode: false,
         resolved: false,
         resolve,
@@ -2764,10 +2600,11 @@ export class SessionBridgeManager {
       })
       this.scheduleFlushToolCalls(s, turn)
     })
+    const answers = s.questionAnswers?.get(toolCallId)
+    s.questionAnswers?.delete(toolCallId)
+    if (!s.questionAnswers?.size) s.questionAnswers = undefined
     if (result.isError) return undefined
-    const parsed = parseQuestionToolAnswers(result.content.flatMap(c => c.type === "text" ? [c.text] : []).join("\n"), questions)
-    if (!parsed) this.diag(s, "question bridge: could not parse OpenCode answers")
-    return parsed
+    return answers ?? parseQuestionToolAnswers(result.content.flatMap(c => c.type === "text" ? [c.text] : []).join("\n"), questions)
   }
 
   private async handleIncomingMcpCall(
@@ -2797,7 +2634,7 @@ export class SessionBridgeManager {
         mcpName: mcpToolName,
         openCodeToolName,
         args,
-        contract: turn.harness?.provision.catalog.contracts.get(mcpToolName),
+        contract: turn.harness.provision.catalog.contracts.get(mcpToolName),
         emittedToOpenCode: false,
         resolved: false,
         resolve,
@@ -2840,21 +2677,18 @@ export class SessionBridgeManager {
       return
     }
     // Don't detach the reader for another tool batch before writes drain.
-    let unsent = turn.controller && !turn.writingSteers && !turn.promptSettled
-      ? [...turn.pendingMcpCalls.values()].filter((c) => !c.emittedToOpenCode)
-      : []
-    if (turn.harness) {
-      unsent = unsent.filter(call => {
-        if ((!call.userQuestion || this.canAskHarness(turn, call.elicitationId)) &&
-            call.contract === turn.harness!.provision.catalog.contracts.get(call.mcpName) &&
-            this.harnessTool(s, turn, call.mcpName) === call.openCodeToolName) return true
-        turn.pendingMcpCalls.delete(call.toolCallId)
-        call.abortCleanup?.()
-        call.resolved = true
-        call.resolve({ content: [{ type: "text", text: TOOL_UNAVAILABLE }], isError: true })
-        return false
-      })
-    }
+    if (!turn.controller || turn.writingSteers || turn.promptSettled) return
+    const unsent = [...turn.pendingMcpCalls.values()].filter(call => {
+      if (call.emittedToOpenCode) return false
+      if ((!call.userQuestion || this.canAskHarness(turn, call.elicitationId)) &&
+          call.contract === turn.harness.provision.catalog.contracts.get(call.mcpName) &&
+          this.harnessTool(s, turn, call.mcpName) === call.openCodeToolName) return true
+      turn.pendingMcpCalls.delete(call.toolCallId)
+      call.abortCleanup?.()
+      call.resolved = true
+      call.resolve({ content: [{ type: "text", text: TOOL_UNAVAILABLE }], isError: true })
+      return false
+    })
 
     if (!unsent.length) return
     this.closeOpenBlocks(turn)
@@ -2904,8 +2738,8 @@ export class SessionBridgeManager {
     // update arrived before it, don't time the continuation as the first one.
     if (turn.dispatchedAt !== undefined && s.firstUpdateMs === undefined) {
       turn.dispatchedAt = undefined
-      this.notifyChanged(s.sessionID)
     }
+    this.notifyChanged(s.sessionID)
     try {
       ctrl?.close()
     } catch {}
@@ -2957,7 +2791,7 @@ export class SessionBridgeManager {
   }
 
   private emitPart(turn: ActiveTurn, part: LanguageModelV3StreamPart): void {
-    if (part.type === "tool-call" || part.type === "tool-result" ||
+    if (part.type === "tool-call" ||
         (part.type === "text-delta" && part.delta.trim())) turn.visible = true
     if (turn.controller) {
       try {
@@ -2968,10 +2802,10 @@ export class SessionBridgeManager {
     turn.bufferedParts.push(part)
   }
 
-  private emitStatus(turn: ActiveTurn, text: string, local = true): void {
+  private emitStatus(turn: ActiveTurn, text: string): void {
     this.closeOpenBlocks(turn)
     const id = `t_${++turn.partSeq}`
-    const providerMetadata = { [ACP_PROVIDER_ID]: local ? { localStatus: true } : { acp: true } }
+    const providerMetadata = { [ACP_PROVIDER_ID]: { localStatus: true } }
     this.emitPart(turn, { type: "text-start", id, providerMetadata })
     this.emitPart(turn, { type: "text-delta", id, delta: text })
     this.emitPart(turn, { type: "text-end", id, providerMetadata })
@@ -3010,6 +2844,10 @@ export class SessionBridgeManager {
     } catch {}
   }
 
+  handleSessionRenamed(sessionID: string): void {
+    this.sessions.get(sessionID)?.titleUpdating?.abort()
+  }
+
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
     const kind = update.sessionUpdate
     if (isConfigUpdate(update)) {
@@ -3018,16 +2856,15 @@ export class SessionBridgeManager {
       const previousMode = s.reportedMode ?? s.mode
       const previousError = s.lastError
       const requested = s.modeChangeFailed ?? s.mode
-      const request = s.modeRequest
-      if (request?.observing) request.observed = undefined
       try {
+        const before = s.config.advertisedEfforts
         if (applyConfigUpdate(s.config, update)) {
           s.lastModeApplied = undefined
           s.lastModelId = undefined
         }
+        this.publishEfforts(s.config, before)
         const observed = kind === "current_mode_update" ? update.currentModeId :
           findConfigOption(update.configOptions, "mode")?.currentValue
-        if (request?.observing) request.observed = observed
         // In-flight mutations verify the newest list after their RPC.
         if (!s.startLock && !s.pendingModelChange) {
           confirmMode(s, s.config, requested)
@@ -3051,17 +2888,18 @@ export class SessionBridgeManager {
       if (s.lastTitleSent !== title && !s.titleUpdating) {
         // Only replace OpenCode's placeholder title, never one the user set, and remember the
         // suggestion only once the update succeeded so a failed update can be retried.
-        s.titleUpdating = true
+        const pending = s.titleUpdating = new AbortController()
         Effect.runFork(
           Effect.suspend(() => this.ctx.session.get({ sessionID: s.sessionID as any })).pipe(
             Effect.flatMap((info) => {
-              if (!info || typeof info !== "object" || !isDefaultSessionTitle((info as any).title)) {
+              if (!info || typeof info !== "object" || pending.signal.aborted || s.titleUpdating !== pending ||
+                  !isDefaultSessionTitle(info.title, info.time?.created)) {
                 return Effect.void
               }
               return this.ctx.session.update({ sessionID: s.sessionID as any, title }).pipe(
                 Effect.tap(() =>
                   Effect.sync(() => {
-                    s.lastTitleSent = title
+                    if (!pending.signal.aborted) s.lastTitleSent = title
                   }),
                 ),
               )
@@ -3069,10 +2907,10 @@ export class SessionBridgeManager {
             Effect.catchCause(() => Effect.void),
             Effect.ensuring(
               Effect.sync(() => {
-                s.titleUpdating = false
+                if (s.titleUpdating === pending) s.titleUpdating = undefined
               }),
             ),
-          ),
+          ), { signal: pending.signal },
         )
       }
       return
@@ -3087,8 +2925,9 @@ export class SessionBridgeManager {
         s.occupancy = measurement
         this.notifyChanged(s.sessionID)
       }
-      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
-        s.lastContextUsed = update.used
+      if (typeof used === "number" && Number.isFinite(used) && used >= 0 &&
+          (size === undefined || (typeof size === "number" && Number.isFinite(size) && size > 0 && used <= size))) {
+        s.lastContextUsed = used
       }
       const current = this.liveTurn(s)
       if (current) {
@@ -3098,7 +2937,14 @@ export class SessionBridgeManager {
         }
         const { cost } = update
         const metadata: NonNullable<LanguageModelV3Usage["raw"]> = current.usageMetadata ?? {}
-        if (typeof size === "number" && Number.isSafeInteger(size) && size >= 0) metadata.acpContextSize = size
+        if (typeof size === "number" && Number.isSafeInteger(size) && size > 0) {
+          metadata.acpContextSize = size
+          const catalog = this.cache.models ?? this.catalog
+          const model = catalog.find(m => m.id === current.modelID)
+          if (model && model.contextWindow !== size) {
+            this.publishCatalog(catalog.map(m => m === model ? { ...m, contextWindow: size } : m))
+          }
+        }
         if (cost && typeof cost === "object" && "amount" in cost && "currency" in cost &&
             typeof cost.amount === "number" && Number.isFinite(cost.amount) && cost.amount >= 0 &&
             typeof cost.currency === "string" && /^(?:[A-Z]{3}|credits)$/.test(cost.currency)) {
@@ -3184,81 +3030,19 @@ export class SessionBridgeManager {
     }
   }
 
-  // Called immediately before a real prompt, including a steering write.
-  // Neither a speculative context hook nor a tool-only continuation consumes
-  // the host's chronological updates.
-  private prepareGuidance(s: BridgeSession, blocks: AcpContentBlock[], owner?: PromptOwner): GuidanceWrite | undefined {
-    const snap = s.contextSnapshot
-    const known = s.guidance
-    if (!known || !snap) return
-    const baseline = digest(snap.systemText)
-    const p = s.relayOwner?.provision
-    const pendingCatalog = p?.offered ? digest(p.offered.signature) : undefined
-    const prior = owner?.guidance?.at(-1)?.receipt ?? known
-    const sections: { kind: "baseline" | "catalog"; key: string; text: string }[] = []
-    if (baseline !== prior.baseline) {
-      sections.push({ kind: "baseline", key: baseline, text: snap.systemText
-        ? `Updated OpenCode baseline (supersedes the previous baseline):\n${snap.systemText}`
-        : "The previous OpenCode baseline guidance has been removed." })
-    }
-    if (p?.offered && pendingCatalog && pendingCatalog !== prior.pendingCatalog) {
-      const added = [...p.offered.names.keys()].filter(n => !p.catalog.names.has(n))
-      sections.push({ kind: "catalog", key: pendingCatalog,
-        text: "The OpenCode tool catalog changed. Removed or changed tools are unavailable until re-listed." +
-          (added.length ? ` New host tools (not yet registered): ${added.join(", ")}.` : "") })
-    }
-    if (!sections.length) return
-    const heading = "[OpenCode guidance update — not a user request]\n"
-    blocks.unshift({ type: "text", text: heading + sections.map(section => section.text).join("\n\n") })
-    const receipt = { ...prior }
-    if (!pendingCatalog) delete receipt.pendingCatalog
-    const write: GuidanceWrite = { receipt }
-    for (const section of sections) {
-      if (section.kind === "baseline") {
-        receipt.baseline = section.key
-        // Older workers use this digest for resume. Advance it only once
-        // the entire new baseline has actually been delivered.
-        write.profile = harnessProfileId(snap.systemText)
-      } else receipt.pendingCatalog = section.key
-    }
-    return write
-  }
-
-  // A steer can independently acknowledge its own guidance, never a stale
-  // predecessor's receipt or another session's binding.
-  private settleDelivery(s: BridgeSession, owner: PromptOwner, delivered: boolean, initial: boolean,
-    guidance?: GuidanceWrite): Promise<void> | undefined {
+  private settleDelivery(s: BridgeSession, owner: PromptOwner): Promise<void> | undefined {
     const { proc, acpSessionId } = owner
     if (this.disposed || s.resetLock || s.settlingOwner !== owner ||
         s.startGeneration !== owner.generation || s.proc !== proc || s.acpSessionId !== acpSessionId ||
         !this.activeProcs.has(proc)) return
     // At least once for context, never auto-retry a prompt. Until the first
     // RPC succeeds AND this write commits, a crash leaves history pending.
-    let advanced = false
-    const queue = owner.guidance
-    if (queue && guidance) {
-      const index = queue.indexOf(guidance)
-      if (index >= 0) {
-        // Later deltas assume this write landed. On a gap, recompute that
-        // suffix from the last confirmed prefix on the next actual input.
-        if (!delivered || !guidance.confirmed) queue.splice(index)
-        while (queue[0]?.confirmed) {
-          const item = queue.shift()!
-          s.guidance = item.receipt
-          if (item.profile) s.profile = item.profile
-          advanced = true
-        }
-      }
-    }
-    const consume = initial && !!s.pendingFreshHandoff
-    if (!delivered || (!consume && !advanced)) return
-    // An overlapping steer may enqueue its guidance receipt before this
-    // write settles. It must not put back a handoff already acknowledged.
-    if (consume) s.pendingFreshHandoff = undefined
-    return this.runStorageSet(s, acpSessionId, { handoff: !!s.pendingFreshHandoff }).catch(() => {
+    if (!s.pendingFreshHandoff || s.activeTurn !== owner.turn) return
+    s.pendingFreshHandoff = undefined
+    return this.runStorageSet(s, acpSessionId, { handoff: false }).catch(() => {
       // Both attempts failed. Keep history pending for the next explicit
       // turn rather than losing context or retrying a delivered prompt.
-      if (consume && s.settlingOwner === owner) s.pendingFreshHandoff = true
+      if (s.settlingOwner === owner) s.pendingFreshHandoff = true
     })
   }
 
@@ -3269,6 +3053,7 @@ export class SessionBridgeManager {
     // retiring proc, however, must leave release to the cleanup owner.
     if ((s.proc && s.proc !== proc) || this.intentionallyDisposed.has(proc)) return
     owner.release()
+    this.maybeTrackIdle(s.sessionID)
     if (s.activeTurn !== turn || this.disposed || s.resetLock || s.startGeneration !== owner.generation) return
     turn.promptSettled = true
     if (!s.modeChangeFailed) s.lastError = null
@@ -3292,21 +3077,21 @@ export class SessionBridgeManager {
     this.notifyChanged(s.sessionID)
   }
 
-  private promptFailed(s: BridgeSession, owner: PromptOwner, err: unknown, batch?: { warned: boolean }): void {
+  private promptFailed(s: BridgeSession, owner: PromptOwner, err: unknown, followUp = false): void {
     if (s.settlingOwner !== owner || this.disposed || s.resetLock || s.startGeneration !== owner.generation) return
-    const { turn, proc, acpSessionId, modelID } = owner
+    const { turn, proc, acpSessionId } = owner
     const active = s.activeTurn === turn
     if (err instanceof AcpProtocolError) {
       // A malformed reply cannot tell us whether the prompt landed. Retire
       // even a yielded owner; keep pending context, never replay a prompt.
-      this.retireProc(s, proc, { acpSessionId, notice: err.message, protocol: true })
+      this.retireProc(s, proc, { acpSessionId, notice: err.message })
       return
     }
     if (err instanceof AcpTransportClosedError) {
       if (active) this.retireProc(s, proc)
       return
     }
-    const error = err instanceof Error ? err : new Error(String(err))
+    const error = requestFailure(err, followUp ? STEER_UNCONFIRMED : INCOMPLETE)
     const kind = classifyRequestError(err)
     if (kind) {
       // Replies can arrive after cancellation, and in any order. Apply each
@@ -3316,94 +3101,55 @@ export class SessionBridgeManager {
       if (active) turn.heldStep?.finish("halt")
       turn.abortedOnApiError = true
       turn.requestFailure = kind
-      const retry = (err as { acpData?: { retryAfterMs?: number } })?.acpData?.retryAfterMs
-      const hint = retry && Number.isSafeInteger(retry) && retry > 0 ? ` Retry after ${retry} ms.` : ""
-      const message = `${error.message}${hint}`
-      this.stopFailedRequest(s, proc, acpSessionId, message, kind)
+      this.stopFailedRequest(s, proc, acpSessionId, error.message, kind)
       if (!active) return
-      const global = kind === "permission"
-      this.finishTurnCleanStop(s, turn, `Antigravity ACP stopped this request: ${message}`,
-        global ? "api_error_halted" : "quota_exhausted")
-      if (!global) this.boundCancellation(s, owner)
-      this.notifyChanged(s.sessionID)
+      this.failTurn(s, turn, error)
+      if (kind === "quota") this.boundCancellation(s, owner)
       return
     }
-    if (!batch) turn.promptError = error
     if (!active) return
-    if (batch) {
-      // The original prompt may still send a valid answer. A rejected
-      // additional RPC is not grounds to replay the entire host request.
-      if (!batch.warned) this.emitStatus(turn, STEER_UNCONFIRMED)
-      batch.warned = true
-      return
+    turn.promptError = error
+    const stop = () => {
+      if (s.activeTurn !== turn) return
+      this.failTurn(s, turn, error)
+      if (turn.hasFollowUp) this.cancelTurn(s, turn)
+      this.maybeTrackIdle(s.sessionID)
     }
-    s.lastError = error.message
-    if (turn.hasFollowUp) {
-      const stop = () => {
-        this.finishTurnCleanStop(s, turn, "Antigravity ACP could not complete the turn. Check the result before resending.", "acp_prompt_failed", true)
-        this.cancelTurn(s, turn)
-        this.notifyChanged(s.sessionID)
-      }
-      // The original RPC failed, not the tool that OpenCode already ran.
-      // Keep its real result and still surface the terminal prompt failure.
-      if (turn.heldStep?.fail) return turn.heldStep.fail(stop)
-      return stop()
-    } else {
-      const detached = !turn.controller && turn.dispatchedCallIds.size ? new Set(turn.dispatchedCallIds) : undefined
-      if (turn.awaitingSteer) s.pendingSteerFailure = error.message
-      this.clearTurnWaits(turn, error.message, "halt")
-      if (detached) {
-        this.closeOpenBlocks(turn)
-      }
-      this.finishControllerWithError(turn, error)
-      if (detached) this.recordDetachedStop(s, detached, turn.bufferedParts, true)
-      s.activeTurn = undefined
-    }
-    this.notifyChanged(s.sessionID)
+    // Keep the host's real, completed tool result if an earlier prompt
+    // failed while the follow-up write was still draining.
+    if (!followUp && turn.heldStep?.fail) return turn.heldStep.fail(stop)
+    stop()
   }
 
-  private trackReply(s: BridgeSession, owner: PromptOwner, reply: Promise<AcpPromptResult>, batch?: { warned: boolean },
-    guidance?: GuidanceWrite): void {
+  private trackReply(s: BridgeSession, owner: PromptOwner, reply: Promise<AcpPromptResult>, followUp = false): void {
     owner.pending++
     const dispatch = ++owner.dispatched
-    owner.pendingReplies.add(dispatch)
     const { turn } = owner
-    const settled = () => {
-      owner.pendingReplies.delete(dispatch)
-      if (s.settlingOwner === owner) turn.heldStep?.check?.()
-      this.settlePrompt(s, owner)
-    }
     void reply.then(
       async (result) => {
-        if (!batch || guidance) {
-          // An upstream error chunk can still produce a fulfilled cancellation.
-          const halted = turn.abortedOnApiError && (!turn.hasFollowUp || result?.stopReason === "cancelled")
-          if (guidance) guidance.confirmed = !halted && result.stopReason !== "cancelled" && result.stopReason !== "refusal"
-          const commit = this.settleDelivery(s, owner, !halted && (!batch || result?.stopReason !== "cancelled"), !batch, guidance)
+        if (!validStop(result?.stopReason)) {
+          this.promptFailed(s, owner, undefined, followUp)
+          return this.settlePrompt(s, owner)
+        }
+        if (!followUp && !turn.abortedOnApiError && result.stopReason !== "cancelled") {
+          const commit = this.settleDelivery(s, owner)
           if (commit) await commit
         }
-        if (s.settlingOwner === owner && s.activeTurn === turn) {
-          if (batch && result?.stopReason === "cancelled") {
-            this.promptFailed(s, owner, "cancelled", batch)
+        // Only the last dispatch owns the stop and its (possibly cumulative)
+        // usage. A sole cancellation is a real stop; a cancelled final steer
+        // cannot confirm delivery, even if an earlier request succeeded.
+        if (s.settlingOwner === owner && s.activeTurn === turn && dispatch === owner.dispatched) {
+          if (followUp && result.stopReason === "cancelled") {
+            this.promptFailed(s, owner, "cancelled", true)
           } else {
-            // Usage may be cumulative. Keep it paired with the winning stop:
-            // truncation first, then latest dispatch, irrespective of reply order.
-            const truncated = result?.stopReason === "max_tokens"
-            const wasTruncated = turn.promptResult?.stopReason === "max_tokens"
-            if (truncated !== wasTruncated ? truncated : dispatch > owner.winningDispatch) {
-              owner.winningDispatch = dispatch
-              turn.promptResult = result
-            }
+            turn.promptResult = result
           }
         }
-        settled()
+        this.settlePrompt(s, owner)
       },
       (error) => {
-        if (!(error instanceof AcpTransportClosedError || error instanceof AcpProtocolError)) {
-          this.settleDelivery(s, owner, false, !batch, guidance)
-        }
-        this.promptFailed(s, owner, error, batch)
-        settled()
+        this.promptFailed(s, owner, error, followUp)
+        this.settlePrompt(s, owner)
       },
     )
   }
@@ -3419,13 +3165,8 @@ export class SessionBridgeManager {
     const { proc, acpSessionId } = turn
     // Fence incomplete HTTP bodies even when the same prompt spans steps.
     // Fully received calls stay queued for the normal flush-time recheck.
-    if (turn.harness && s.settlingOwner?.turn === turn) s.settlingOwner.harnessStep = {}
+    if (s.settlingOwner?.turn === turn) s.settlingOwner.harnessStep = {}
     return this.createBoundStream(s, turn, options.abortSignal, async (controller) => {
-      // C can commit after the host prepared [tool results, B] but before
-      // doStream. Deliver that boundary intact, then yield the reader for C.
-      turn.yieldAfterWrites = delivery?.steered
-      if (turn.awaitingSteer) clearTimeout(turn.awaitingSteer)
-      turn.awaitingSteer = undefined
       for (const part of turn.bufferedParts.splice(0)) controller.enqueue(part)
       const current = () => {
         if (turn.controller !== controller) return false
@@ -3433,17 +3174,15 @@ export class SessionBridgeManager {
         this.rejectLostRelay(s, turn)
         return false
       }
-      // Publish ownership before the async project check, not just when the
-      // handoff timer starts. A competing reader must not take these IDs.
-      let timer: ReturnType<typeof setTimeout> | undefined
-      if (turn.harness && turn.dispatchedCallIds.size && results.size) {
+      // Publish ownership before the async project check. A competing reader
+      // must not take these IDs while the host result is held.
+      if (turn.dispatchedCallIds.size && results.size) {
         let resolve!: (resumable: boolean) => void
         const held: NonNullable<ActiveTurn["heldStep"]> = {
           done: new Promise<boolean>(done => { resolve = done }),
           finish(outcome) {
             if (turn.heldStep !== held) return
             turn.heldStep = undefined
-            if (timer) clearTimeout(timer)
             // A breaker must halt immediately, even before the last write
             // drains. It is not a failure of the already completed tool.
             if (outcome !== "discard") returnToolResults(turn, results, delivery)
@@ -3452,38 +3191,35 @@ export class SessionBridgeManager {
         }
         turn.heldStep = held
       }
-      if (turn.harness) {
       if (!current()) return
-        const available = stepTools(options)
-        turn.harness.called.clear()
-        turn.harness.available = () => false
-        turn.writingSteers = true
-        for (const observation of turn.harness.observations.values()) {
-          if (observation) observation.used = true
-        }
-        try {
-          if (turn.primary && !delivery) throw new AcpPreflightError(HARNESS_CONTEXT_FAILED)
-          this.commitHarnessContext(s, delivery)
-          if (turn.harness.provision.agent !== (s.contextSnapshot?.agent ?? "")) {
-            throw new AcpPreflightError("The OpenCode agent changed. The previous tool step was stopped.")
-          }
-          if (await this.sessionDirectory(s) !== s.cwd) throw new AcpPreflightError(PROJECT_CHANGED)
-          if (!current()) return
-          this.preflight(s.cwd)
-          if (!delivery?.unverified) turn.harness.available = available
-        } catch (err) {
-          if (!current()) return
-          if (delivery) this.steering.refuseUnsent(s.sessionID, delivery.request)
-          const message = err instanceof AcpPreflightError ? err.message : HARNESS_CONTEXT_FAILED
-          this.finishTurnCleanStop(s, turn, message, "acp_preflight_failed", true)
-          this.cancelTurn(s, turn)
-          this.notifyChanged(s.sessionID)
-          return
-        }
+      const reject = (message: string) => {
+        if (!current()) return
+        if (delivery) this.steering.refuseUnsent(s.sessionID, delivery.request)
+        this.failTurn(s, turn, apiFailure(422, message))
+        this.cancelTurn(s, turn)
+      }
+      const available = stepTools(options)
+      turn.harness.called.clear()
+      turn.harness.available = () => false
+      turn.writingSteers = true
+      for (const observation of turn.harness.observations.values()) {
+        if (observation) observation.used = true
+      }
+      try {
+        if (turn.primary && !delivery) throw new AcpPreflightError(HARNESS_CONTEXT_FAILED)
+        this.commitHarnessContext(s, delivery)
+        if (await this.sessionDirectory(s) !== s.cwd) throw new AcpPreflightError(PROJECT_CHANGED)
+        if (!current()) return
+        this.preflight(s.cwd)
+        if (!delivery?.unverified) turn.harness.available = available
+      } catch (err) {
+        // Do not release host results to a project we could not verify.
+        turn.heldStep?.finish("discard")
+        return reject(err instanceof AcpPreflightError ? err.message : HARNESS_CONTEXT_FAILED)
       }
       if (turn.history && delivery?.frame && !delivery.unverified) {
         turn.history = { state: snapshot(delivery.frame, turn.history.state), output: "",
-          settled: delivery.frame.groups.at(-1)?.settled !== false }
+          settled: delivery.frame.groups.at(-1)?.settled !== false, wasInterrupted: turn.history.wasInterrupted }
       } else if (turn.history) {
         // A continuation with no authoritative history is never a fork point.
         turn.history.settled = false
@@ -3493,47 +3229,31 @@ export class SessionBridgeManager {
         turn.writingSteers = false
         if (turn.heldStep) turn.heldStep.finish("resume")
         else returnToolResults(turn, results, delivery)
-        if (turn.yieldAfterWrites) {
-          turn.yieldAfterWrites = false
-          return this.handleAcceptedSteer(s.sessionID)
-        }
         if (turn.promptSettled) return this.finalizeTurnStop(s, turn)
         if (!turn.flushTimer && turn.pendingMcpCalls.size) this.scheduleFlushToolCalls(s, turn)
       }
-      if (delivery?.unverified) this.emitStatus(turn, DELIVERY_UNAVAILABLE)
+      if (delivery?.unverified) return reject(DELIVERY_UNAVAILABLE)
       // A completed step owns its results during preflight even without a
       // steer. Only new, verified inputs below can install a handoff gate.
-      if (!delivery || delivery.unverified || !delivery.inputs.length) return release()
+      if (!delivery || !delivery.inputs.length) return release()
 
       // A local refusal is not a failed transport write. Keep the real tool
       // results flowing to their owner, but never replay refused inputs.
       const configured = () => configurationReady(s, target) &&
-        (!turn.harness || turn.harness.provision.agent === (s.contextSnapshot?.agent ?? "")) &&
         s.lastDispatchedModel === turn.modelID && turn.modelID === target.baseModelId
       const refusal = delivery.skillError ?? (proc.supportsImages === false && hasImage(delivery.inputs)
         ? "This agent does not support image attachments. Remove the image before resending."
         : !configured() ? "The model or mode configuration changed. Check your selection and resend."
         : this.liveTurn(s, true) !== turn ? TRANSPORT_LOST : undefined)
-      if (refusal) {
-        this.steering.refuseUnsent(s.sessionID, delivery.request)
-        this.emitStatus(turn, `Your follow-up was not sent. ${refusal}`)
-        return release()
-      }
-      const first = buildThinAcpPromptBlocks([delivery.inputs[0]])
-      let update: GuidanceWrite | undefined
-      try {
-        update = this.prepareGuidance(s, first, s.settlingOwner)
-      } catch (error) {
-        this.steering.refuseUnsent(s.sessionID, delivery.request)
-        this.emitStatus(turn, error instanceof GuidanceError || error instanceof AcpPreflightError ? error.message : HARNESS_CONTEXT_FAILED)
-        return release()
-      }
-      // Keep buffered output, but a new owner on this same live ID must
-      // report its own finish reason, timing and usage, not the previous reply's.
+      if (refusal) return reject(`Your follow-up was not sent. ${refusal}`)
+      // A new dispatch supersedes any previous stop, even on the same owner.
+      // A new owner also starts its own timing and usage samples.
+      turn.promptResult = undefined
       const freshOwner = !s.settlingOwner
       if (freshOwner) {
-        turn.promptResult = undefined
         turn.usageMetadata = undefined
+        turn.usageSamples = 0
+        turn.usageSum = 0
         s.lastContextUsed = undefined
         turn.dispatchedAt = performance.now()
         s.firstUpdateMs = undefined
@@ -3541,24 +3261,19 @@ export class SessionBridgeManager {
       const owner = s.settlingOwner ?? this.beginPrompt(s, turn)
       turn.promptSettled = false
       turn.hasFollowUp = true
-      turn.writingSteers = true
       const writes: Promise<void>[] = []
-      const batch = { warned: false }
       for (const [i, input] of delivery.inputs.entries()) {
         if (!current()) break
         // The first input passed preflight above. A synchronous update during
         // a write can invalidate the rest; fence only the still-unsent IDs.
         if (i && (!configured())) {
-          this.steering.refuseUnsent(s.sessionID, delivery.request)
-          this.emitStatus(turn, "Antigravity ACP configuration changed. Remaining follow-ups were not sent. Please resend them.")
+          reject("Antigravity ACP configuration changed. Remaining follow-ups were not sent. Please resend them.")
           break
         }
         this.steering.sent(s.sessionID, [delivery.ids[i]])
         let reply: Promise<AcpPromptResult>
         let write: Promise<void> | undefined
-        const blocks = i === 0 ? first : buildThinAcpPromptBlocks([input])
-        const guidance = i === 0 ? update : undefined
-        if (guidance) (owner.guidance ??= []).push(guidance)
+        const blocks = buildThinAcpPromptBlocks([input])
         try {
           reply = proc.prompt(acpSessionId, blocks, {
             onWrite: (written: Promise<void>) => { write = written },
@@ -3566,53 +3281,29 @@ export class SessionBridgeManager {
         } catch (err) {
           reply = Promise.reject(err)
         }
-        this.trackReply(s, owner, reply, batch, guidance)
+        this.trackReply(s, owner, reply, true)
         writes.push(write ?? Promise.reject(new Error("Steer write not confirmed")))
       }
-      // Stdin and MCP are separate transports. A flushed write alone can
-      // race the tool response and let agy start the superseded answer.
-      // After *all* writes, wait for all predecessors of the last dispatch
-      // (including intermediate steers), never the RPC that owns the result.
+      // Flush every follow-up before releasing MCP. A peer may queue prompts
+      // behind the waiting tool, so replies gate settlement, not this result.
       let remaining = writes.length
       owner.pending += remaining
-      let written = release
       const held = turn.heldStep
-      if (held && remaining) {
-        let failure: (() => void) | undefined
-        const finish = () => {
-          if (turn.heldStep !== held) return
-          if (!failure) return release()
-          if (!current()) return
-          held.finish("halt")
-          failure()
-        }
-        const check = () => {
-          if (remaining || turn.heldStep !== held) return
-          const pending = owner.pendingReplies
-          if (failure || pending.size === 0 || (pending.size === 1 && pending.has(owner.dispatched))) return finish()
-          if (!timer) {
-            timer = setTimeout(finish, STEER_HANDOFF_CAP_MS)
-            timer.unref?.()
-          }
-        }
-        held.check = check
-        held.fail = stop => {
-          failure = stop
-          check()
-        }
-        written = check
-      }
+      let deferredFailure: (() => void) | undefined
+      if (held) held.fail = stop => { deferredFailure = stop }
       for (const write of writes) {
         void write.then(
           () => {
-            if (--remaining === 0) written()
+            if (--remaining === 0 && turn.heldStep === held) {
+              if (!deferredFailure) release()
+              else if (current()) deferredFailure() // failTurn returns the completed result before stopping.
+            }
             this.settlePrompt(s, owner)
           },
           () => {
             if (current()) {
-              this.finishTurnCleanStop(s, turn, STEER_UNCONFIRMED, "steer_write_failed", true)
+              this.failTurn(s, turn, apiFailure(502, STEER_UNCONFIRMED))
               this.cancelTurn(s, turn)
-              this.notifyChanged(s.sessionID)
             }
             this.settlePrompt(s, owner)
           },
@@ -3623,15 +3314,17 @@ export class SessionBridgeManager {
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
-    this.clearTurnWaits(turn, "Turn ended before OpenCode tool dispatch.")
-
-    this.closeOpenBlocks(turn)
-
     const stopReason = turn.promptResult?.stopReason
+    if (!validStop(stopReason) || turn.promptError) {
+      return this.failTurn(s, turn, apiFailure(502, turn.hasFollowUp ? STEER_UNCONFIRMED : INCOMPLETE))
+    }
+    const detached = !turn.controller && turn.dispatchedCallIds.size ? new Set(turn.dispatchedCallIds) : undefined
+    this.clearTurnWaits(s, turn, "Turn ended before OpenCode tool dispatch.")
+    this.closeOpenBlocks(turn)
     if (turn.history && s.proc === turn.proc && s.acpSessionId === turn.acpSessionId &&
         !s.resetLock && s.startGeneration === turn.generation && !this.disposed) {
       const { state, output, messageId, settled } = turn.history
-      if (stopReason !== "end_turn" || !settled || turn.promptError) state.interrupted = true
+      if (stopReason !== "end_turn" || !settled) state.interrupted = true
       if (output) state.groups.push(replyCheckpoint(output, !state.interrupted && !turn.hasFollowUp ? messageId : undefined))
       s.sync = state
       void this.runStorageSet(s, turn.acpSessionId, { handoff: !!s.pendingFreshHandoff }).catch(() => {
@@ -3645,18 +3338,21 @@ export class SessionBridgeManager {
     if (local) this.emitStatus(turn, "Antigravity ACP finished without a text response.")
     this.emitPart(turn, {
       type: "finish",
-      finishReason: { unified, raw: stopReason ?? "end_turn" },
+      finishReason: { unified, raw: stopReason },
       usage: primaryUsage(s, turn),
       providerMetadata: { [ACP_PROVIDER_ID]: local ? { localStatus: true } : { acp: true } },
     })
 
+    if (detached) this.recordDetachedStop(s, detached, turn.bufferedParts)
+    turn.bufferedParts.length = 0
+    turn.history = undefined
     const ctrl = this.detachController(turn)
     try {
       ctrl?.close()
     } catch {}
     if (s.activeTurn === turn) {
       s.activeTurn = undefined
-      this.trackWarmedIdle(s.sessionID)
+      this.maybeTrackIdle(s.sessionID)
     }
     this.notifyChanged(s.sessionID)
   }
@@ -3676,36 +3372,11 @@ export class SessionBridgeManager {
     })
   }
 
-  private createImmediateTextStream(
-    text: string,
-    rawFinish: string,
-  ): ReadableStream<LanguageModelV3StreamPart> {
-    // Local harness statuses (restarts, missing CLI), not
-    // turns that ran through `agy acp`. Tagged with a localStatus marker so
-    // hasUnseenNonAcpAssistantHistory skips them: they are neither a completed
-    // ACP handoff checkpoint nor a foreign model turn.
-    const id = "t_1"
-    const localMeta = { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } } as const
+  private errorStream(error: APICallError): ReadableStream<LanguageModelV3StreamPart> {
     return new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
         controller.enqueue({ type: "stream-start", warnings: [] })
-        controller.enqueue({
-          type: "text-start",
-          id,
-          ...localMeta,
-        })
-        controller.enqueue({ type: "text-delta", id, delta: text })
-        controller.enqueue({
-          type: "text-end",
-          id,
-          ...localMeta,
-        })
-        controller.enqueue({
-          type: "finish",
-          finishReason: { unified: "stop", raw: rawFinish },
-          usage: buildUsage(),
-          ...localMeta,
-        })
+        controller.enqueue({ type: "error", error })
         controller.close()
       },
     })
@@ -3718,35 +3389,8 @@ export class SessionBridgeManager {
       provider: ACP_PROVIDER_ID,
       modelId: modelID,
       supportedUrls: {},
-      async doGenerate(options: LanguageModelV3CallOptions) {
-        const { stream } = await this.doStream(options)
-        const reader = stream.getReader()
-        const texts: string[] = []
-        const reasonings: string[] = []
-        let finishReason: LanguageModelV3FinishReason = { unified: "stop", raw: "stop" }
-        let usage: LanguageModelV3Usage = buildUsage()
-
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          if (value.type === "text-delta") texts.push(value.delta)
-          else if (value.type === "reasoning-delta") reasonings.push(value.delta)
-          else if (value.type === "finish") {
-            finishReason = value.finishReason
-            usage = value.usage
-          } else if (value.type === "error") {
-            throw value.error
-          }
-        }
-        const content: any[] = []
-        if (reasonings.length > 0) content.push({ type: "reasoning", text: reasonings.join("") })
-        if (texts.length > 0) content.push({ type: "text", text: texts.join("") })
-        return {
-          content,
-          finishReason,
-          usage,
-          warnings: [],
-        }
+      async doGenerate() {
+        throw new Error("Antigravity ACP models only support streaming")
       },
       async doStream(options: LanguageModelV3CallOptions) {
         const preparingAt = performance.now()
@@ -3754,21 +3398,28 @@ export class SessionBridgeManager {
         const hdrs = options.headers ?? {}
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
         const kind = hdrs["x-opencode-request-kind"]
-        // Before *any* interactive lookup, stale-input gate, steering or
+        // Side requests must never attach to the interactive session.
         if (kind === "title" || kind === "generate" || kind === "compaction") {
           return { stream: bridge.auxiliary.stream(kind, modelID, variant, options) }
         }
-        const disposedResponse = () => ({
-          stream: bridge.createImmediateTextStream(
-            "Antigravity ACP plugin was disabled or reloaded. Send a new message to continue.",
-            "plugin_disposed",
-          ),
-        })
+        const disposedResponse = () => ({ stream: bridge.createImmediateStopStream("plugin_disposed") })
         if (bridge.disposed) return disposedResponse()
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
-        // A direct primary can arrive before the inbox yield. Let B flush
-        // and finish its bounded handoff first; verify C *after* the wait so
-        // an aborted, reset or superseded request cannot borrow the reader.
+        // Core normally serializes primary steps. If it starts the next
+        // one early, wait without detaching the reader or aborting setup.
+        const running = bridge.sessions.get(sessionID)
+        while (running && (running.stopSetup || running.activeTurn?.controller) &&
+            bridge.steering.pendingHuman(sessionID, options)) {
+          await bridge.waitForBoundary(running, options.abortSignal)
+          if (options.abortSignal?.aborted) {
+            const request = options.providerOptions?.[ACP_PROVIDER_ID]?.acpRequest
+            if (typeof request === "number") bridge.steering.invalidate(sessionID, request)
+          }
+          options.abortSignal?.throwIfAborted()
+          if (bridge.disposed) return disposedResponse()
+          if (bridge.sessions.get(sessionID) !== running) return { stream: bridge.createImmediateStopStream("stale_request") }
+        }
+        // Finish a pending tool handoff before verifying a competing reader.
         const prior = bridge.sessions.get(sessionID)?.activeTurn
         const held = prior?.heldStep
         if (held && prior) {
@@ -3777,15 +3428,13 @@ export class SessionBridgeManager {
           const aborted = new Promise<never>((_, reject) => { abort = () => reject(signal?.reason) })
           signal?.addEventListener("abort", abort, { once: true })
           try {
-            const ready = await Promise.race([held.done, aborted])
+            await Promise.race([held.done, aborted])
             signal?.throwIfAborted()
             if (bridge.disposed) return disposedResponse()
             const current = bridge.sessions.get(sessionID)
-            if (!ready || !current || current.resetLock || current.startGeneration !== prior.generation ||
+            if (!current || current.resetLock || current.startGeneration !== prior.generation ||
                 (current.activeTurn && current.activeTurn !== prior)) {
-              return { stream: bridge.createImmediateTextStream(
-                "The previous tool step stopped. Your follow-up was not sent.", "stale_request",
-              ) }
+              return { stream: bridge.createImmediateStopStream("stale_request") }
             }
           } finally {
             signal?.removeEventListener("abort", abort)
@@ -3794,129 +3443,104 @@ export class SessionBridgeManager {
         const delivery = bridge.steering.delivery(sessionID, options)
         const verifiedInput = delivery && !delivery.stale && !delivery.unverified && delivery.inputs.length > 0
         if (delivery?.stale) {
-          return { stream: bridge.createImmediateTextStream("This request is no longer current.", "stale_request") }
+          return { stream: bridge.createImmediateStopStream("stale_request") }
         }
         const s = bridge.getOrCreateSession(sessionID)
         const step = latestToolStep(options.prompt, !!delivery)
+        // A late result belongs only to the retired batch. A new user in
+        // that same context takes precedence over a previous turn's error.
+        const stops = s.detachedStops
+        if (step.length && stops) {
+          const index = stops.findIndex(entry => extractToolResultsFromPrompt(step, entry.callIds).size > 0)
+          if (index !== -1) {
+            const [detached] = stops.splice(index, 1)
+            if (!stops.length) s.detachedStops = undefined
+            if (!verifiedInput) {
+              return { stream: new ReadableStream<LanguageModelV3StreamPart>({
+                start(controller) {
+                  controller.enqueue({ type: "stream-start", warnings: [] })
+                  for (const part of detached.parts.splice(0)) controller.enqueue(part)
+                  controller.close()
+                },
+              }) }
+            }
+          }
+        }
         let existingTurn = s.activeTurn
         const targetForRequest = () => resolveAcpModelTarget(bridge.catalog, modelID, variant)
-        const staged = delivery?.unverified ? undefined : delivery?.harnessContext
-        const changedPersona = existingTurn?.harness &&
-          existingTurn.harness.provision.agent !== (staged?.agent ?? s.contextSnapshot?.agent ?? "")
-        if (step.length && existingTurn?.dispatchedCallIds.size && !existingTurn.controller &&
-            !(changedPersona && verifiedInput && delivery.users.length)) {
-          const results = extractToolResultsFromPrompt(step, existingTurn.dispatchedCallIds)
-          if (results.size !== existingTurn.dispatchedCallIds.size) {
-            // Never expose a partial host step as if all its calls completed.
-            // Revoke the relay and stop the child before discarding its waits.
+        let recovering = false
+        let setupPrefix = () => s.sync
+        if (existingTurn?.dispatchedCallIds.size && !existingTurn.controller && !s.resetLock &&
+            (!delivery?.unverified || delivery.toolErrorIds)) {
+          const staged = delivery?.harnessContext ?? s.contextSnapshot
+          const changedAgent = existingTurn.harness.provision.agent !== (staged?.agent ?? "")
+          const changedGuidance = s.guidance?.baseline !== digest(staged?.systemText ?? "")
+          const offered = options.toolChoice?.type !== "none" && options.tools?.some(t => t.type === "function")
+          const { results, aborted, missing } = collectStep(step, existingTurn.dispatchedCallIds, delivery)
+          // A guidance revision can wait through a live tool loop. A different
+          // agent can never use the old agent's relay provision or history ID.
+          if (!missing && !aborted && !changedAgent && (!changedGuidance || offered)) {
+            return { stream: bridge.resumeTurn(s, existingTurn, results, delivery, targetForRequest(), options) }
+          }
+
+          // No partial or aborted result goes back into the parked prompt.
+          // Authorize exactly this continuation to reconstruct even without
+          // another user row; subsequent duplicates still hit the stale gate.
+          recovering = true
+          const previous = existingTurn
+          existingTurn = s.activeTurn = undefined
+          previous.cancelled = true
+          if (missing || changedAgent || changedGuidance) {
             s.relayOwner = undefined
-            bridge.disposeRetired(existingTurn.proc)
-            existingTurn.heldStep?.finish("discard")
-            bridge.clearTurnWaits(existingTurn, TRANSPORT_LOST)
+            bridge.disposeRetired(previous.proc)
             s.settlingOwner?.release()
-            existingTurn = s.activeTurn = undefined
             s.proc = undefined
             s.acpSessionId = s.cancelledResumeId = undefined
             s.sync = undefined
             s.forceFreshStart = "retired"
-            // Binding writes are serialized. Do not yield before committing
-            // setup ownership for any new human input in this same request.
-            void bridge.runStorageRemove(sessionID)
-            if (!verifiedInput) return { stream: bridge.createImmediateTextStream(
-              "OpenCode stopped an incomplete tool step. The next request will rebuild from history.", "tool_step_interrupted") }
-          } else if (results.size) {
-            return { stream: bridge.resumeTurn(s, existingTurn, results, delivery, targetForRequest(), options) }
+            if (missing) void bridge.runStorageRemove(sessionID)
+          } else {
+            // Only this recovery on the same live binding knows the prompt
+            // prefix. Leave the shared and durable interruption in place if
+            // setup exits early, or another request takes over.
+            const { proc, acpSessionId, generation } = previous
+            const prefix = previous.history?.state
+            const interrupted = s.sync
+            if (prefix && interrupted?.interrupted) {
+              setupPrefix = () => s.proc === proc && s.acpSessionId === acpSessionId &&
+                s.startGeneration === generation && s.sync === interrupted ? prefix : s.sync
+            }
+            bridge.cancelTurn(s, previous)
           }
-        }
-        // The verified human follow-up owns the parked failure even if another
-        // steer arrived before dispatch. Don't carry that failure forward.
-        if (delivery?.steered && (!delivery.users.length || s.pendingSteerFailure === undefined)) {
-          return { stream: bridge.createImmediateTextStream(STEER_STATUS, "steered") }
+          bridge.clearTurnWaits(s, previous, "OpenCode stopped the tool step.")
+          previous.bufferedParts.length = 0
+          previous.history = undefined
         }
         // Approved background data can join its matching tool step above or
         // start an idle turn, but cannot take over a reader or setup.
         if (verifiedInput && !delivery.users.length && !delivery.frame?.automatic && (existingTurn || s.stopSetup)) {
           bridge.steering.defer(sessionID, delivery.request)
-          return { stream: bridge.createImmediateTextStream("Antigravity ACP is busy. Background results are pending the next OpenCode context.", "acp_busy") }
-        }
-        if (delivery && (delivery.inputs.length || delivery.unverified) && s.pendingSteerFailure !== undefined) {
-          const failure = s.pendingSteerFailure
-          s.pendingSteerFailure = undefined
-          if (!delivery.unverified) bridge.steering.invalidate(sessionID, delivery.request)
-          return { stream: bridge.createImmediateTextStream(
-            `The previous Antigravity ACP turn failed: ${failure}\nYour follow-up was not sent. Please resend it.`,
-            "acp_prompt_failed",
-          ) }
-        }
-        const detachedStops = s.detachedStops
-        if (step.length && detachedStops) {
-          const matchIndex = detachedStops.findIndex((entry) => extractToolResultsFromPrompt(step, entry.callIds).size > 0)
-          if (matchIndex !== -1) {
-            const [detached] = detachedStops.splice(matchIndex, 1)
-            if (detachedStops.length === 0) s.detachedStops = undefined
-            const terminal = detached.parts.at(-1)
-            // A retired stop is not a reason to eat new input. On actual
-            // detached failure surface both outcomes, with no implicit retry.
-            if (!delivery?.inputs.length || delivery.unverified || detached.failed) {
-              const notice = delivery?.unverified ? DELIVERY_UNAVAILABLE :
-                delivery?.inputs.length ? "Your follow-up was not sent. Please resend it." : undefined
-              if (delivery && !delivery.unverified && notice) bridge.steering.invalidate(sessionID, delivery.request)
-              return {
-                stream: new ReadableStream<LanguageModelV3StreamPart>({
-                  start(controller) {
-                    controller.enqueue({ type: "stream-start", warnings: [] })
-                    for (const part of detached.parts) {
-                      if (notice && part === terminal) {
-                        const id = "acp_not_sent"
-                        const providerMetadata = { [ACP_PROVIDER_ID]: { localStatus: true } }
-                        controller.enqueue({ type: "text-start", id, providerMetadata })
-                        controller.enqueue({ type: "text-delta", id, delta: notice })
-                        controller.enqueue({ type: "text-end", id, providerMetadata })
-                      }
-                      controller.enqueue(part)
-                    }
-                    controller.close()
-                  },
-                }),
-              }
-            }
-          }
+          return { stream: bridge.createImmediateStopStream("acp_busy") }
         }
         if (delivery?.unverified) {
-          if (delivery.harnessContext === null) {
-            return { stream: bridge.createImmediateTextStream(HARNESS_CONTEXT_FAILED, "acp_preflight_failed") }
-          }
-          return { stream: bridge.createImmediateTextStream(DELIVERY_UNAVAILABLE, "delivery_unavailable") }
+          return { stream: bridge.errorStream(apiFailure(422,
+            delivery.harnessContext === null ? HARNESS_CONTEXT_FAILED : DELIVERY_UNAVAILABLE)) }
         }
-        // No fresh verified input = no ownership transfer, even after the
-        // bounded detached-output cache evicted this step. Legacy tool-only
-        // continuations likewise cannot re-dispatch their historical user.
-        if (delivery ? !delivery.inputs.length : step.length || !options.prompt.some((m) => m.role === "user")) {
-          return { stream: delivery
-            ? bridge.createImmediateTextStream("No new user message to send.", "stale_tool_step")
-            : bridge.createImmediateStopStream("stale_tool_step") }
+        // A duplicate tool step never re-dispatches its historical user.
+        if (!recovering && (delivery ? !delivery.inputs.length : step.length || !options.prompt.some(m => m.role === "user"))) {
+          return { stream: bridge.createImmediateStopStream("stale_tool_step") }
         }
         if (delivery?.skillError) {
           bridge.steering.refuseUnsent(sessionID, delivery.request)
-          return { stream: bridge.createImmediateTextStream(delivery.skillError, "acp_preflight_failed") }
+          return { stream: bridge.errorStream(apiFailure(422, delivery.skillError)) }
         }
         const history = delivery?.history ?? options.prompt
-        const frame = delivery?.frame
+        const frame = delivery?.frame ?? (recovering ? delivery?.recoveryFrame : undefined)
         const foreign = hasUnseenNonAcpAssistantHistory(history)
         const needsHandoff = foreign && !frame
         const hasHistory = delivery
           ? history.some((m) => m.role === "assistant" && m.content.length > 0 && !isLocalStatusMessage(m))
           : history.filter((m) => m.role !== "system").length > 1
-        if (delivery && existingTurn && (existingTurn.awaitingSteer || (held && existingTurn === prior)) &&
-            !needsHandoff && !changedPersona && !s.resetLock && s.proc && !s.proc.isClosed) {
-          const target = targetForRequest()
-          if (s.lastDispatchedModel === modelID && s.lastModelId === target.acpModelId && s.lastThoughtLevel === target.thoughtLevel) {
-            if (!existingTurn.awaitingSteer) bridge.handleAcceptedSteer(sessionID)
-            if (existingTurn.awaitingSteer) {
-              return { stream: bridge.resumeTurn(s, existingTurn, new Map(), delivery, target, options) }
-            }
-          }
-        }
 
         // An unload can happen while waiting on a non-ACP operation (e.g.
         // storage). Race setup only; a live prompt has its own turn/controller.
@@ -3953,7 +3577,7 @@ export class SessionBridgeManager {
         const finishSetup = delivery ? bridge.steering.setup(sessionID, delivery.request) : undefined
         s.firstUpdateMs = undefined
         options.abortSignal?.addEventListener("abort", onAbort, { once: true })
-        // Reserve the proc against idle-LRU eviction until a turn owns it.
+        // Reserve the child against idle retirement until the turn owns it.
         s.foregroundCount = (s.foregroundCount ?? 0) + 1
         bridge.notifyChanged(sessionID)
         try {
@@ -3983,10 +3607,10 @@ export class SessionBridgeManager {
         // Only switch an idle binding after any earlier prompt has settled.
         // A changed history can branch at a verified settled boundary;
         // otherwise the replacement receives a projected reconstruction.
-        const thin = frame && delivery?.inputs.flatMap(input => buildThinAcpPromptBlocks([input]))
+        const beforeSetup = setupPrefix()
         const changed = frame && s.proc && (
-          (s.sync && decision(frame, s.sync).kind === "changed") ||
-          (!s.pristine && !s.sync && (frame.past.some(g => g.checkpoint) || foreign)))
+          (beforeSetup && decision(frame, beforeSetup).kind === "changed") ||
+          (!recovering && !s.pristine && !beforeSetup && (frame.past.length > 0 || foreign)))
         if ((needsHandoff || changed) && !(s.proc && s.deferredSessionId && s.deferredSessionId === s.acpSessionId)) {
           const cwd = await wait(bridge.sessionDirectory(s))
           checkSetup()
@@ -4058,6 +3682,7 @@ export class SessionBridgeManager {
                     void settled.finally(() => {
                       if (s.pendingModelChange === modelGate) s.pendingModelChange = undefined
                       releaseModel()
+                      bridge.maybeTrackIdle(sessionID)
                     })
                   }
                   throw err
@@ -4068,10 +3693,12 @@ export class SessionBridgeManager {
                 const config = s.config!
                 if (s.lastModeApplied !== s.mode) {
                   const requested = s.mode
+                  const before = config.advertisedEfforts
                   s.lastModelId = undefined
                   await awaitModelRpc(config.applyMode(proc, acpSessionId, requested, checkOwner).then(applied => {
                     checkOwner()
                     confirmMode(s, config, requested, applied)
+                    bridge.publishEfforts(config, before)
                     s.lastModeApplied = applied
                     if (s.mode === requested) s.mode = applied
                   }))
@@ -4084,9 +3711,11 @@ export class SessionBridgeManager {
                   const expectedMode = s.mode
                   s.lastModeApplied = undefined
                   stage = "Model"
+                  const before = config.advertisedEfforts
                   await awaitModelRpc(config.applyModel(proc, acpSessionId, target, checkOwner))
                   checkOwner()
                   confirmMode(s, config, expectedMode)
+                  bridge.publishEfforts(config, before)
                   s.lastModeApplied = expectedMode
                   s.lastModelId = target.acpModelId
                   s.lastThoughtLevel = target.thoughtLevel
@@ -4103,8 +3732,7 @@ export class SessionBridgeManager {
                 }
               }
             }
-            // A concurrent mode RPC can queue behind the model gate. Never
-            // dispatch with an unconfirmed mode or a newly invalidated model.
+            // Never dispatch with an unconfirmed mode or an invalidated model.
             if (!configurationReady(s, target)) {
               throw new AcpPreflightError("Antigravity ACP configuration changed. Your prompt was not sent.")
             }
@@ -4131,17 +3759,19 @@ export class SessionBridgeManager {
         // durable projection need the legacy recent-text handoff.
         const hadFreshStart = freshSession || s.pendingFreshHandoff === true
         const sendsHandoff = needsHandoff || (hadFreshStart && hasHistory)
-        const sync = frame && decision(frame, s.sync)
+        const prefix = setupPrefix()
+        const sync = frame && decision(frame, prefix)
         if (sync?.kind === "changed") throw new AcpPreflightError("Antigravity history changed during setup. Send the request again.")
         const replayStart = frame && sync && (hadFreshStart || sync.kind === "catch-up")
           ? hadFreshStart ? 0 : sync.start : undefined
-        const replay = frame && replayStart !== undefined ? historyText(frame.past, replayStart) : ""
-        const promptBlocks = thin ?? (delivery
-          ? delivery.inputs.flatMap(input => buildThinAcpPromptBlocks([input]))
-          : buildThinAcpPromptBlocks(options.prompt))
+        const replay = frame && replayStart !== undefined ? historyBlocks(frame.past, replayStart) : []
+        const promptBlocks = recovering && !delivery?.inputs.length && (delivery || step.length)
+          ? buildThinAcpPromptBlocks([])
+          : delivery ? delivery.inputs.flatMap(input => buildThinAcpPromptBlocks([input]))
+          : buildThinAcpPromptBlocks(options.prompt)
         if (!frame && sendsHandoff) {
           // Older SDKs can expose only the visible text of historical rows.
-          const prior = delivery ? history : history.slice(0, history.findLastIndex(m => m.role === "user"))
+          const prior = delivery || (recovering && step.length) ? history : history.slice(0, history.findLastIndex(m => m.role === "user"))
           const records = prior.flatMap(m => {
             if (m.role === "system" || isLocalStatusMessage(m)) return []
             const body = m.content.flatMap(p => p.type === "text" ? [p.text] : []).join("")
@@ -4149,19 +3779,17 @@ export class SessionBridgeManager {
           })
           if (records.length) promptBlocks.unshift({ type: "text", text: `<conversation-checkpoint>\n${records.join("\n")}\n</conversation-checkpoint>` })
         }
-        const guidance = bridge.prepareGuidance(s, promptBlocks)
-        if (replay) {
-          if (frame?.past.at(-1)?.settled === false) {
+        if (replay.length) {
+          if (!recovering && frame?.past.at(-1)?.settled === false) {
             throw new AcpPreflightError("OpenCode history contains outstanding tools. Finish them before resending. Nothing was sent.")
           }
-          const images = historyImages(frame!.past, replayStart!)
-          if (images.some(b => b.type === "image") && proc.supportsImages === false) {
+          if (replay.some(b => b.type === "image") && proc.supportsImages === false) {
             throw new AcpPreflightError("The selected agent cannot replay historical images. Your prompt was not sent.")
           }
-          promptBlocks.unshift(...images)
-          promptBlocks.unshift({ type: "text", text: replay })
+          promptBlocks.unshift(...replay)
         }
-        const saved = frame && snapshot(frame, s.sync)
+        const saved = frame && snapshot(frame, prefix)
+        const wasInterrupted = s.sync?.interrupted
         replaced = s.deferredSessionId === acpSessionId
         if (saved || replaced) {
           // Publish only after reconstruction, atomically with the interrupted
@@ -4190,12 +3818,13 @@ export class SessionBridgeManager {
         bridge.preflight(s.cwd)
         const provision = s.relayOwner?.provision
         if (!provision || provision.proc !== proc || s.guidance?.agent !== bridge.launchIdentity(s) ||
+            s.profile !== bridge.desiredProfile(s) ||
             (provision.offered ?? provision.catalog).signature !== acpToolsSignatureFor(s)) {
           throw new AcpPreflightError("OpenCode harness tools changed. Your prompt was not sent.")
         }
         const turn: ActiveTurn = {
           proc, acpSessionId, generation,
-          history: frame && saved ? { state: saved, output: "", settled: frame.groups.at(-1)?.settled !== false } : undefined,
+          history: frame && saved ? { state: saved, output: "", settled: frame.groups.at(-1)?.settled !== false, wasInterrupted } : undefined,
           harness: { provision, available: stepTools(options), observations: new Map(), called: new Map() },
           primary: !!delivery,
           modelID,
@@ -4215,12 +3844,7 @@ export class SessionBridgeManager {
           if (s.stopSetup === stopSetup) {
             s.stopSetup = undefined
           }
-          if (delivery) {
-            bridge.steering.sent(sessionID, delivery.ids)
-            if (bridge.steering.takeOutputLoss(sessionID)) {
-              bridge.emitStatus(turn, "The previous response may be incomplete. Verify any tool effects before repeating work.")
-            }
-          }
+          if (delivery) bridge.steering.sent(sessionID, delivery.ids)
           const unavailable = s.contextSnapshot?.unavailableSchemas
           if (unavailable?.length) {
             bridge.emitStatus(turn, `Unsupported ACP input schema; tools unavailable: ${unavailable.join(", ")}.\n`)
@@ -4231,7 +3855,6 @@ export class SessionBridgeManager {
               process.stderr.write(`[acp-timing] prepare=${elapsed(preparingAt)}ms\n`)
             } catch {}
           }
-          if (guidance) (owner.guidance ??= []).push(guidance)
           let pending: Promise<AcpPromptResult>
           try {
             s.pristine = false
@@ -4239,7 +3862,7 @@ export class SessionBridgeManager {
           } catch (err) {
             pending = Promise.reject(err)
           }
-          bridge.trackReply(s, owner, pending, undefined, guidance)
+          bridge.trackReply(s, owner, pending)
           bridge.notifyChanged(sessionID)
         }, delivery?.request)
 
@@ -4248,52 +3871,19 @@ export class SessionBridgeManager {
           options.abortSignal?.throwIfAborted()
           if (bridge.disposed || err instanceof PluginDisposedError) return disposedResponse()
           if (err instanceof SetupSupersededError) {
-            return { stream: delivery
-              ? bridge.createImmediateTextStream(STEER_STATUS, err.steered ? "steered" : "superseded")
-              : bridge.createImmediateStopStream("superseded") }
+            return { stream: bridge.createImmediateStopStream("superseded") }
           }
-          // A timeout before resume (e.g. initialize), or an auth refusal
-          // during replacement, must not escape into Core's automatic retries.
-          const rpc = err as { acpTimeout?: unknown; acpCode?: unknown } | undefined
-          if (rpc?.acpTimeout === true || rpc?.acpCode === -32000) {
-            err = new AcpPreflightError("Could not connect to Antigravity. Please send your message again.")
-          }
-          // A reset can finish before a shared refresh rejection reaches this caller.
-          const ownsSetup = !s.resetLock && s.startGeneration === setupGeneration && s.stopSetup === stopSetup
-          if (err instanceof AcpPreflightError || err instanceof AcpProtocolError || err instanceof GuidanceError) {
-            if (ownsSetup) s.lastError = err.message
-            const raw = err instanceof AcpProtocolError ? "acp_protocol_error" : "acp_preflight_failed"
-            return { stream: bridge.createImmediateTextStream(err.message, raw) }
-          }
-          if (err instanceof AcpTransportClosedError) {
-            if (setupProc) bridge.retireProc(s, setupProc)
-            else if (!s.proc && ownsSetup && s.lastError !== TRANSPORT_LOST) {
-              s.lastError = TRANSPORT_LOST
-              bridge.notifyChanged(sessionID)
+          const error = requestFailure(err, "Could not connect to Antigravity. Please send your message again.", 503)
+          if (err instanceof AcpTransportClosedError && setupProc) bridge.retireProc(s, setupProc)
+          if (!s.resetLock && (setupGeneration === undefined || s.startGeneration === setupGeneration) && s.stopSetup === stopSetup) {
+            const kind = classifyRequestError(err)
+            if (kind && setupProc && s.proc === setupProc && s.acpSessionId) {
+              bridge.stopFailedRequest(s, setupProc, s.acpSessionId, error.message, kind)
             }
-            return { stream: bridge.createImmediateTextStream(TRANSPORT_LOST, "acp_transport_lost") }
-          }
-          if (err instanceof AcpRefreshFailedError) {
-            if (!s.proc && ownsSetup) {
-              s.lastError = err.message
-              bridge.notifyChanged(sessionID)
-            }
-            return { stream: bridge.createImmediateTextStream(err.message, "acp_refresh_failed") }
-          }
-          // A failed resume must stay local: OpenCode Core retries rejected streams.
-          if (err instanceof AcpResumeFailedError) {
-            const msg = "Could not resume the Antigravity session. Please send your message again."
-            s.lastError = msg
+            s.lastError = error.message
             bridge.notifyChanged(sessionID)
-            return { stream: bridge.createImmediateTextStream(msg, "resume_failed") }
           }
-          if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
-            const msg = err instanceof Error ? err.message : String(err)
-            s.lastError = msg
-            bridge.notifyChanged(sessionID)
-            return { stream: bridge.createImmediateTextStream(msg, "agy_unavailable") }
-          }
-          throw err
+          return { stream: bridge.errorStream(error) }
         } finally {
           finishSetup?.()
           options.abortSignal?.removeEventListener("abort", onAbort)
@@ -4302,6 +3892,7 @@ export class SessionBridgeManager {
             bridge.notifyChanged(sessionID)
           }
           s.foregroundCount = Math.max(0, (s.foregroundCount ?? 1) - 1)
+          bridge.maybeTrackIdle(sessionID)
         }
       },
     }

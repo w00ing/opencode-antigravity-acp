@@ -22,6 +22,7 @@ function host() {
   const session = { id: "one", directory: "/project", serverId: "remote", busy: false, status: "idle" }
   const model = { providerId: id }
   const calls: any[] = [], messages: string[] = [], replies: (() => any)[] = []
+  const toasts: { kind: string; args: string[] }[] = []
   const commands: Record<string, any> = {}
   const Disposing = signal()
   const Server = {
@@ -31,7 +32,10 @@ function host() {
       return { ok: true, json: { output: { sessionID: session.id, modelCount: 3 } } }
     },
   }
-  const toast = (...args: string[]) => messages.push(args.join(" "))
+  const toast = (kind: string) => (...args: string[]) => {
+    messages.push(args.join(" "))
+    toasts.push({ kind, args })
+  }
   const mod = { exports: null as any }
   // Evaluate the shipped CommonJS entry without loading a real plugin host.
   new Function("require", "module", "task", source)((name: string) => {
@@ -42,11 +46,11 @@ function host() {
     Disposing,
     services: {
       Server, Sessions: { Routed: () => session },
-      Composer: { Model: () => model }, Toast: { Info: toast, Error: toast, Success: toast },
+      Composer: { Model: () => model }, Toast: { Info: toast("info"), Error: toast("error"), Success: toast("success") },
     },
     AddCommand(spec: any) { commands[spec.slash.name] = spec },
   })
-  return { session, model, calls, messages, replies, commands, Disposing }
+  return { session, model, calls, messages, toasts, replies, commands, Disposing }
 }
 
 test("package exports the shipped native command manifest", () => {
@@ -101,6 +105,99 @@ test("busy host prevents reset; server refusals and mismatched replies never rep
   await reset()
   expect(h.calls).toHaveLength(2)
   expect(h.messages.slice(-2).every(m => m.includes("failed"))).toBe(true)
+})
+
+test("reload reports verified discovery as success, inside and outside ACP", async () => {
+  for (const active of [true, false]) {
+    const h = host()
+    if (!active) h.model.providerId = "other"
+    h.replies.push(() => ({ ok: true, json: { output: { modelCount: 5, refreshed: true } } }))
+    await h.commands["agy-reload"].run()
+    expect(h.toasts).toEqual([{ kind: "success", args: ["5 Antigravity models available"] }])
+  }
+})
+
+test("reload reports unverified discovery without success, inside and outside ACP", async () => {
+  for (const active of [true, false]) {
+    const h = host()
+    if (!active) h.model.providerId = "other"
+    h.replies.push(() => ({ ok: true, json: { data: { output: { modelCount: 3, refreshed: false } } } }))
+    await h.commands["agy-reload"].run()
+    expect(h.toasts).toEqual([{
+      kind: "info",
+      args: [
+        "Could not verify a new model list; using the previous list",
+        "3 Antigravity models available",
+      ],
+    }])
+    expect(h.toasts.some(t => t.kind === "success")).toBe(false)
+  }
+})
+
+test("reload rejects a non-boolean refreshed flag, inside and outside ACP", async () => {
+  for (const active of [true, false]) {
+    const h = host()
+    if (!active) h.model.providerId = "other"
+    h.replies.push(() => ({ ok: true, json: { output: { modelCount: 3, refreshed: "yes" } } }))
+    await h.commands["agy-reload"].run()
+    expect(h.toasts).toEqual([{
+      kind: "error",
+      args: active
+        ? ["ACP action failed", "Check the session status and try again when idle."]
+        : ["Could not reload Antigravity models"],
+    }])
+  }
+})
+
+test("reload with zero models is accurate Info, never Success, inside and outside ACP", async () => {
+  for (const refreshed of [true, false, undefined] as const) {
+    for (const active of [true, false]) {
+      const h = host()
+      if (!active) h.model.providerId = "other"
+      const output: Record<string, unknown> = { modelCount: 0 }
+      if (refreshed !== undefined) output.refreshed = refreshed
+      h.replies.push(() => ({ ok: true, json: active ? { output } : { data: { output } } }))
+      await h.commands["agy-reload"].run()
+      expect(h.toasts).toEqual([{
+        kind: "info",
+        args: [
+          "No verified Antigravity models available",
+          refreshed === false
+            ? "Could not verify a model list; check the Antigravity CLI sign-in and try /agy-reload again."
+            : "Check the Antigravity CLI sign-in and try /agy-reload again.",
+        ],
+      }])
+      expect(h.toasts.some(t => t.kind === "success")).toBe(false)
+      expect(h.messages.join(" ")).not.toContain("using the previous list")
+    }
+  }
+})
+
+test("reload rejects counts that are not nonnegative integers, inside and outside ACP", async () => {
+  const outputs: Record<string, unknown>[] = [
+    { modelCount: -1, refreshed: true },
+    { modelCount: 1.5, refreshed: true },
+    { modelCount: 0.5, refreshed: true },
+    { modelCount: Number.NaN, refreshed: true },
+    { modelCount: Number.POSITIVE_INFINITY, refreshed: true },
+    { modelCount: "3", refreshed: true },
+    { modelCount: null, refreshed: true },
+    { refreshed: true },
+  ]
+  for (const output of outputs) {
+    for (const active of [true, false]) {
+      const h = host()
+      if (!active) h.model.providerId = "other"
+      h.replies.push(() => ({ ok: true, json: { output } }))
+      await h.commands["agy-reload"].run()
+      expect(h.toasts).toEqual([{
+        kind: "error",
+        args: active
+          ? ["ACP action failed", "Check the session status and try again when idle."]
+          : ["Could not reload Antigravity models"],
+      }])
+    }
+  }
 })
 
 test.each(["route", "dispose"])("ignore duplicate reset and late result after %s", async change => {

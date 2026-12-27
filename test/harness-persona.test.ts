@@ -20,7 +20,7 @@ describe("fidelity: harnessPersona", () => {
       '{"type":"object","properties":{"accessToken":{"type":"string"},"secretKey":{"description":"optional","type":"string"}}}',
       "See /Applications/OpenCode.app/Contents/Resources/opencode-cli and opencode-go/deepseek-v4.1-flash#high.",
     ].join("\n")
-    expect(harnessPersona("lead", rules, [])).toContain(rules)
+    expect(harnessPersona(rules, [])).toContain(rules)
     const schema = { type: "object", properties: {
       accessToken: { type: "string", description: rules },
       budget: { type: "number", description: "Maximum tokens: 4096" },
@@ -71,7 +71,7 @@ describe("fidelity: harnessPersona", () => {
       "core/skill-guidance", "core/codemode-agents", "api/custom", "plugin/rules"]
     const entries = keys.map((key, i) => ({ key, text: `Rule ${i}: tools.opencode.session.move({sessionID: string})` }))
     const selected = entries.filter(x => x.key !== "core/date").map(x => x.text)
-    const body = harnessPersona("release reviewer".repeat(100), role, [
+    const body = harnessPersona(role, [
       { type: "text", text: "EXCLUDED_DEFAULT" },
       { ...context(...entries), type: "text", text: "EXCLUDED_RENDERING", providerOptions: { instructions: "EXCLUDED_PROVIDER" } },
       { type: "text", text: "Other system text" },
@@ -80,7 +80,7 @@ describe("fidelity: harnessPersona", () => {
     ])
     expect(body).toBe([`# Agent role (from OpenCode)\n${role}`, ...selected, "Other system text"].join("\n\n"))
     expect(body).not.toContain("EXCLUDED")
-    expect(harnessPersona("agent", undefined, [{ type: "text", text: "Default" }])).toBe("")
+    expect(harnessPersona(undefined, [{ type: "text", text: "Default" }])).toBe("")
   })
 
   test("paths, tokens in prose, argument signatures, model IDs and workflow controls are ordinary text", () => {
@@ -90,26 +90,26 @@ describe("fidelity: harnessPersona", () => {
       "cat .env.local", "Do not read ~/.ssh/id_rsa.", "./secrets/example", "/tmp/auth.json",
       "- opencode", "  session_move({sessionID: string, token: string, apiKey?: string})",
       'namespace: "opencode"', 'Use tools["opencode"]["worktree_list"]']
-    expect(harnessPersona("review", rules.join("\n\n"), [])).toContain(rules.join("\n\n"))
+    expect(harnessPersona(rules.join("\n\n"), [])).toContain(rules.join("\n\n"))
   })
 
   test("batch4: environment source is verbatim; fallback is one minimal line", () => {
     const sources = context({ key: "core/date", text: "don't repeat" }, { key: "core/environment", text: "OS and cwd\nverbatim" })
-    expect(harnessPersona("a", undefined, [{}, sources], "/workspace")).toBe("OS and cwd\nverbatim")
-    expect(harnessPersona("a", undefined, [{}], "/workspace")).toBe(`cwd: /workspace; OS: ${process.platform}`)
+    expect(harnessPersona(undefined, [{}, sources], "/workspace")).toBe("OS and cwd\nverbatim")
+    expect(harnessPersona(undefined, [{}], "/workspace")).toBe(`cwd: /workspace; OS: ${process.platform}`)
   })
   test("batch4: large skills, MCP and catalog are complete without a bridge byte limit", () => {
     const skills = "📚 번역 지침\n".repeat(3000)
     const mcp = "Connected server rules\n".repeat(900)
     const catalog = "tools.opencode.session.move({ sessionID: string })"
-    const body = harnessPersona("검토", "No deploys.", [{ text: "default" }, context(
+    const body = harnessPersona("No deploys.", [{ text: "default" }, context(
       { key: "core/skill-guidance", text: skills },
       { key: "core/mcp-guidance", text: mcp },
       { key: "core/codemode", text: catalog },
     )])
     expect(body).toContain([skills, mcp, catalog].join("\n\n"))
     const large = "界".repeat(1_400_000)
-    expect(harnessPersona("review", undefined, [{ text: "default" }, context({ key: "core/instructions", text: large })]) === large).toBe(true)
+    expect(harnessPersona(undefined, [{ text: "default" }, context({ key: "core/instructions", text: large })]) === large).toBe(true)
   })
 
   test("projected updates need no stored event and preserve repeated text in sequence", () => {
@@ -121,9 +121,9 @@ describe("fidelity: harnessPersona", () => {
 
   test("malformed source lists use the rendering; an empty list or single empty instruction adds nothing", () => {
     const role = "# Agent role (from OpenCode)\nreview"
-    expect(harnessPersona("x", "review", [{}, { ...context({ key: "x" }), text: "fallback" },
+    expect(harnessPersona("review", [{}, { ...context({ key: "x" }), text: "fallback" },
       { ...context(), text: "ignored" }])).toBe(role + "\n\nfallback")
-    expect(harnessPersona("x", "review", [{}, { text: "" }])).toBe(role)
+    expect(harnessPersona("review", [{}, { text: "" }])).toBe(role)
   })
 
   test("assistant fingerprints use identical bytes; JSON result evidence and schemas keep names", () => {

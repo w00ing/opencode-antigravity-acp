@@ -1,13 +1,15 @@
-import { expect, mock, test } from "bun:test"
+import { expect, mock, spyOn, test } from "bun:test"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
 import { EventEmitter } from "node:events"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { performance } from "node:perf_hooks"
 import { PassThrough } from "node:stream"
 import { setImmediate as tick } from "node:timers/promises"
 import {
-  AcpProcess, AcpProtocolError, buildModelCatalog, discoverAcpModels, hasLiveModelCatalog, resolveAcpModelTarget, type AcpProcessOptions,
+  AcpProcess, AcpProtocolError, buildModelCatalog, discoverAcpModels, hasLiveModelCatalog,
+  resolveAcpAccountScope, resolveAcpModelTarget, type AcpProcessOptions,
 } from "../src/acp-client.js"
 import { AcpSessionConfig } from "../src/acp-config.js"
 
@@ -91,6 +93,16 @@ test("fragmented v1 transcript negotiates HTTP, image, close and resume; drains 
   ])
 })
 
+test("embedded context requires an explicit true, independently of image support", async () => {
+  for (const embeddedContext of [true, false, undefined, "true"]) {
+    const { proc, init } = wire()
+    expect(proc.supportsEmbeddedContext).toBe(false)
+    await init({ promptCapabilities: { image: embeddedContext !== true, embeddedContext } })
+    expect(proc.supportsEmbeddedContext).toBe(embeddedContext === true)
+    await proc.dispose()
+  }
+})
+
 test("incompatible or absent versions close the connection before any next request", async () => {
   for (const protocolVersion of [2, 1.1, "1", undefined, null]) {
     const { proc, child, sent, reply } = wire()
@@ -143,6 +155,27 @@ test("session methods reject invalid identifiers, relative paths and malformed r
   await expect(p).rejects.toBeInstanceOf(AcpProtocolError)
 })
 
+test("account scope separates auth and installations without fingerprinting secrets", () => {
+  const env = {
+    ANTIGRAVITY_ACP_AUTH_METHOD: "oauth-personal", GEMINI_API_KEY: "secret-value",
+    AGY_BIN: "/private/bin/agy", GEMINI_CONFIG_DIR: "/private/config",
+    XDG_CONFIG_HOME: "/private/xdg", HOME: "/private/home",
+  }
+  const scope = resolveAcpAccountScope(env)
+  expect(scope).toMatch(/^[a-f0-9]+$/)
+  expect(resolveAcpAccountScope({ ...env, AGY_BIN: ` ${env.AGY_BIN} `, GEMINI_API_KEY: "rotated" })).toBe(scope)
+  for (const change of [
+    { ANTIGRAVITY_ACP_AUTH_METHOD: "oauth-business" }, { GEMINI_API_KEY: "" },
+    { AGY_BIN: "/other" }, { GEMINI_CONFIG_DIR: "/other" }, { XDG_CONFIG_HOME: "/other" }, { HOME: "/other" },
+  ]) expect(resolveAcpAccountScope({ ...env, ...change })).not.toBe(scope)
+  expect(resolveAcpAccountScope({ USERPROFILE: env.HOME })).toBe(resolveAcpAccountScope({ HOME: env.HOME }))
+})
+
+test("no advertised models means an empty catalog", () => {
+  expect(buildModelCatalog(undefined)).toEqual([])
+  expect(buildModelCatalog({ models: { availableModels: [] }, configOptions: [{ id: "model", options: [] }] })).toEqual([])
+})
+
 test("grouped selects and legacy model values compose without coercing malformed options", () => {
   const model = { id: "model", type: "select", options: [
     { group: "family", name: "Family", options: [{ value: "base", name: "Base" }] },
@@ -192,11 +225,12 @@ test("config-only efforts belong to the current model and use the advertised cus
 test("mixed catalogs keep advertised AGY IDs without inventing IDs for separate effort choices", () => {
   const models = buildModelCatalog({
     configOptions: configOnly("high"),
-    models: { availableModels: [{ modelId: "main-low" }, { modelId: "other-medium" }] },
+    models: { availableModels: [{ modelId: "main-low" }, { modelId: "other-medium" }, { modelId: "main-preview" }] },
   })
   expect(resolveAcpModelTarget(models, "main", "low").acpModelId).toBe("main-low")
   expect(resolveAcpModelTarget(models, "main", "high").acpModelId).toBe("main")
-  expect(models[1].variants.map((v) => v.id)).toEqual(["medium"])
+  expect(models.map(m => [m.id, ...m.variants.map(v => v.id)]))
+    .toEqual([["main", "low", "high"], ["other"], ["other-medium"], ["main-preview"]])
   for (const baseModelId of ["other", "unlisted"]) {
     expect(resolveAcpModelTarget(models, baseModelId, "high"))
       .toEqual({ baseModelId, acpModelId: baseModelId, thoughtLevel: "high" })
@@ -213,7 +247,7 @@ test("legacy exact config IDs outrank category aliases when building the catalog
   expect(catalog.map((m) => [m.id, ...m.variants.map((v) => v.id)])).toEqual([["legacy", "medium"]])
 })
 
-test("only an advertised combined legacy model is sent for an explicit effort", async () => {
+test("without advertised effort choices even a low suffix is a standalone model", async () => {
   const { proc, init, sent, reply } = wire()
   await init()
   const create = proc.newSession({ cwd })
@@ -225,13 +259,10 @@ test("only an advertised combined legacy model is sent for an explicit effort", 
   const setup = await create
   const models = buildModelCatalog(setup)
   const cfg = new AcpSessionConfig(setup)
-  const apply = (level: string) => cfg.applyModel(proc, sessionId, resolveAcpModelTarget(models, "main", level), () => {})
-  await expect(apply("unknown")).rejects.toThrow()
+  expect(models.map(m => [m.id, ...m.variants])).toEqual([["main"], ["other"], ["main-low"]])
+  await expect(cfg.applyModel(proc, sessionId, resolveAcpModelTarget(models, "main", "low"), () => {})).rejects.toThrow()
   expect(sent).toHaveLength(2)
-  const applying = apply("low")
-  expect(sent[2]).toMatchObject({ method: "session/set_model", params: { sessionId, modelId: "main-low" } })
-  reply(3, {})
-  await applying
+  expect(resolveAcpModelTarget(models, "main-low")).toEqual({ baseModelId: "main-low", acpModelId: "main-low" })
 })
 
 test("a same-chunk config notification reverting the setter wins before its promise continuation", async () => {
@@ -315,6 +346,123 @@ test("only session/close treats an unknown session as already closed", async () 
   const p = proc.resumeSession({ cwd, sessionId })
   send({ id: sent.length, error: missing })
   await expect(p).rejects.toMatchObject({ acpCode: -32002 })
+})
+
+const authRequired = { code: -32000, message: "Authentication required" }
+type DiscoveryFailure = { code: number; message: string; data?: object }
+
+async function discoveryFixture(options: {
+  method?: "oauth-personal" | "oauth-business"
+  advertised?: string[]
+  sessionErrors?: DiscoveryFailure[]
+  authError?: DiscoveryFailure
+} = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-discovery-auth-"))
+  const previous = process.env.ANTIGRAVITY_ACP_AUTH_METHOD
+  const request = spyOn(AcpProcess.prototype, "request")
+  try {
+    process.env.ANTIGRAVITY_ACP_AUTH_METHOD = options.method ?? "oauth-personal"
+    const binaryPath = path.join(dir, "fake-discovery")
+    fs.writeFileSync(binaryPath, `#!${process.execPath}
+const { advertised = ["oauth-personal", "oauth-business"], sessionErrors = [], authError } = ${JSON.stringify(options)}
+const rl = require("node:readline").createInterface({ input: process.stdin })
+let count = 0
+rl.on("line", line => {
+  const { id, method } = JSON.parse(line)
+  const reply = { jsonrpc: "2.0", id }
+  if (++count > 5) process.exit(1)
+  if (method === "initialize") {
+    reply.result = { protocolVersion: 1, agentCapabilities: {}, authMethods: advertised.map(id => ({ id, name: id })) }
+  } else if (method === "authenticate") {
+    if (authError) reply.error = authError
+    else reply.result = {}
+  } else if (method === "session/new") {
+    if (sessionErrors.length) reply.error = sessionErrors.shift()
+    else reply.result = { sessionId: "discovery", models: { availableModels: [{ modelId: "synthetic" }] } }
+  } else reply.error = { code: -32601, message: "Unexpected method" }
+  process.stdout.write(JSON.stringify(reply) + "\\n")
+})
+`, { mode: 0o755 })
+    const outcome = await discoverAcpModels(dir, { binaryPath }).then(
+      models => ({ ids: models.map(m => m.id), error: undefined }),
+      (error: unknown) => ({ ids: undefined, error }),
+    )
+    const calls = request.mock.calls.slice()
+    for (const [method, params] of calls) {
+      if (method === "session/new") expect(params).toEqual({ cwd: dir, mcpServers: [] })
+    }
+    return {
+      ...outcome, calls,
+      steps: calls.map(([method, params]) => method === "authenticate" ? [method, params] : method),
+    }
+  } finally {
+    request.mockRestore()
+    if (previous === undefined) delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD
+    else process.env.ANTIGRAVITY_ACP_AUTH_METHOD = previous
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+const personalHandshake = ["initialize", "session/new", ["authenticate", { methodId: "oauth-personal" }]]
+
+test("Neon #1: personal discovery without a challenge does not initiate login", async () => {
+  const result = await discoveryFixture()
+  expect(result.steps).toEqual(["initialize", "session/new"])
+  expect(result.ids).toEqual(["synthetic"])
+})
+
+test("Neon #1: personal discovery answers one auth challenge within the original 30s budget", async () => {
+  const started = performance.now()
+  const result = await discoveryFixture({ sessionErrors: [authRequired] })
+  expect(result.steps).toEqual([...personalHandshake, "session/new"])
+  expect(result.ids).toEqual(["synthetic"])
+  const budget = result.calls[0]![5]
+  expect(budget).toBeDefined()
+  expect(result.calls[0]![2]!).toBeGreaterThanOrEqual(30_000 - (performance.now() - started))
+  let remaining = 30_000
+  for (const [, , timeout, , , current] of result.calls) {
+    expect(current).toBe(budget)
+    expect(timeout!).toBeGreaterThan(0)
+    expect(timeout!).toBeLessThanOrEqual(remaining)
+    remaining = timeout!
+  }
+})
+
+test("Neon #1: a second challenge or failed authenticate ends personal discovery", async () => {
+  const twice = await discoveryFixture({ sessionErrors: [authRequired, authRequired] })
+  expect(twice.steps).toEqual([...personalHandshake, "session/new"])
+  expect(twice.error).toMatchObject({ acpCode: -32000 })
+  const failed = await discoveryFixture({ sessionErrors: [authRequired], authError: authRequired })
+  expect(failed.steps).toEqual(personalHandshake)
+  expect(failed.error).toMatchObject({ acpCode: -32000 })
+})
+
+test("Neon #1: permission and quota errors never trigger login, even inside -32000", async () => {
+  for (const [code, status] of [[403, "PERMISSION_DENIED"], [429, "RESOURCE_EXHAUSTED"]] as const) {
+    for (const failure of [
+      { code, message: status },
+      { ...authRequired, data: { code } },
+      { ...authRequired, data: { status } },
+    ]) {
+      const result = await discoveryFixture({ sessionErrors: [failure] })
+      expect(result.steps).toEqual(["initialize", "session/new"])
+      expect(result.error).toMatchObject({ acpCode: failure.code })
+    }
+  }
+})
+
+test("Neon #1: business discovery authenticates before session/new and never switches accounts", async () => {
+  const method = "oauth-business"
+  const steps = ["initialize", ["authenticate", { methodId: method }], "session/new"]
+  const success = await discoveryFixture({ method })
+  expect(success.steps).toEqual(steps)
+  expect(success.ids).toEqual(["synthetic"])
+  const challenged = await discoveryFixture({ method, sessionErrors: [authRequired] })
+  expect(challenged.steps).toEqual(steps)
+  expect(challenged.error).toMatchObject({ acpCode: -32000 })
+  const unavailable = await discoveryFixture({ method, advertised: ["oauth-personal"] })
+  expect(unavailable.steps).toEqual(["initialize"])
+  expect(unavailable.error).toBeInstanceOf(AcpProtocolError)
 })
 
 test("discovery keeps its catalog after a failed optional close", async () => {

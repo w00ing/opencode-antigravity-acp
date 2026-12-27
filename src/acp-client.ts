@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process"
+import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -36,7 +37,8 @@ function validCwd(value: unknown): boolean {
 }
 
 // After private material crosses the wire, any later error may echo it. Keep
-// only fixed diagnostics used for resume classification and circuit breakers.
+// only fixed diagnostics for resume and refusal classification. Callers can
+// also check bare 403/429 codes without inspecting the message.
 function safeRpcMessage(code: number, message: string, data: ReturnType<typeof breakerData>): string {
   // Echoed text must not turn a structured pool failure into a global one.
   if (data?.code === 403 || data?.status === "PERMISSION_DENIED") return "ACP permission denied (code 403)"
@@ -92,7 +94,7 @@ export class AcpTransportClosedError extends Error {
   }
 }
 
-// Quota is recognised only from the structured ACP error (data.status), never from message text or a bare code.
+// This predicate checks only the structured status; callers may separately check code 429.
 export function isStructuredQuotaError(err: unknown): boolean {
   const data = (err as { acpData?: unknown } | null | undefined)?.acpData
   return !!data && typeof data === "object" && (data as { status?: unknown }).status === "RESOURCE_EXHAUSTED"
@@ -155,6 +157,8 @@ export interface AcpDiscoveredModel {
   readonly id: string
   readonly name: string
   readonly family?: string
+  readonly contextWindow?: number
+  readonly hidden?: boolean
   readonly variants: readonly {
     readonly id: string
     readonly acpModelId: string
@@ -170,7 +174,7 @@ export interface AcpMcpServerHttp {
   readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>
 }
 
-export interface AcpPermissionOption {
+interface AcpPermissionOption {
   readonly optionId: string
   readonly name?: string
   readonly kind?: string
@@ -248,98 +252,6 @@ export interface AcpPromptResult {
   }
 }
 
-export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
-  {
-    id: "gemini-4-neon",
-    name: "Gemini 4 Neon",
-    family: "gemini-4-neon",
-    defaultAcpModelId: "gemini-4-neon-high",
-    variants: [
-      { id: "low", acpModelId: "gemini-4-neon-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "gemini-4-neon-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "gemini-4-neon-high", thoughtLevel: "high" },
-      { id: "xhigh", acpModelId: "gemini-4-neon-xhigh", thoughtLevel: "xhigh" },
-    ],
-  },
-  {
-    id: "gemini-4-argon",
-    name: "Gemini 4 Argon",
-    family: "gemini-4-argon",
-    defaultAcpModelId: "gemini-4-argon-medium",
-    variants: [
-      { id: "low", acpModelId: "gemini-4-argon-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "gemini-4-argon-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "gemini-4-argon-high", thoughtLevel: "high" },
-    ],
-  },
-  {
-    id: "gemini-4-hydrogen",
-    name: "Gemini 4 Hydrogen",
-    family: "gemini-4-hydrogen",
-    defaultAcpModelId: "gemini-4-hydrogen-high",
-    variants: [
-      { id: "low", acpModelId: "gemini-4-hydrogen-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "gemini-4-hydrogen-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "gemini-4-hydrogen-high", thoughtLevel: "high" },
-      { id: "xhigh", acpModelId: "gemini-4-hydrogen-xhigh", thoughtLevel: "xhigh" },
-    ],
-  },
-  {
-    id: "gemini-pro-orchestrator-neon",
-    name: "Orchestrator (Neon)",
-    family: "gemini-pro-orchestrator-neon",
-    defaultAcpModelId: "gemini-pro-orchestrator-neon",
-    variants: [],
-  },
-  {
-    id: "gemini-pro-orchestrator-g1-pro",
-    name: "Orchestrator (Argon)",
-    family: "gemini-pro-orchestrator-g1-pro",
-    defaultAcpModelId: "gemini-pro-orchestrator-g1-pro",
-    variants: [],
-  },
-  {
-    id: "gemini-3.8-flash",
-    name: "Gemini 3.8 Flash",
-    family: "gemini-3.8-flash",
-    defaultAcpModelId: "gemini-3.8-flash-medium",
-    variants: [
-      { id: "low", acpModelId: "gemini-3.8-flash-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "gemini-3.8-flash-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "gemini-3.8-flash-high", thoughtLevel: "high" },
-    ],
-  },
-  {
-    id: "claude-opus-5-5",
-    name: "Claude Opus 5.5",
-    family: "claude-opus-5-5",
-    defaultAcpModelId: "claude-opus-5-5-medium",
-    variants: [
-      { id: "low", acpModelId: "claude-opus-5-5-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "claude-opus-5-5-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "claude-opus-5-5-high", thoughtLevel: "high" },
-    ],
-  },
-  {
-    id: "claude-sonnet-5-5",
-    name: "Claude Sonnet 5.5",
-    family: "claude-sonnet-5-5",
-    defaultAcpModelId: "claude-sonnet-5-5-medium",
-    variants: [
-      { id: "low", acpModelId: "claude-sonnet-5-5-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "claude-sonnet-5-5-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "claude-sonnet-5-5-high", thoughtLevel: "high" },
-    ],
-  },
-  {
-    id: "gpt-oss-120b-medium",
-    name: "GPT-OSS 120B (Medium)",
-    family: "gpt-oss-120b-medium",
-    defaultAcpModelId: "gpt-oss-120b-medium",
-    variants: [],
-  },
-]
-
 function cleanDisplayName(raw: string | undefined, fallback: string): string {
   return (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback
 }
@@ -365,21 +277,6 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
   const { availableModels, configOptions, baseList, current } = catalogOptions(sessionResult)
   const thoughtOpt = findConfigOption(configOptions, "thought_level")
   const efforts = selectValues(thoughtOpt).map((o) => o.value)
-  const thoughtOrder = efforts.length ? efforts : ["low", "medium", "high", "xhigh"]
-
-  if (baseList.length === 0 && availableModels.length === 0) {
-    return FALLBACK_MODELS
-  }
-
-  if (baseList.length === 0) {
-    return availableModels.map((m) => ({
-      id: m.modelId,
-      name: cleanDisplayName(m.name, m.modelId),
-      family: m.modelId,
-      defaultAcpModelId: m.modelId,
-      variants: [],
-    }))
-  }
 
   const availIds = new Set(availableModels.map((m) => m.modelId))
   const baseIds = new Set(baseList.map((b) => b.value))
@@ -387,27 +284,12 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
 
   const catalog: AcpDiscoveredModel[] = baseList.map((base) => {
     const variants: Array<{ id: string; acpModelId: string; thoughtLevel?: string }> = []
-    if (availIds.has(base.value)) {
-      matchedAvailIds.add(base.value)
-    }
-
-    for (const level of thoughtOrder) {
+    for (const level of efforts) {
       const candidate = `${base.value}-${level}`
       if (availIds.has(candidate) && !baseIds.has(candidate)) {
         variants.push({ id: level, acpModelId: candidate, thoughtLevel: level })
         matchedAvailIds.add(candidate)
       }
-    }
-
-    const prefix = `${base.value}-`
-    for (const m of availableModels) {
-      if (!m.modelId.startsWith(prefix) || matchedAvailIds.has(m.modelId) || baseIds.has(m.modelId)) {
-        continue
-      }
-      const suffix = m.modelId.slice(prefix.length)
-      if (!suffix) continue
-      variants.push({ id: suffix, acpModelId: m.modelId, thoughtLevel: suffix })
-      matchedAvailIds.add(m.modelId)
     }
 
     const defaultAcpModelId = availIds.has(base.value)
@@ -588,7 +470,7 @@ function rejectBeforeWrite(err: unknown, onWrite?: (written: Promise<void>) => v
 }
 
 
-export type AcpAuthMethodId =
+type AcpAuthMethodId =
   | "oauth-personal"
   | "oauth-business"
   | "gemini-api-key"
@@ -615,7 +497,19 @@ export function resolveAcpAuthMethod(env: NodeJS.ProcessEnv = process.env): AcpA
   return "oauth-personal"
 }
 
-export interface AcpAuthenticateParams {
+export function resolveAcpAccountScope(env: NodeJS.ProcessEnv = process.env): string {
+  const scope = [
+    resolveAcpAuthMethod(env),
+    env.AGY_BIN?.trim() ?? "",
+    env.GEMINI_CONFIG_DIR?.trim() ?? "",
+    env.XDG_CONFIG_HOME?.trim() ?? "",
+    (env.HOME ?? env.USERPROFILE)?.trim() ?? "",
+    Boolean(env.GEMINI_API_KEY?.trim()),
+  ]
+  return createHash("sha256").update(JSON.stringify(scope)).digest("hex").slice(0, 32)
+}
+
+interface AcpAuthenticateParams {
   readonly methodId?: string
   readonly apiKey?: string
 }
@@ -797,7 +691,7 @@ export class AcpProcess {
   private pending = new Map<number, PendingRpc>()
   private pendingWrites = new Set<PendingWrite>()
   private interactions = new Map<string | number, { sessionId: string; cancel: () => void }>()
-  private capabilities?: { http: boolean; images: boolean; resume: boolean; close: boolean; fork: boolean }
+  private capabilities?: { http: boolean; images: boolean; embeddedContext: boolean; resume: boolean; close: boolean; fork: boolean }
   private authMethodIds?: Set<string>
   get supportsFork(): boolean {
     return !this.options.auxiliary && this.capabilities?.fork === true
@@ -806,6 +700,7 @@ export class AcpProcess {
 
   get supportsHttpMcp(): boolean { return this.capabilities?.http === true }
   get supportsImages(): boolean { return this.capabilities?.images === true }
+  get supportsEmbeddedContext(): boolean { return this.capabilities?.embeddedContext === true }
   get supportsResume(): boolean { return this.capabilities?.resume === true }
   get supportsClose(): boolean { return this.capabilities?.close === true }
   private frame = Buffer.alloc(0)
@@ -1124,6 +1019,7 @@ export class AcpProcess {
       this.capabilities = {
         http: caps?.mcpCapabilities?.http === true,
         images: caps?.promptCapabilities?.image === true,
+        embeddedContext: caps?.promptCapabilities?.embeddedContext === true,
         resume: record(caps?.sessionCapabilities?.resume),
         close: record(caps?.sessionCapabilities?.close),
         fork: record(caps?.sessionCapabilities?.fork),
@@ -1424,11 +1320,7 @@ export class AcpProcess {
     })
   }
 
-  notify(method: string, params: unknown): void {
-    this.write({ jsonrpc: "2.0", method, params })
-  }
-
-  /** Warm sessions can sit idle indefinitely before their first prompt. */
+  /** Warm sessions leave the startup budget and are retired after the idle timeout. */
   finishStartup(): void {
     this.startup = undefined
   }
@@ -1671,14 +1563,20 @@ export async function discoverAcpModels(
 ): Promise<readonly AcpDiscoveredModel[]> {
   const proc = new AcpProcess({ cwd, binaryPath: options?.binaryPath, startupBudget: new AcpStartupBudget(30_000) })
   try {
+    const methodId = resolveAcpAuthMethod()
     await proc.initialize()
-    const sess = await proc.newSession({ cwd, mcpServers: [] })
-    // An empty answer must not become FALLBACK_MODELS, which would replace a valid cached catalog.
-    const catalog = hasLiveModelCatalog(sess) ? buildModelCatalog(sess) : []
-    if (sess?.sessionId) {
-      // Discovery owns this disposable process; optional cleanup cannot invalidate its catalog.
-      await proc.closeSession(sess.sessionId).catch(() => undefined)
-    }
+    const personal = methodId === "oauth-personal"
+    if (!personal) await proc.authenticate({ methodId })
+    const create = () => proc.newSession({ cwd, mcpServers: [] })
+    const sess = await create().catch(async (error: unknown) => {
+      // The wire retains only permission/quota signals in acpData, even on an auth challenge.
+      if (!personal || !record(error) || error.acpCode !== -32000 || error.acpData) throw error
+      await proc.authenticate({ methodId })
+      return create()
+    })
+    const catalog = buildModelCatalog(sess)
+    // Discovery owns this disposable process; optional cleanup cannot invalidate its catalog.
+    await proc.closeSession(sess.sessionId).catch(() => undefined)
     return catalog
   } finally {
     await proc.dispose()

@@ -1,15 +1,16 @@
-import { afterEach, beforeEach, describe, expect, jest, mock, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
 import { createHash } from "node:crypto"
 import { EventEmitter } from "node:events"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart as Part } from "@ai-sdk/provider"
+import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3StreamPart as Part } from "@ai-sdk/provider"
 import { Effect, Queue, Stream } from "effect"
 import {
   AcpProcess,
   AcpTransportClosedError,
+  resolveAcpAccountScope,
   type AcpMcpServerHttp,
   type AcpPermissionOutcome,
   type AcpPermissionRequestParams,
@@ -18,6 +19,7 @@ import {
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
 import {
+  auxiliaryBlocks,
   hasUnseenNonAcpAssistantHistory,
   isLocalStatusMessage,
 } from "../src/history-sanitizer.js"
@@ -234,9 +236,17 @@ interface Harness {
   exit(): void
 }
 
+interface HarnessConfig {
+  image?: boolean
+  initialModel?: string
+  skipFirstList?: boolean
+  onFork?: () => void
+  resumeError?: { message: string; acpData?: { code: number }; acpCode?: number }
+}
+
 function createHarness(
   sessionState: FakeSessionState,
-  config: { image?: boolean; initialModel?: string; skipFirstList?: boolean; onFork?: () => void } = {},
+  config: HarnessConfig = {},
   auxiliary = false,
 ): Harness {
   const promptCalls: FakePromptCall[] = []
@@ -369,6 +379,10 @@ function createHarness(
       if (method === "session/new") currentSessionId = `acp-session-${++sessionState.newSessionCalls}`
       else if (typeof params.sessionId === "string" && params.sessionId.trim()) currentSessionId = params.sessionId
       else return invalid("Missing resume session ID")
+      if (method === "session/resume" && config.resumeError) {
+        send({ jsonrpc: "2.0", id, error: toRpcError(config.resumeError) })
+        return
+      }
       // agy 1.6.4 may retain the first oc client (and its authorization)
       // after session/close. Only a fresh process guarantees a fresh list.
       if (relay && params.mcpServers.length) return reply(sessionPayload(currentSessionId))
@@ -534,7 +548,7 @@ function createFakeProc(
   options: AcpProcessOptions,
   procs: FakeProc[],
   sessionState: FakeSessionState,
-  config: { image?: boolean; initialModel?: string; skipFirstList?: boolean; onFork?: () => void } = {},
+  config: HarnessConfig = {},
 ): AcpProcess {
   const harness = createHarness(sessionState, config, options.auxiliary)
   const proc = new TestAcpProcess(options, harness)
@@ -547,6 +561,7 @@ function eventBus() {
   const subscriptions: { types: string[]; queue: Queue.Queue<Delivery> }[] = []
   let seq = 0
   return {
+    subscribedTypes: () => subscriptions.flatMap(s => s.types),
     subscribe({ types }: { types: string[] }) {
       const queue = Effect.runSync(Queue.unbounded<Delivery>())
       subscriptions.push({ types, queue })
@@ -586,9 +601,6 @@ function sdkTools(tools: Record<string, { description: string; input: object }>)
   }))
 }
 
-// Strict ACP v1 sanitizes a rejected prompt's upstream message after private
-// parameters have crossed the wire; -32603 is echoed as the ACP code.
-const PROMPT_FAILED = "ACP request failed (ACP code -32603)"
 const text = (text: string) => ({ type: "text", text })
 const human = (id: string, value = id) => ({ role: "user", id, content: [text(value)] })
 type Projected = { role: string; id?: string; sessionID?: string; metadata?: Record<string, unknown>; content: any[] }
@@ -641,8 +653,7 @@ interface Fixture {
   readonly newSessionCalls: number
   setPermissionAssert(fn: (input: any) => any): void
   emit: ReturnType<typeof eventBus>["emit"]
-  enqueue(id: string, delivery?: string, type?: string, sessionID?: string, seq?: number): Promise<void>
-  inbox(action: string, inboxID: string, delivery?: string, seq?: number): Promise<void>
+  subscribedTypes: ReturnType<typeof eventBus>["subscribedTypes"]
   context(messages: Projected[], raw?: Stored[], provider?: string, context?: {
     agent?: string
     system?: readonly unknown[]
@@ -662,17 +673,14 @@ interface Fixture {
 
 async function withPluginFixture(
   run: (fixture: Fixture) => Promise<void>,
-  procConfig: {
-    image?: boolean
-    skipFirstList?: boolean
-    onFork?: () => void
-    initialModel?: string
+  procConfig: HarnessConfig & {
     agentGet?: (input: { agentID: string }) => Effect.Effect<unknown, unknown>
   } = {},
 ): Promise<void> {
   const regs: Reg[] = []
   const procs: FakeProc[] = []
   const models: any[] = []
+  let refreshProvider: () => void
   const store = new Map<string, unknown>()
   const bus = eventBus()
   const sid = "ses-steer"
@@ -683,7 +691,7 @@ async function withPluginFixture(
   const originalLoadCachedModels = SessionBridgeManager.prototype.loadCachedModels
   SessionBridgeManager.prototype.loadCachedModels = async function (this: SessionBridgeManager) {
     bridge = this
-    // No background model discovery in tests: keep the fallback catalog.
+    // Avoid external discovery. The fake peer advertises its own live catalog.
     ;(this as any).discoverModelsFn = async () => []
     return { stale: false, changed: false }
   }
@@ -698,10 +706,18 @@ async function withPluginFixture(
       hook: (name: string, fn: any, opts?: any) => (regs.push({ name, fn, opts }), Effect.void),
     },
     provider: {
-      transform: (fn: Function) => Effect.sync(() => fn({ get: () => undefined, add: (record: any) => models.push(...record.models) })),
-      reload: () => Effect.void,
+      transform: (fn: Function) => Effect.sync(() => {
+        refreshProvider = () => fn({
+          get: () => undefined,
+          add: (record: any) => models.splice(0, models.length, ...record.models),
+        })
+        refreshProvider()
+      }),
+      reload: () => Effect.sync(() => refreshProvider()),
     },
-    aisdk: { hook: () => Effect.void },
+    aisdk: {
+      hook: (name: string, fn: any, opts?: any) => (regs.push({ name: `aisdk.${name}`, fn, opts }), Effect.void),
+    },
     rpc: { register: () => Effect.void },
     event: bus,
   }
@@ -713,7 +729,9 @@ async function withPluginFixture(
           if (!bridge) throw new Error("plugin did not construct a SessionBridgeManager")
           const b = bridge
           ;(b as any).createProcFn = (options: AcpProcessOptions) => createFakeProc(options, procs, sessionState, procConfig)
-          const lm = b.createLanguageModel("gemini-4-neon")
+          const sdkInput: any = {}
+          yield* regs.find(r => r.name === "aisdk.sdk")!.fn(sdkInput)
+          const lm: Fixture["lm"] = sdkInput.sdk.languageModel("gemini-4-neon")
           const fixture: Fixture = {
             bridge: b,
             models,
@@ -730,12 +748,7 @@ async function withPluginFixture(
               permissionAssertImpl = fn
             },
             emit: bus.emit,
-            enqueue: (inboxID, delivery = "steer", type = "user", sessionID = sid, seq) =>
-              bus.emit("session.inbox.enqueued", {
-                sessionID, inboxID, item: { type, delivery, payload: { text: "UNTRUSTED_INBOX" } },
-              }, seq),
-            inbox: (action, inboxID, delivery, seq) =>
-              bus.emit(`session.inbox.${action}`, { sessionID: sid, inboxID, delivery }, seq),
+            subscribedTypes: bus.subscribedTypes,
             async context(messages, raw, provider = providerID, contextOptions = {}) {
               rawMessages = raw ?? messages.flatMap((m) => m.id ? [{ id: m.id, type: m.role }] : [])
               const input = {
@@ -745,11 +758,17 @@ async function withPluginFixture(
                 tools: contextOptions.tools ?? structuredClone(hostTools),
               }
               await Effect.runPromise(regs.find((r) => r.name === "context")!.fn(input))
+              const headers: Record<string, string> = {}
+              if (provider === providerID) {
+                await Effect.runPromise(regs.find(r => r.name === "model.request")!.fn({
+                  sessionID: sid, kind: "primary", agent: input.agent, model: input.model, headers,
+                }))
+              }
               return {
                 prompt: lower(input.messages),
                 tools: sdkTools(input.tools),
                 providerOptions: { [providerID]: input.options },
-                headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid },
+                headers,
               }
             },
             async primary(messages, abortSignal) {
@@ -811,19 +830,30 @@ function hasStatus(parts: Part[], pattern: RegExp) {
     pattern.test(parts.flatMap((d) => d.type === "text-delta" && d.id === p.id ? [d.delta] : []).join("")))
 }
 
-function expectYield(parts: Part[], partial = "") {
-  expectStop(parts)
-  const deltas = parts.filter((p) => p.type === "text-delta")
-  const visible = deltas.map((p) => p.delta).join("").trim()
-  if (partial) return expect(visible).toBe(partial)
-  expect(visible.length).toBeGreaterThan(0)
-  expect(visible.length).toBeLessThan(100)
-  expect(visible).not.toMatch(/error|failed|retry|UNTRUSTED_INBOX/i)
-  expect(parts.at(-1)).toMatchObject({ providerMetadata: { [providerID]: { localStatus: true } } })
-  expect(parts.find((p) => p.type === "text-start")?.id).toBe(deltas[0].id)
-  expect(parts.find((p) => p.type === "text-end")).toMatchObject({
-    id: deltas[0].id, providerMetadata: { [providerID]: { localStatus: true } },
+function expectApiFailure(parts: Part[], status: number, pattern: RegExp, retryAfterMs?: number) {
+  const errors = parts.filter(p => p.type === "error")
+  expect(errors).toHaveLength(1)
+  expect(parts.at(-1)).toBe(errors[0])
+  expect(parts.some(p => p.type === "finish")).toBe(false)
+  expect(hasStatus(parts, /./)).toBe(false)
+  const { error } = errors[0]
+  if (!APICallError.isInstance(error)) throw new Error("Expected an APICallError stream part")
+  expect(error.statusCode).toBe(status)
+  expect(error.isRetryable).toBe(false)
+  expect(error.message).toMatch(pattern)
+  expect(error.responseHeaders).toEqual({
+    "content-type": "application/json", "x-should-retry": "false",
+    ...(retryAfterMs !== undefined && { "retry-after-ms": String(retryAfterMs) }),
   })
+  const code = status === 403 ? "permission_denied" : status === 429 ? "insufficient_quota" : undefined
+  expect(JSON.parse(error.responseBody!)).toEqual({ error: { message: error.message, ...(code && { code }) } })
+  return error
+}
+
+async function streamedText(f: Fixture, options: LanguageModelV3CallOptions) {
+  const parts = await readAll((await f.lm.doStream(options)).stream)
+  expectStop(parts)
+  return parts.flatMap(p => p.type === "text-delta" ? [p.delta] : []).join("")
 }
 
 const initial = human("msg_a", "inspect")
@@ -912,7 +942,7 @@ function harnessInstruction(text: string) {
 }
 
 describe("harness persona context", () => {
-  test("batch4: one complete profile at launch and one whole baseline revision with the task", () =>
+  test("a whole baseline revision rotates the launch profile and never prefixes the task", () =>
     withPluginFixture(async f => {
       const body = "begin\n" + "테스트 🎋\n".repeat(18_000) + "catalog-end"
       const task = "user request ".repeat(10_000)
@@ -927,10 +957,13 @@ describe("harness persona context", () => {
       ack(p)
       expectStop(await readAll(first.stream))
       const next = await open("next", body + "-updated")
-      expect(p.promptCalls).toHaveLength(2)
-      expect((p.promptCalls[1].blocks[0] as any).text.includes(body + "-updated")).toBe(true)
-      expect(p.promptCalls[1].blocks.at(-1)).toEqual(text(task))
-      ack(p)
+      expect(p.isClosed).toBe(true)
+      expect(p.promptCalls).toHaveLength(1)
+      const replacement = f.procs[1]
+      expect(replacement.processOptions.harnessContext?.includes(body + "-updated")).toBe(true)
+      expect(replacement.processOptions.harnessContext).toContain(`cwd: ${cwd}; OS: ${process.platform}`)
+      expect(replacement.promptCalls[0].blocks).toEqual([text(task)])
+      ack(replacement)
       expectStop(await readAll(next.stream))
     }))
 
@@ -938,8 +971,10 @@ describe("harness persona context", () => {
     withPluginFixture(async f => {
       const first = await f.open()
       f.procs[0].promptCalls[0].reject(Object.assign(new Error("denied"), { acpData: { code: 403, retryAfterMs: 2500 } }))
-      expect((await readAll(first.stream)).at(-1)).toMatchObject({ finishReason: { raw: "api_error_halted" } })
+      expectApiFailure(await readAll(first.stream), 403, /permission denied/i)
+      expect(f.store.get(`antigravity-acp:session:${f.sid}`)).toMatchObject({ id: "acp-session-1" })
       const retry = await f.open({ text: "retry" })
+      expect(f.procs[1].promptCalls[0].sessionId).toBe("acp-session-1")
       expect(f.procs.at(-1)!.promptCalls.at(-1)!.blocks).toEqual([text("retry")])
       ack(f.procs.at(-1)!)
       expectStop(await readAll(retry.stream))
@@ -1045,7 +1080,7 @@ describe("harness persona context", () => {
     withPluginFixture(async f => {
       const options = await f.context([human("request")], undefined, providerID, { system: [text("default"), harnessInstruction(value)] })
       const parts = await readAll((await f.lm.doStream(options)).stream)
-      expect(hasStatus(parts, /invalid|too large/i)).toBe(true)
+      expectApiFailure(parts, 422, /invalid|too large/i)
       expect(JSON.stringify(parts)).not.toContain(value)
       expect(f.procs).toHaveLength(0)
     }))
@@ -1060,7 +1095,7 @@ describe("harness persona context", () => {
         { type: "user", id: another.id },
       ])
       const parts = await readAll((await f.lm.doStream(options)).stream)
-      expect(hasStatus(parts, /invalid|too large/i)).toBe(true)
+      expectApiFailure(parts, 422, /invalid|too large/i)
       expect(JSON.stringify(parts)).not.toContain(value)
       expect(proc.promptCalls).toHaveLength(1)
     }))
@@ -1140,49 +1175,79 @@ describe("harness persona context", () => {
 })
 
 describe("projection parity", () => {
-  test("active owners, early queued items and inbox watermarks survive other sessions", () =>
+  test("effort-only rows do not introduce boundaries or empty updates; real host changes stay in order", () =>
+    withPluginFixture(async f => {
+      const effort = { type: "effort", value: "high" }
+      const rows = [
+        initial,
+        { role: "assistant", content: [effort] },
+        { role: "system", content: [effort] },
+        { role: "system", content: [effort, text("maintain A < B")] },
+        another,
+      ]
+      const options = await f.context(rows)
+      expect(options.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([initial.id, another.id])
+      const response = await f.lm.doStream(options)
+      const proc = f.procs[0]
+      expect(proc.promptCalls[0].blocks).toEqual([
+        text("inspect"), text("<system-update>\nmaintain A &lt; B\n</system-update>"), text("same"),
+      ])
+      ack(proc)
+      expectStop(await readAll(response.stream))
+    }))
+
+  test("an attachment-only revision reopens a sent ID once, even when its text is unchanged", () =>
+    withPluginFixture(async f => {
+      const revised = { ...attached, content: [text("same"), {
+        ...image, media: { ...image.media, source: { type: "bytes", data: new Uint8Array([2]) } },
+      }] }
+      for (const row of [attached, attached, revised, revised]) {
+        const response = await f.primary([row])
+        ack(f.procs[0])
+        expectStop(await readAll(response.stream))
+      }
+      expect(f.procs[0].promptCalls.map(c => c.blocks)).toEqual([
+        [text("same"), expectedImage], [text("same"), shortImage],
+      ])
+    }))
+
+  test("active projections and sent IDs are scoped to one session until it is cleared", () =>
     withPluginFixture(async f => {
       const s = f.bridge.steering
       const opts = await f.context([initial])
-      const accepted: string[] = []
-      const observe = (sessionID: string, inboxID: string, seq: number, change = false) =>
-        s.observe(change ? "session.inbox.delivery.changed" : "session.inbox.enqueued",
-          { sessionID, inboxID, item: { type: "user", delivery: "queue" }, delivery: "steer" },
-          seq, true, id => accepted.push(id))
-      for (let i = 0; i < 514; i++) observe(f.sid, `item-${i}`, i)
       for (let i = 0; i < 260; i++) {
-        s.begin(`other-${i}`, [])
-        observe(`other-${i}`, "other", 1)
+        const other = `other-${i}`
+        s.begin(other, [])
+        s.sent(other, [initial.id])
       }
-      expect(s.delivery(f.sid, opts)?.stale).toBe(false)
-      const finish = s.setup(f.sid, Number(opts.providerOptions?.[providerID]?.acpRequest))
-      observe(f.sid, "item-0", 10, true)
-      expect(accepted).toEqual([])
-      observe(f.sid, "item-0", 514, true)
-      expect(accepted).toEqual([f.sid])
+      expect(s.pendingHuman(f.sid, opts)).toBe(true)
+      const delivery = s.delivery(f.sid, opts)!
+      expect(delivery.ids).toEqual([initial.id])
+      expect(s.pendingHuman(f.sid, opts)).toBe(false)
+      const finish = s.setup(f.sid, delivery.request)
+      s.sent(f.sid, delivery.ids)
       finish()
-      s.clear(f.sid)
       expect(s.delivery(f.sid, opts)?.stale).toBe(true)
+      const duplicate = await f.context([initial])
+      expect(s.delivery(f.sid, duplicate)?.ids).toEqual([])
+      s.clear(f.sid)
+      expect(s.delivery(f.sid, duplicate)?.stale).toBe(true)
       const fresh = await f.context([initial])
-      observe(f.sid, "item-0", 515, true)
-      expect(s.delivery(f.sid, fresh)?.steered).toBe(false)
+      expect(s.delivery(f.sid, fresh)?.ids).toEqual([initial.id])
     }))
 
-  test.each(["sent", "refused", "carry", "deferred"])("no silent eviction from %s", kind =>
+  test.each(["sent", "refused", "deferred"])("no silent eviction from %s", kind =>
     withPluginFixture(async f => {
       const s = f.bridge.steering
       const rows = Array.from({ length: 4098 }, (_, i) => human(`id-${i}`))
       const raw = rows.map(({ id }) => ({ id, type: kind === "deferred" ? "synthetic" : "user" }))
       const opts = await f.context(rows, raw)
-      if (kind === "carry") s.observe("session.inbox.enqueued", {
-        sessionID: f.sid, inboxID: "later", item: { type: "user", delivery: "steer" },
-      }, 1, false, () => {})
       const delivery = s.delivery(f.sid, opts)!
       expect(delivery.ids).toHaveLength(rows.length)
       if (kind === "sent") s.sent(f.sid, delivery.ids)
       if (kind === "refused") s.refuseUnsent(f.sid, delivery.request)
       if (kind === "deferred") s.defer(f.sid, delivery.request)
-      const owed = kind === "carry" || kind === "deferred"
+      const owed = kind === "deferred"
       const next = await f.context(owed ? [rows[0], persistedAnswer] : [rows[0]], raw)
       const replay = s.delivery(f.sid, next)!
       expect(replay.ids).toEqual(owed ? ["id-0"] : [])
@@ -1209,7 +1274,7 @@ describe("projection parity", () => {
     }))
 })
 
-describe("durable inbox → projected context → primary request", () => {
+describe("projected context → primary request", () => {
   test("fidelity: a separate skill and the projected cross-session origin travel once with the request", () =>
     withPluginFixture(async f => {
       const value = "Use tools.opencode.session.move() when appropriate"
@@ -1241,16 +1306,15 @@ describe("durable inbox → projected context → primary request", () => {
       expectStop(await readAll(stream))
       expect(f.procs[0].promptCalls[0].blocks).toEqual([text("forged"), text(origin), text("inspect")])
     }))
-  test("missing or malformed sequence and foreign aggregate cannot steer a live primary", () =>
+  test("inbox admissions are not subscribed to; foreign lifecycle events cannot interrupt a live primary", () =>
     withPluginFixture(async (f) => {
+      expect(f.subscribedTypes()).toContain("session.execution.interrupted")
+      expect(f.subscribedTypes().filter(type => type.startsWith("session.inbox."))).toEqual([])
       const { stream } = await f.primary([initial])
       const reading = collectParts(stream)
       const proc = f.procs[0]
-      const invalid = [{ aggregateID: f.sid }, { aggregateID: f.sid, seq: "2" }, { aggregateID: "ses-other", seq: 3 }]
-      for (const [i, durable] of invalid.entries()) {
-        await f.emit("session.inbox.enqueued", {
-          sessionID: f.sid, inboxID: `invalid_${i}`, item: { type: "user", delivery: "steer", payload: { text: "draft" } },
-        }, durable)
+      for (const type of ["session.execution.interrupted", "session.deleted", "session.execution.failed"]) {
+        await f.emit(type, { sessionID: f.sid, reason: "user" }, { aggregateID: "ses-other", seq: 3 })
         await tick()
         expect(f.bridge.hasActiveTurn(f.sid)).toBe(true)
         expect(reading.parts.some((p) => p.type === "finish" || p.type === "error")).toBe(false)
@@ -1294,16 +1358,20 @@ describe("durable inbox → projected context → primary request", () => {
       expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "length", raw: "max_tokens" } })
     }))
 
-  test("reasoning-only primary settling before deferred steer still yields visible local text", () =>
+  test("preparing the next context does not close a reasoning-only primary early", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.primary([initial])
       const proc = f.procs[0]
       proc.send({ sessionUpdate: "agent_thought_chunk", content: text("thinking") })
-      await f.enqueue(attached.id)
-      // The subscription consumed B, but the deferred steer hasn't run yet.
+      const options = await f.context([initial, blank, attached])
+      expect(options.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([attached.id])
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(true)
       proc.promptCalls[0].resolve({ stopReason: "end_turn" })
-      expectYield(await within(readAll(stream), 500, "settlement before steer"))
+      const parts = await within(readAll(stream), 500, "natural settlement")
+      expectStop(parts)
+      expect(hasStatus(parts, /finished without a text response/i)).toBe(true)
+      expect(parts.at(-1)).toMatchObject({ finishReason: { raw: "end_turn" } })
+      expect(parts.some(p => p.type === "reasoning-end")).toBe(true)
       await tick()
       expect(proc.promptCalls).toHaveLength(1)
     }))
@@ -1328,9 +1396,6 @@ describe("durable inbox → projected context → primary request", () => {
       const proc = f.procs[0]
       ack(proc)
       await readAll(warm.stream)
-      await f.enqueue(attached.id, "queue")
-      await f.enqueue(another.id)
-      for (const id of [attached.id, another.id]) await f.inbox("delivered", id)
       const mixed = text("tools.opencode.private()\nsame\nsession_move()")
       const secondImage = { ...image, media: { ...image.media, source: { type: "bytes", data: new Uint8Array([3]) } } }
       const options = await f.context([
@@ -1371,41 +1436,26 @@ describe("durable inbox → projected context → primary request", () => {
       expectStop(await readAll(live.stream))
     }))
 
-  test("a non-ACP projection and an idle steer changed back to queue leave the next primary alone", () =>
+  test("a non-ACP projection creates neither a bridge session nor an ACP request", () =>
     withPluginFixture(async (f) => {
       const other = await f.context([initial], undefined, "other-provider")
       expect(other.providerOptions?.[providerID]?.acpRequest).toBeUndefined()
-      await f.enqueue("pending")
-      await f.inbox("delivery.changed", "pending", "queue")
+      expect(f.bridge.hasSession(f.sid)).toBe(false)
       expect(f.procs).toHaveLength(0)
       const { stream } = await f.primary([initial])
       const proc = f.procs[0]
-      await f.inbox("delivery.changed", "pending", "queue")
       expect(proc.promptCalls.map((p) => p.blocks)).toEqual([[text("inspect")]])
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(true)
       ack(proc)
       expectStop(await readAll(stream))
     }))
 
-  test("queued, withdrawn, control and foreign admissions cannot interrupt; superseded is not Stop", () =>
+  test("a superseded execution event is not Stop; explicit user interruption still cancels", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.primary([initial])
       const proc = f.procs[0]
       const reading = collectParts(stream)
-      await f.enqueue("withdrawn", "queue")
-      await f.inbox("cancelled", "withdrawn")
-      await f.inbox("delivery.changed", "withdrawn", "steer")
-      await f.enqueue("queued", "queue")
-      await f.inbox("delivery.changed", "queued", "queue")
-      await f.enqueue("demoted")
-      await f.inbox("delivery.changed", "demoted", "queue")
-      await f.enqueue("cancelled")
-      await f.inbox("cancelled", "cancelled")
-      for (const type of ["synthetic", "move", "compaction"]) {
-        await f.enqueue(type, "steer", type)
-        await f.inbox("delivery.changed", type, "steer")
-      }
-      await f.enqueue("foreign", "steer", "user", "ses-foreign")
+      await f.emit("session.execution.interrupted", { sessionID: "ses-foreign", reason: "user" })
       await f.emit("session.execution.interrupted", { sessionID: f.sid, reason: "superseded" })
       await tick()
       expect(f.bridge.hasSession("ses-foreign")).toBe(false)
@@ -1418,38 +1468,34 @@ describe("durable inbox → projected context → primary request", () => {
       proc.promptCalls[0].resolve({ stopReason: "cancelled" })
     }))
 
-  test.each(["", "partial"])("promotion yields attached stream with prior text '%s'; stale events spare successor", (partial) =>
+  test.each(["", "partial"])("an early primary waits for the entire answer, including text after '%s'", (partial) =>
     withPluginFixture(async (f) => {
       const { stream } = await f.primary([initial])
       const proc = f.procs[0]
       if (partial) proc.send({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: partial } })
       const reading = collectParts(stream)
-      await f.enqueue(attached.id, "queue", "user", f.sid, 10)
-      expect(f.bridge.hasActiveTurn(f.sid)).toBe(true)
-      await f.inbox("delivery.changed", attached.id, "steer", 11)
-      expectYield(await within(reading.finished, 500, "attached yield"), partial)
-      expect(proc.promptCalls).toHaveLength(1)
-      await f.inbox("delivered", attached.id, undefined, 12)
-      const next = f.primary([initial, blank, attached])
+      const options = await f.context([initial, blank, attached])
+      const next = Promise.resolve(f.lm.doStream(options))
       await tick()
-      if (proc.cancelCalls.length) {
-        expect(proc.promptCalls).toHaveLength(1)
-        proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-      }
+      expect(f.bridge.hasActiveTurn(f.sid)).toBe(true)
+      expect(proc.promptCalls).toHaveLength(1)
+      expect(proc.cancelCalls).toEqual([])
+      expect(reading.parts.some(p => p.type === "finish" || p.type === "error")).toBe(false)
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text("complete") })
+      proc.promptCalls[0].resolve({ stopReason: "end_turn" })
+      const original = await within(reading.finished, 500, "complete original answer")
+      expectStop(original)
+      expect(original.at(-1)).toMatchObject({ finishReason: { raw: "end_turn" } })
+      expect(original.flatMap(p => p.type === "text-delta" ? [p.delta] : []).join("")).toBe(partial + "complete")
       const response = await within(next, 500, "successor")
       await waitFor(() => proc.promptCalls.length === 2, 500)
       expect(proc.promptCalls[1].blocks).toEqual([text("same"), expectedImage])
       expect(proc.promptCalls[1].sessionId).toBe(proc.promptCalls[0].sessionId)
       expect(f.newSessionCalls).toBe(1)
-      const cancels = proc.cancelCalls.length
-      await f.inbox("delivery.changed", attached.id, "steer", 11)
-      await f.enqueue(attached.id, "steer", "user", f.sid, 10)
-      await f.enqueue("unseen-old", "steer", "user", f.sid, 9)
-      await f.enqueue(attached.id, "steer", "user", f.sid, 13)
-      await f.emit("session.execution.interrupted", { sessionID: f.sid, reason: "superseded" }, 14)
-      await tick()
+      const duplicate = await f.lm.doStream(options)
+      expect((await readAll(duplicate.stream)).at(-1)).toMatchObject({ finishReason: { raw: "stale_request" } })
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(true)
-      expect(proc.cancelCalls).toHaveLength(cancels)
+      expect(proc.cancelCalls).toEqual([])
       proc.send({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } })
       ack(proc)
       const parts = await within(readAll(response.stream), 500, "successor finish")
@@ -1458,50 +1504,35 @@ describe("durable inbox → projected context → primary request", () => {
       expect(proc.promptCalls).toHaveLength(2)
     }))
 
-  test.each(["context", "setup"])("steer in %s carries unsent B across empty assistant to C, once and in order", (phase) =>
+  test.each(["context", "setup"])("overlapping %s dispatches each projected ID once and in order", (phase) =>
     withPluginFixture(async (f) => {
-      const history = phase === "setup" ? [initial, blank] : []
-      if (phase === "setup") {
-        const warm = await f.primary([initial])
-        ack(f.procs[0])
-        await readAll(warm.stream)
-      }
-      await f.enqueue(attached.id, "queue")
-      await f.inbox("delivered", attached.id)
-      const options = await f.context([...history, attached])
-      expect(options.providerOptions?.[providerID]?.acpRequest).toBeDefined()
+      const options = await f.context([attached])
       expect(options.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([attached.id])
-      const gate = Promise.withResolvers<void>()
-      const entered = Promise.withResolvers<void>()
-      if (phase === "setup") f.procs[0].wire.on("session/set_config_option", async (params) => {
-        if (params.configId !== "model" || params.value !== "claude-opus-5-5") return
-        entered.resolve()
-        await gate.promise
-      })
-      const model = phase === "setup" ? f.bridge.createLanguageModel("claude-opus-5-5") : f.lm
-      const stale = phase === "setup" ? model.doStream(options) : undefined
-      const boundary: Projected = { ...blank, id: "msg_yield" }
-      try {
-        if (stale) await within(entered.promise, 500, "setup")
-        await f.enqueue(another.id)
-        const result = await within(Promise.resolve(stale ?? model.doStream(options)), 500, "yield")
-        const parts = await within(readAll(result.stream), 500, "finish")
-        expectYield(parts)
-        if (phase === "setup") {
-          const providerMetadata = parts.find((p) => p.type === "text-end")?.providerMetadata
-          boundary.content = parts.filter((p) => p.type === "text-delta")
-            .map((p) => ({ ...text(p.delta), providerMetadata }))
-        }
-        expect(f.procs.flatMap((p) => p.promptCalls)).toHaveLength(history.length ? 1 : 0)
-      } finally {
-        gate.resolve()
+      const gate = phase === "setup" ? gateSetup(f) : undefined
+      const first = gate && Promise.resolve(f.lm.doStream(options))
+      if (gate) await within(gate.entered, 500, "setup entered")
+      const batch = await f.context([attached, another])
+      expect(batch.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([attached.id, another.id])
+      const next = Promise.resolve(f.lm.doStream(batch))
+      if (gate && first) {
+        await tick()
+        expect(f.procs).toHaveLength(0)
+        gate.release()
+        const a = await within(first, 500, "first setup proceeds")
+        expect(f.procs[0].promptCalls.map(c => c.blocks)).toEqual([[text("same"), expectedImage]])
+        ack(f.procs[0])
+        expectStop(await readAll(a.stream))
+      } else {
+        const stale = await f.lm.doStream(options)
+        expect((await readAll(stale.stream)).at(-1)).toMatchObject({ finishReason: { raw: "stale_request" } })
       }
-      await f.inbox("delivered", another.id)
-      const response = await model.doStream(await f.context([...history, attached, boundary, another]))
+      const response = await within(next, 500, "combined request")
       const proc = f.procs[0]
       ack(proc)
       expectStop(await within(readAll(response.stream), 500, "combined turn"))
-      expect(proc.promptCalls.slice(history.length ? 1 : 0).flatMap((call) => call.blocks))
+      expect(proc.promptCalls).toHaveLength(gate ? 2 : 1)
+      expect(proc.cancelCalls).toEqual([])
+      expect(proc.promptCalls.flatMap((call) => call.blocks))
         .toEqual([text("same"), expectedImage, text("same")])
       expect(f.newSessionCalls).toBe(1)
     }))
@@ -1549,13 +1580,19 @@ const persistedAnswer = { role: "assistant", id: "msg_answer", content: [
   { ...text("previous answer"), providerMetadata: { [providerID]: { acp: true } } },
 ] }
 
-test("host history: all models declare the host window; a provider switch keeps the long transcript", () =>
+test("host history: discovered models adopt their verified windows; switching preserves the long transcript", () =>
   withPluginFixture(async f => {
-    const model = f.models.find(m => m.id === "gemini-4-neon")
+    expect(f.models).toEqual([])
+    expect(f.bridge.getModels()).toEqual([])
     const long = human("old", "history ".repeat(60_000))
     const rows: Projected[] = [long, persistedAnswer]
     const first = await f.primary([initial])
     const proc = f.procs[0]
+    await waitFor(() => f.models.length === MODEL_OPTIONS.length)
+    for (const m of f.models) {
+      expect(m.limit).toEqual({ context: 1_000_000, input: 872_000, output: 0 })
+      expect(m.capabilities.input).toEqual(["text", "image"])
+    }
     const answer = async (stream: ReadableStream<Part>) => {
       proc.send({ sessionUpdate: "usage_update", used: 940_000, size: 1_048_576 })
       proc.promptCalls.at(-1)!.resolve({ stopReason: "end_turn", usage: { inputTokens: 939_900, outputTokens: 100 } })
@@ -1563,9 +1600,14 @@ test("host history: all models declare the host window; a provider switch keeps 
       expect(parts.at(-1)).toMatchObject({ type: "finish", usage: { inputTokens: { total: 939_900 }, outputTokens: { total: 100 } } })
     }
     await answer(first.stream)
+    const key = `antigravity-acp:model-catalog:v2:${resolveAcpAccountScope()}`
+    await waitFor(() => f.models.find(m => m.id === "gemini-4-neon")?.limit.context === 1_048_576)
+    expect(f.store.get(key)).toMatchObject({ version: 2, models: expect.arrayContaining([
+      expect.objectContaining({ id: "gemini-4-neon", contextWindow: 1_048_576 }),
+    ]) })
     for (const id of ["next", "again"]) {
-      expect(model.limit).toEqual({ context: 1_000_000, input: 872_000, output: 65_536 })
-      expect(f.models.every(m => m.limit.context === 1_000_000 && m.limit.input === 872_000)).toBe(true)
+      expect(f.models.find(m => m.id === "gemini-4-neon").limit).toEqual({ context: 1_048_576, output: 0 })
+      expect(f.models.find(m => m.id === "claude-opus-5-5").limit).toEqual({ context: 1_000_000, input: 872_000, output: 0 })
       expect(f.bridge.getState(f.sid)).toMatchObject({ contextUsed: 940_000, contextSize: 1_048_576 })
       const request = await f.primary([...rows, human(id)])
       expect(proc.promptCalls.at(-1)?.blocks).toEqual([text(id)])
@@ -1602,6 +1644,34 @@ test("host history: edited input with a reused ID replaces the old turn", () =>
     expect(sent[1].blocks).toEqual([text("edited value")])
     await send([human("same_id", "edited value")])
     expect(f.procs.flatMap(p => p.promptCalls)).toHaveLength(2)
+  }))
+
+test("host history: historical user and tool images stay beside their turns inside the checkpoint", () =>
+  withPluginFixture(async f => {
+    const tool = { id: "past_execute", name: "execute" }
+    const rows = [
+      attached,
+      { role: "assistant", content: [{ type: "tool-call", ...tool, input: { code: "inspect image" } }] },
+      { role: "tool", content: [{ type: "tool-result", ...tool, result: {
+        type: "content", value: [text("second image"), { type: "file", mime: "image/png", uri: "data:image/png;base64,Ag==" }],
+      } }] },
+      persistedAnswer,
+      human("next", "compare the two"),
+    ]
+    const response = await f.lm.doStream(await f.context(rows, durable(rows)))
+    const proc = f.procs[0]
+    expect(proc.promptCalls[0].blocks).toEqual([
+      text(expect.stringContaining("<conversation-checkpoint>")),
+      text("<user>\nsame\n</user>"), text(expect.stringContaining("Attached image:")), expectedImage,
+      text(expect.stringContaining("<tool-call>")), text(expect.stringContaining("second image")),
+      text(expect.stringContaining(tool.id)), shortImage,
+      text("<assistant>\nprevious answer\n</assistant>"), text("\n</conversation-checkpoint>"),
+      text("compare the two"),
+    ])
+    ack(proc)
+    const parts = await readAll(response.stream)
+    expectStop(parts)
+    expect(parts.some(p => p.type === "tool-call")).toBe(false)
   }))
 
 test("batch4: whole Korean checkpoint goes to a fresh worker without a synthetic continuation", () =>
@@ -1663,7 +1733,7 @@ test("batch4: aborting session/fork releases the start lock and allows reset", a
   }, { onFork: () => entered.resolve() })
 })
 
-test.each(["supersede", "abort"])("fork isolation: %s A during session/fork; B alone dispatches", async mode => {
+test.each(["before", "after"])("fork isolation: explicitly abort A %s B requests the setup lock", async mode => {
   const entered = Promise.withResolvers<void>()
   let forks = 0
   await withPluginFixture(async f => {
@@ -1688,14 +1758,16 @@ test.each(["supersede", "abort"])("fork isolation: %s A during session/fork; B a
     // for the same lock, with no intervening microtask to drain it.
     const options = await context([human("winning-B")])
     const reason = new DOMException("only A was cancelled", "AbortError")
-    if (mode === "abort") abort.abort(reason)
+    if (mode === "before") abort.abort(reason)
     const b = Promise.resolve(f.lm.doStream(options))
-    const [first, second] = await within(Promise.allSettled([a, b]), 2000, "successor setup")
-    if (mode === "abort") expect(first).toEqual({ status: "rejected", reason })
-    else {
-      if (first.status !== "fulfilled") throw first.reason
-      expect((await readAll(first.value.stream)).at(-1)).toMatchObject({ finishReason: { raw: "superseded" } })
+    if (mode === "after") {
+      await tick()
+      expect(losing.isClosed).toBe(false)
+      expect(f.procs).toHaveLength(2)
+      abort.abort(reason)
     }
+    const [first, second] = await within(Promise.allSettled([a, b]), 2000, "successor setup")
+    expect(first).toEqual({ status: "rejected", reason })
     if (second.status !== "fulfilled") throw second.reason
     expect(losing.isClosed).toBe(true)
     expect(losing.promptCalls).toHaveLength(0)
@@ -1719,10 +1791,7 @@ test("host history: cached relay wrappers cannot survive interrupted parked-tool
     const row = human("cp", "<conversation-checkpoint>\n<summary>\nRead succeeded. Finish the answer.\n</summary>\n</conversation-checkpoint>")
     const opts = await f.context([row], [{ id: "cp", type: "compaction", reason: "auto",
       status: "completed", summary: "Read succeeded. Finish the answer." } as Stored])
-    const pending = f.lm.doStream(opts)
-    await waitFor(() => step.proc.cancelCalls.length > 0, 500)
-    step.proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-    const stream = await within(Promise.resolve(pending), 500, "checkpoint handoff")
+    const stream = await within(Promise.resolve(f.lm.doStream(opts)), 500, "checkpoint handoff")
     expect((await step.relay).isError).toBe(true)
     expect(f.newSessionCalls).toBe(2)
     expect(f.procs).toHaveLength(2)
@@ -1785,15 +1854,19 @@ test("host history: unlisted relay denial recovers with a fresh child and same-I
       })))
   }, { skipFirstList: true }))
 
-test("host history: an unconfirmed dispatch cannot survive a restart as a settled prefix", () =>
+test("Neon #3: a sole cancelled dispatch keeps its stop and cannot survive a restart as a settled prefix", () =>
   withPluginFixture(async f => {
     const key = `antigravity-acp:session:${f.sid}`
     const main = await f.lm.doStream(await f.context([initial], durable([initial])))
     expect(f.store.get(key)).toMatchObject({ sync: { interrupted: true } })
     const proc = f.procs[0]
     proc.send({ sessionUpdate: "agent_message_chunk", messageId: "point", content: text("partial") })
-    proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-    await readAll(main.stream)
+    proc.promptCalls[0].resolve({ stopReason: "cancelled", usage: { inputTokens: 12, outputTokens: 2 } })
+    const parts = await readAll(main.stream)
+    expectStop(parts)
+    expect(parts.at(-1)).toMatchObject({
+      finishReason: { raw: "cancelled" }, usage: { inputTokens: { total: 12 }, outputTokens: { total: 2 } },
+    })
     const binding = f.store.get(key) as any
     expect(binding.sync.interrupted).toBe(true)
     expect(binding.sync.groups.some((g: any) => g.boundary)).toBe(false)
@@ -1830,6 +1903,39 @@ test("host history: compaction retains settled tool evidence as data, not execut
     expect(JSON.stringify(input.messages)).toContain("verified fact")
     expect(JSON.stringify(input.messages)).toMatch(/tool-call.*PRIVATE_ARGS.*tool-result/)
     expect(JSON.stringify(input.messages)).not.toMatch(/PRIVATE_BYTES|PRIVATE_SYSTEM/)
+  }))
+
+test.each(["compaction", "generate", "title"] as const)("auxiliary %s: inline files stay with their tool and never displace the host request", kind =>
+  withPluginFixture(async f => {
+    const local = { [providerID]: { localStatus: true } }
+    const file = (uri: string) => ({ type: "file", mime: "image/png", name: "shot.png", uri })
+    const result = (id: string, uri: string) => ({ type: "tool-result", id, name: "read",
+      result: { type: "content", value: [text(id), file(uri), file("https://example.invalid/remote.png")] } })
+    const template = "  Host request\n"
+    const nudge = "\nHost follow-up  "
+    const input: any = {
+      sessionID: f.sid, model: { providerID }, options: {}, system: [], messages: [
+        { role: "assistant", providerMetadata: local, content: [text("local row")] },
+        { role: "assistant", content: [text("answer"), { ...text("local part"), native: local }] },
+        { role: "tool", content: [result("first", "data:image/jpeg;charset=utf-8;base64,AQID"), result("second", "BAUG")] },
+        human("prior", template),
+        ...(kind === "compaction" ? [] : [human("request", nudge)]),
+      ],
+    }
+    await Effect.runPromise(f.regs.find(r => r.name === kind)!.fn(input))
+    const files = input.messages.flatMap((m: Projected) => m.content.filter(p => p.type === "media"))
+    expect(files.map((p: any) => p.media.source)).toEqual(["AQID", "BAUG"].map(data =>
+      ({ type: "base64", mediaType: "image/png", data })))
+    const suffix = kind === "compaction" ? [human("request", template), human("retry", nudge)] : []
+    const blocks = auxiliaryBlocks(kind, lower([...input.messages, ...suffix]))
+    const raw = kind === "compaction" ? [text(template), text("\n\n"), text(nudge)] : [text(nudge)]
+    expect(blocks.slice(-raw.length)).toEqual(raw)
+    const history = blocks.slice(0, -raw.length).map(b => b.type === "text" ? b.text : `[${b.type}]`).join("")
+    expect(history).toMatch(/^<assistant>\nanswer\n<\/assistant>\n\n<tool>\n.*first.*\[image\].*second.*\[image\]\n<\/tool>/s)
+    expect(history.endsWith(`<user>\n${template}\n</user>\n\n`)).toBe(true)
+    expect(history).not.toMatch(/local row|local part|AQID|BAUG|example\.invalid|data:image/)
+    expect(blocks.filter(b => b.type !== "text")).toEqual(["AQID", "BAUG"].map(data =>
+      ({ type: "image", mimeType: "image/png", data })))
   }))
 
 test("host history: unchanged prefixes continue, missed groups catch up, a reverted turn is not replayed", () =>
@@ -1876,7 +1982,7 @@ test.each(["manual", "auto"])("host history: %s checkpoint is authoritative, nev
     await within(Effect.runPromise(f.regs.find(r => r.name === "compaction")!.fn(input)), 500, "host hook")
     expect(input.result).toBeUndefined()
     expect(proc.promptCalls).toHaveLength(1)
-    const summary = f.lm.doGenerate({
+    const summary = streamedText(f, {
       headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": "compaction" },
       providerOptions: { [providerID]: input.options }, prompt: lower([...input.messages, human("summary")]),
     })
@@ -1885,7 +1991,7 @@ test.each(["manual", "auto"])("host history: %s checkpoint is authoritative, nev
     const body = "## Objective\n- Verify project totals."
     f.procs[1].send({ sessionUpdate: "agent_message_chunk", content: text(body) })
     ack(f.procs[1])
-    expect((await summary).content).toEqual([text(body)])
+    expect(await summary).toBe(body)
     const checkpoint = human("checkpoint", `<conversation-checkpoint>\n<summary>\n${body}\n</summary>\n<recent-context>\n${"tail ".repeat(5000)}END\n</recent-context>\n</conversation-checkpoint>`)
     const extra = reason === "auto" ? [] : [human("later")]
     const raw = [{ id: checkpoint.id, type: "compaction", reason, status: "completed", summary: body }, ...durable(extra)]
@@ -1901,12 +2007,12 @@ test.each(["manual", "auto"])("host history: %s checkpoint is authoritative, nev
   }))
 
 test.each(["legacy string", "profile pair", "atomic persona"])(
-  "ordinary upgrade from %s handles a steer, side requests and a context change", format =>
+  "ordinary upgrade from %s handles a follow-up, side requests and a context change", format =>
   withPluginFixture(async f => {
     const key = `antigravity-acp:session:${f.sid}`
     const id = "installed-session"
     const system = format === "atomic persona" ? [text("default"), harnessInstruction("INITIAL_RULE")] : []
-    const profile = harnessProfileId(harnessPersona("build", undefined, system, cwd))
+    const profile = harnessProfileId(harnessPersona(undefined, system, cwd))
     f.store.set(key, format === "legacy string" ? id : format === "profile pair" ? { profile, id } :
       { id, profile, handoff: false,
         project: createHash("sha256").update(cwd).digest("hex") })
@@ -1919,124 +2025,181 @@ test.each(["legacy string", "profile pair", "atomic persona"])(
     expect(current === id).toBe(resume)
     expect(JSON.stringify(proc.promptCalls[0].blocks).includes("previous answer")).toBe(!resume)
     proc.send({ sessionUpdate: "agent_message_chunk", content: text("working") })
-    await f.enqueue(another.id)
-    const yielded = await readAll(first.stream)
-    expectStop(yielded)
-    expect(yielded.filter(p => p.type === "text-delta").at(-1)).toMatchObject({ delta: "working" })
-    await f.inbox("delivered", another.id)
-    const steered = await request([initial, persistedAnswer, another])
+    ack(proc)
+    const original = await readAll(first.stream)
+    expectStop(original)
+    expect(original.filter(p => p.type === "text-delta").at(-1)).toMatchObject({ delta: "working" })
+    const followUp = await request([initial, persistedAnswer, another])
     await waitFor(() => proc.promptCalls.length === 2, 500)
     expect(proc.promptCalls[1]).toMatchObject({ sessionId: current, blocks: [text("same")] })
     const before = structuredClone(f.store.get(key))
     for (const kind of ["title", "generate"]) {
       const count = f.procs.length
-      const answer = f.lm.doGenerate({ prompt: lower([human("aux", kind)]),
+      const answer = streamedText(f, { prompt: lower([human("aux", kind)]),
         headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": kind } })
       await waitFor(() => !!f.procs[count]?.promptCalls.length, 500)
       const worker = f.procs[count]
       expect(worker.promptCalls[0].sessionId).not.toBe(current)
       worker.send({ sessionUpdate: "agent_message_chunk", content: text("answer") })
       ack(worker)
-      expect((await answer).content).toEqual([text("answer")])
+      expect(await answer).toBe("answer")
       expect(f.store.get(key)).toEqual(before)
     }
     ack(proc)
-    expectStop(await readAll(steered.stream))
+    expectStop(await readAll(followUp.stream))
     const last = await request([human("next")], [text("default"), harnessInstruction("NEW_RULE")])
-    expect(proc.promptCalls[2].sessionId).toBe(current)
-    expect(JSON.stringify(proc.promptCalls[2].blocks).includes("NEW_RULE")).toBe(true)
-    ack(proc)
+    const replacement = f.procs.at(-1)!
+    expect(proc.isClosed).toBe(true)
+    expect(replacement.processOptions.harnessContext).toContain("NEW_RULE")
+    expect(replacement.promptCalls[0].sessionId).not.toBe(current)
+    expect(replacement.promptCalls[0].blocks).toEqual([text("next")])
+    ack(replacement)
     expectStop(await readAll(last.stream))
-    expect(f.store.get(key)).toMatchObject({ id: current, handoff: false })
+    expect(f.store.get(key)).toMatchObject({ id: replacement.promptCalls[0].sessionId, handoff: false })
     expect(proc.cancelCalls).toHaveLength(0)
   }))
 
-async function parkPrimary(f: Fixture, action: "delivered" | "cancelled" = "delivered") {
-  const { stream } = await f.primary([initial])
-  const proc = f.procs[0]
-  const session = (f.bridge as any).sessions.get(f.sid)
-  const turn = session.activeTurn
-  proc.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
-  await f.enqueue(attached.id)
-  expectYield(await within(readAll(stream), 500, "park primary"), "previous answer")
-  expect(session.activeTurn).toBe(turn)
-  await f.inbox(action, attached.id)
-  return { proc, session, turn, history: [initial, persistedAnswer, attached] }
-}
-
-describe("parked primary output loss", () => {
-  async function capturePark(f: Fixture, withdrawn: boolean) {
-    const schedule = globalThis.setTimeout
-    const callbacks = new Map<ReturnType<typeof setTimeout>, () => void>()
-    try {
-      globalThis.setTimeout = ((fn: (...args: any[]) => void, ms?: number, ...args: any[]) => {
-        const timer = schedule(fn, ms, ...args)
-        if (ms === 10_000) callbacks.set(timer, () => fn(...args))
-        return timer
-      }) as typeof setTimeout
-      const parked = await parkPrimary(f, withdrawn ? "cancelled" : "delivered")
-      const timer = parked.turn.awaitingSteer
-      const expire = callbacks.get(timer)
-      if (!expire) throw new Error("Expected the parked reader's ten-second deadline")
-      clearTimeout(timer)
-      return { ...parked, expire }
-    } finally {
-      globalThis.setTimeout = schedule
-    }
-  }
-
-  test.each(["settled text", "withdrawn running reply", "empty", "reasoning only", "reset", "provider leave"])(
-    "%s: only lost visible output warns the next legitimate primary, once", (scenario) =>
-    withPluginFixture(async (f) => {
-      const running = scenario === "withdrawn running reply"
-      const { proc, session, turn, expire } = await capturePark(f, running)
-      if (running) {
-        proc.send({ sessionUpdate: "agent_message_chunk", content: text("PRIVATE_BUFFER") })
-        expect(turn.bufferedParts.find((p: Part) => p.type === "text-delta")).toMatchObject({ delta: "PRIVATE_BUFFER" })
-      } else {
-        if (scenario !== "empty") proc.send({
-          sessionUpdate: scenario === "reasoning only" ? "agent_thought_chunk" : "agent_message_chunk",
-          content: text("PRIVATE_BUFFER"),
+describe("parked primary recovery", () => {
+  test.each(["aborted", "failure", "text"])("%s tool result survives lossy host lowering", mode =>
+    withPluginFixture(async f => {
+      const value = { error: { type: mode === "failure" ? "failure" : "aborted" } }
+      const result = mode === "text" ? { type: "text", value: JSON.stringify(value) } : { type: "error", value }
+      const step = await detached(f, initial, result)
+      const { proc, session, turn } = step
+      const options = await f.context([...step.messages, another])
+      // The SDK erases the distinction; only the matched host result may authorize a restart.
+      expect(options.prompt[2]).toMatchObject({ content: [{ output: { type: "text", value: JSON.stringify(value) } }] })
+      const next = Promise.resolve(f.lm.doStream(options))
+      if (mode === "aborted") {
+        expect(await within(step.relay, 500, "release aborted call")).toMatchObject({
+          isError: true, content: [text("OpenCode stopped the tool step.")],
         })
-        proc.promptCalls[0].resolve({ stopReason: "end_turn" })
-        await tick()
-        expect(turn.promptSettled).toBe(true)
-      }
-      if (scenario === "provider leave") await f.context([initial], undefined, "other-provider")
-      expect(session.activeTurn).toBe(turn)
-      expire()
-      expect(session.activeTurn).toBeUndefined()
-      expect(proc.cancelCalls).toEqual(running ? ["acp-session-1"] : [])
-      if (running) {
+        expect(proc.cancelCalls).toEqual(["acp-session-1"])
+        expect(proc.promptCalls).toHaveLength(1)
         proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-        await tick()
+        await within(next, 500, "fresh turn after tool abort")
+        expect(session.activeTurn).not.toBe(turn)
+        expect(proc.promptCalls[1].blocks.at(-1)).toEqual(text("same"))
+      } else {
+        await waitFor(() => proc.promptCalls.length === 2)
+        expect(proc.cancelCalls).toEqual([])
+        expect(session.activeTurn).toBe(turn)
+        expect(proc.promptCalls[1].blocks).toEqual([text("same")])
+        proc.promptCalls[0].resolve({ stopReason: "end_turn" })
+        expect(await within(step.relay, 500, "ordinary tool result")).toEqual({
+          isError: mode === "failure", content: [text(JSON.stringify(value))],
+        })
       }
-      if (scenario === "reset") await f.bridge.resetSession(f.sid)
+      ack(proc)
+      expectStop(await readAll((await next).stream))
+      expect(f.procs).toHaveLength(1)
+      expect(proc.promptCalls).toHaveLength(2)
+      const duplicate = await f.lm.doStream(options)
+      expect((await readAll(duplicate.stream)).at(-1)).toMatchObject({ finishReason: { raw: "stale_request" } })
+      expect(proc.promptCalls).toHaveLength(2)
+    }))
 
-      const warn = running || scenario === "settled text"
-      const warning = /incomplete|verify.*tool/i
-      if (warn) {
-        const stale = await within(f.primary([initial]), 500, "already sent primary")
-        const parts = await within(readAll(stale.stream), 500, "already sent stop")
-        expectStop(parts)
-        expect(hasStatus(parts, warning)).toBe(false)
+  test.each(["fails", "aborts"])("Neon #7: an aborted tool stays interrupted when replacement setup %s before dispatch", mode =>
+    withPluginFixture(async f => {
+      const result = { type: "error", value: { error: { type: "aborted" } } }
+      const step = await detached(f, initial, result, undefined, durable([initial]))
+      const { proc, session } = step
+      const key = `antigravity-acp:session:${f.sid}`
+      const binding = { id: proc.promptCalls[0].sessionId, sync: { interrupted: true } }
+      expect(f.store.get(key)).toMatchObject(binding)
+      expect(session.sync).toMatchObject(binding.sync)
+
+      // Let cancellation settle, then fail inside actual model selection on
+      // the still-live child, before the replacement can commit a checkpoint.
+      const abort = new AbortController()
+      const selections: string[] = []
+      proc.wire.on("session/set_config_option", ({ configId, value }) => {
+        selections.push(`${configId}=${value}`)
+        if (mode === "aborts") return abort.abort()
+        throw new Error("selection failed")
+      })
+      const rows = [...step.messages, another]
+      const model = f.bridge.createLanguageModel("claude-opus-5-5")
+      const next = Promise.resolve(model.doStream({ ...await f.context(rows, durable(rows)), abortSignal: abort.signal }))
+      expect(await within(step.relay, 1500, "aborted tool release")).toMatchObject({ isError: true })
+      expect(proc.cancelCalls).toEqual([binding.id])
+      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
+      if (mode === "aborts") {
+        await expect(within(next, 1500, "aborted setup")).rejects.toHaveProperty("name", "AbortError")
+      } else {
+        const response = await within(next, 1500, "failed setup")
+        expectApiFailure(await readAll(response.stream), 422, /model selection request failed/i)
       }
-      for (const [i, user] of [running ? another : attached, human("msg_last", "next")].entries()) {
-        const { stream } = await within(f.primary([user]), 500, "next primary")
-        const active = f.procs.at(-1)!
-        active.send({ sessionUpdate: "agent_message_chunk", content: text("fresh answer") })
-        ack(active)
-        const parts = await within(readAll(stream), 500, "next answer")
-        expectStop(parts)
-        expect(hasStatus(parts, warning)).toBe(warn && i === 0)
-        expect(parts.filter((p) => p.type === "text-end" && p.providerMetadata?.[providerID]?.localStatus === true))
-          .toHaveLength(warn && i === 0 ? 1 : 0)
-        expect(parts.some((p) => p.type === "text-delta" && p.delta === "fresh answer")).toBe(true)
-        expect(parts.some((p) => p.type === "tool-call" || p.type === "tool-result")).toBe(false)
-        expect(JSON.stringify(parts)).not.toMatch(/PRIVATE_|UNTRUSTED_INBOX/)
-      }
-      expect(f.procs.flatMap((p) => p.promptCalls.map((c) => c.blocks)))
-        .toEqual([[text("inspect")], running ? [text("same")] : [text("same"), expectedImage], [text("next")]])
+      await tick()
+      expect(selections).toEqual(["model=claude-opus-5-5"])
+      expect(session.activeTurn).toBeUndefined()
+      expect(session.proc).toBe(proc)
+      expect(proc.isClosed).toBe(false)
+      expect(proc.promptCalls).toHaveLength(1)
+      expect(f.store.get(key)).toMatchObject(binding)
+      expect(session.sync).toMatchObject(binding.sync)
+    }))
+
+  test.each(["success", "quota"])("Neon #7: same-worker recovery commits the interrupted prefix only on success (%s)", mode =>
+    withPluginFixture(async f => {
+      const result = { type: "error", value: { error: { type: "aborted" } } }
+      const { proc, session, messages, relay } = await detached(f, initial, result, undefined, durable([initial]))
+      const rows = [...messages, another]
+      const key = `antigravity-acp:session:${f.sid}`
+      const opening = Promise.resolve(f.lm.doStream(await f.context(rows, durable(rows))))
+      expect(await within(relay, 1500, "release abandoned tool")).toMatchObject({ isError: true })
+      expect(session.sync.interrupted).toBe(true)
+      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
+      const next = await within(opening, 1500, "same-worker recovery")
+      expect(f.procs).toHaveLength(1)
+      expect(proc.promptCalls).toHaveLength(2)
+      const recovery = proc.promptCalls[1]
+      expect(recovery.sessionId).toBe(proc.promptCalls[0].sessionId)
+      // The live worker knows the original prompt, but not the aborted result.
+      expect(JSON.stringify(recovery.blocks)).not.toContain("inspect")
+      expect(JSON.stringify(recovery.blocks)).toMatch(/<tool-result>.*aborted/)
+      expect(recovery.blocks.at(-1)).toEqual(text("same"))
+      expect(session.sync.interrupted).toBe(true)
+      expect(f.store.get(key)).toMatchObject({ sync: { interrupted: true } })
+      if (mode === "quota") recovery.reject(Object.assign(new Error("quota"), { acpData: { code: 429 } }))
+      else recovery.resolve({ stopReason: "end_turn" })
+      const parts = await within(readAll(next.stream), 1500, "recovery result")
+      if (mode === "quota") expectApiFailure(parts, 429, /quota/i)
+      else expectStop(parts)
+      expect(session.sync.interrupted ?? false).toBe(mode === "quota")
+      expect(f.store.get(key)).toMatchObject({ sync: session.sync })
+    }))
+
+  test.each(["absent", "wrong ID", "absent with user"])("%s result rebuilds once in the same request", mode =>
+    withPluginFixture(async f => {
+      const step = await detached(f)
+      const [user, call, result] = step.messages
+      const rows: Projected[] = [user, call]
+      if (mode === "wrong ID") rows.push({ role: "tool", content: [{ ...result.content[0], id: "other" }] })
+      if (mode === "absent with user") rows.push(attached)
+      const options = await f.context(rows)
+      const next = await within(Promise.resolve(f.lm.doStream(options)), 500, "inline rebuild")
+      expect(await step.relay).toMatchObject({ isError: true })
+      expect(step.proc.isClosed).toBe(true)
+      expect(f.newSessionCalls).toBe(2)
+      const fresh = f.procs[1]
+      expect(fresh.promptCalls).toHaveLength(1)
+      const blocks = fresh.promptCalls[0].blocks
+      const evidence = JSON.stringify(blocks)
+      expect(evidence).toContain("<conversation-checkpoint>")
+      expect(evidence).toContain("<tool-call>")
+      expect(evidence).toContain(result.content[0].id)
+      expect(evidence).toContain("inspect")
+      if (mode === "absent with user") expect(blocks.slice(-2)).toEqual([text("same"), expectedImage])
+      fresh.send({ sessionUpdate: "agent_message_chunk", content: text("recovered") })
+      ack(fresh)
+      const parts = await readAll(next.stream)
+      expectStop(parts)
+      expect(parts.some(p => p.type === "tool-call")).toBe(false)
+      expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["recovered"])
+      const repeat = await f.primary(rows)
+      expect((await readAll(repeat.stream)).at(-1)).toMatchObject({ finishReason: { raw: "stale_tool_step" } })
+      expect(fresh.promptCalls).toHaveLength(1)
     }))
 })
 
@@ -2066,15 +2229,13 @@ describe("primary replay fences", () => {
       const proc = f.procs[0]
       expect(proc.promptCalls.map((p) => p.blocks)).toEqual([[text("inspect")]])
       proc.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
-      await f.enqueue(another.id)
-      expectYield(await within(readAll(first.stream), 500, "post-reset steer"), "previous answer")
-      await f.inbox("delivered", another.id)
       const opts = await f.context([initial, persistedAnswer, another])
       expect(opts.prompt[0]).toMatchObject({ role: "user", content: [text("inspect")] })
       expect(opts.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([another.id])
-      proc.promptCalls[0].resolve({ stopReason: proc.cancelCalls.length ? "cancelled" : "end_turn" })
+      expect(proc.cancelCalls).toEqual([])
+      ack(proc)
+      expectStop(await readAll(first.stream))
       const second = await f.lm.doStream(opts)
-      // The resumed harness reader rechecks the project before writing the steer.
       await waitFor(() => proc.promptCalls.length === 2, 500)
       expect(proc.promptCalls.map((p) => p.blocks)).toEqual([[text("inspect")], [text("same")]])
       ack(proc)
@@ -2138,7 +2299,7 @@ describe("primary replay fences", () => {
       expectStop(await readAll(next.stream))
     }))
 
-  test("idle admission after delivery does not revive a verified unsent prompt", () =>
+  test("the next context does not revive a verified but unsent prompt", () =>
     withPluginFixture(async (f) => {
       const blocked = human("msg_blocked", "never resend")
       const opts = await f.context([blocked])
@@ -2148,9 +2309,6 @@ describe("primary replay fences", () => {
       ] }
       expect(f.bridge.steering.delivery(f.sid, opts)?.ids).toEqual([blocked.id])
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
-      await f.enqueue(another.id)
-      await tick()
-      await f.inbox("delivered", another.id)
       const ready = await f.context([blocked, marker, another])
       expect(ready.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([another.id])
       expect(f.bridge.steering.delivery(f.sid, ready)?.ids).toEqual([another.id])
@@ -2158,32 +2316,25 @@ describe("primary replay fences", () => {
 })
 
 describe("overlapping primary replies", () => {
-  test.each(["primary rejects", "steer rejects", "steer finishes first"])("guidance review: %s advances only the confirmed prefix", outcome =>
+  test.each(["primary rejects", "steer rejects", "steer finishes first"])("Neon #2: same-agent guidance waits for the parked turn to finish: %s", outcome =>
     withPluginFixture(async f => {
-      const first = await f.primary([human("seed")])
-      const proc = f.procs[0]
-      ack(proc)
-      expectStop(await readAll(first.stream))
-      const key = `antigravity-acp:session:${f.sid}`
-      const before = structuredClone(f.store.get(key))
+      const step = await detached(f, initial, undefined, { system: [text("default"), harnessInstruction("FIRST_BASELINE")] })
+      const { proc } = step
       const context = { system: [text("default"), harnessInstruction("NEW_BASELINE")] }
-      const a = await f.lm.doStream(await f.context([initial], undefined, providerID, context))
-      expect(JSON.stringify(proc.promptCalls[1].blocks)).toContain("NEW_BASELINE")
-      proc.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
-      await f.enqueue(another.id)
-      expectYield(await readAll(a.stream), "previous answer")
-      await f.inbox("delivered", another.id)
       const delta = { id: "change", type: "system", text: "NEW_SKILL", metadata: {
         notice: "instructions", instructionSources: ["core/skill-guidance"],
       } }
-      const request = async (row: Projected) => f.lm.doStream(await f.context([
-        initial, persistedAnswer, { role: "system", content: [text(delta.text)] }, row,
-      ], [{ id: initial.id, type: "user" }, { id: persistedAnswer.id, type: "assistant" }, delta,
-        { id: row.id!, type: "user" }], providerID, context))
-      const b = await request(another)
+      const rows = [...step.messages, { role: "system", content: [text(delta.text)] }, another]
+      const b = await f.lm.doStream(await f.context(rows, [
+        { id: initial.id, type: "user" }, delta, { id: another.id, type: "user" },
+      ], providerID, context))
       const reading = readAll(b.stream)
-      await waitFor(() => proc.promptCalls.length === 4)
-      const [primary, update, steer] = proc.promptCalls.slice(1)
+      await waitFor(() => proc.promptCalls.length === 3)
+      expect(f.procs).toHaveLength(1)
+      expect(step.session.activeTurn).toBe(step.turn)
+      expect(proc.processOptions.harnessContext).toContain("FIRST_BASELINE")
+      expect(proc.processOptions.harnessContext).not.toContain("NEW_BASELINE")
+      const [primary, update, steer] = proc.promptCalls
       expect(update.blocks).toEqual([text("<system-update>\nNEW_SKILL\n</system-update>")])
       expect(steer.blocks).toEqual([text("same")])
       update.resolve({ stopReason: "end_turn" })
@@ -2194,67 +2345,68 @@ describe("overlapping primary replies", () => {
       } else {
         steer.resolve({ stopReason: "end_turn" })
         await tick()
-        expect(f.store.get(key)).toEqual(before)
+        expect(f.procs).toHaveLength(1)
         if (outcome === "primary rejects") primary.reject(new Error("rejected first"))
         else primary.resolve({ stopReason: "end_turn" })
       }
-      await within(reading, 500, "settle both deliveries")
-      const next = await request(human("later"))
-      const blocks = JSON.stringify(proc.promptCalls.at(-1)!.blocks)
-      expect(blocks).toContain("later")
-      expect(blocks.includes("NEW_BASELINE")).toBe(outcome === "primary rejects")
-      expect(blocks).not.toContain("NEW_SKILL")
-      ack(proc)
+      const parts = await within(reading, 500, "settle both deliveries")
+      if (outcome === "steer finishes first") expectStop(parts)
+      else expectApiFailure(parts, 502, outcome === "primary rejects" ? /complete the turn/i : /confirm delivery/i)
+      expect(await step.relay).toEqual({ content: [text("real result"), shortImage], isError: false })
+      const next = await f.lm.doStream(await f.context([human("later")], undefined, providerID, context))
+      expect(proc.isClosed).toBe(true)
+      expect(f.procs).toHaveLength(2)
+      const fresh = f.procs[1]
+      expect(fresh.processOptions.harnessContext).toContain("NEW_BASELINE")
+      expect(fresh.promptCalls[0].blocks).toEqual([text("later")])
+      ack(fresh)
       expectStop(await readAll(next.stream))
     }))
 
-  test("parked A failure reaches steered B once before C dispatches alone", () =>
+  test.each([403, 429, 502])("A's %i failure cannot swallow B while it waits for the next boundary", code =>
     withPluginFixture(async (f) => {
-      const { proc, session, history } = await parkPrimary(f)
-      proc.promptCalls[0].reject(new Error("PRIVATE_ORIGINAL_FAILURE"))
-      await within(session.settlingPrompt, 500, "parked A rejection")
-      expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
-      const b = await f.context(history)
+      const first = await f.primary([initial])
+      const proc = f.procs[0]
+      const b = await f.context([initial, attached])
       expect(b.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([attached.id])
-      const c = human("msg_c", "only C")
-      await f.enqueue(c.id)
-      await f.inbox("delivered", c.id)
-      const failed = await within(Promise.resolve(f.lm.doStream(b)), 500, "steered B")
-      const parts = await within(readAll(failed.stream), 500, "A failure and B refusal")
-      expectStop(parts)
-      expect(parts.at(-1)).toMatchObject({ finishReason: { raw: "acp_prompt_failed" } })
-      expect(hasStatus(parts, /ACP request failed \(ACP code -32603\)/)).toBe(true)
-      expect(hasStatus(parts, /follow-up was not sent.*resend/i)).toBe(true)
-      expect(JSON.stringify(parts)).not.toMatch(/PRIVATE_ORIGINAL_FAILURE|Continuing with your new message/)
+      const pending = Promise.resolve(f.lm.doStream(b))
+      await tick()
       expect(proc.promptCalls).toHaveLength(1)
-
-      const opts = await f.context([...history, c])
-      expect(opts.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([c.id])
-      const next = await within(Promise.resolve(f.lm.doStream(opts)), 500, "C dispatch")
+      expect(proc.cancelCalls).toEqual([])
+      proc.promptCalls[0].reject(Object.assign(new Error("PRIVATE_ORIGINAL_FAILURE"), { acpData: { code } }))
+      const parts = await within(readAll(first.stream), 500, "A failure")
+      expectApiFailure(parts, code, code === 403 ? /permission/i : code === 429 ? /quota/i : /complete the turn/i)
+      expect(JSON.stringify(parts)).not.toContain("PRIVATE_ORIGINAL_FAILURE")
+      const next = await within(pending, 500, "B dispatch")
+      const current = f.procs.at(-1)!
       const stale = await within(Promise.resolve(f.lm.doStream(b)), 500, "stale B")
       const staleParts = await within(readAll(stale.stream), 500, "stale B stop")
       expectStop(staleParts)
       expect(staleParts.at(-1)).toMatchObject({ finishReason: { raw: "stale_request" } })
       expect(hasStatus(staleParts, /failed|not sent/i)).toBe(false)
-      expect(f.procs.flatMap((p) => p.promptCalls.map((call) => call.blocks))).toEqual([[text("inspect")], [text("only C")]])
-      proc.send({ sessionUpdate: "agent_message_chunk", content: text("C answer") })
-      ack(proc)
-      const final = await within(readAll(next.stream), 500, "C completion")
+      expect(f.procs.flatMap((p) => p.promptCalls.map((call) => call.blocks))).toEqual([[text("inspect")], [text("same"), expectedImage]])
+      current.send({ sessionUpdate: "agent_message_chunk", content: text("B answer") })
+      ack(current)
+      const final = await within(readAll(next.stream), 500, "B completion")
       expectStop(final)
-      expect(final.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["C answer"])
+      expect(final.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["B answer"])
       expect(proc.cancelCalls).toHaveLength(0)
     }))
 
   test.each([
-    ["A first", 0, "end_turn", "max_tokens", 1],
-    ["B first", 1, "end_turn", "max_tokens", 1],
-    ["earlier A hits length", 0, "max_tokens", "end_turn", 0],
-    ["latest dispatch wins", 1, "end_turn", "end_turn", 1],
-    ["B rejects after A", 0, "end_turn", "reject", 0],
-  ] satisfies [string, number, string, string, number][])("%s: pair the winning stop with only its own usage", (_, first, a, b, winner) =>
+    ["A stops before B hits length", 0, "end_turn", "max_tokens"],
+    ["A stops after B hits length", 1, "end_turn", "max_tokens"],
+    ["A hits length before B stops", 0, "max_tokens", "end_turn"],
+    ["A hits length after B stops", 1, "max_tokens", "end_turn"],
+    ["both stop, B replies first", 1, "end_turn", "end_turn"],
+    ["A is cancelled after B stops", 1, "cancelled", "end_turn"],
+    ["B rejects after A", 0, "end_turn", "reject"],
+  ] satisfies [string, number, string, string][])("Neon #3: latest dispatch owns the finish and usage when %s", (_, first, a, b) =>
     withPluginFixture(async (f) => {
-      const { proc, history } = await parkPrimary(f)
-      const reading = collectParts((await f.primary(history)).stream)
+      const { proc, messages, relay, session } = await detached(f, initial, undefined, undefined, durable([initial]))
+      const rows = [...messages, attached]
+      const reading = collectParts((await f.lm.doStream(await f.context(rows, durable(rows)))).stream)
+      await waitFor(() => proc.promptCalls.length === 2)
       const replies = [
         { stopReason: a, usage: { inputTokens: 11, outputTokens: 3 } },
         { stopReason: b, usage: { input_tokens: 42, output_tokens: 27 } },
@@ -2266,45 +2418,42 @@ describe("overlapping primary replies", () => {
       if (b === "reject") proc.promptCalls[1].reject(new Error("supplement rejected"))
       else proc.promptCalls[1 - first].resolve(replies[1 - first])
       const parts = await within(reading.finished, 500, "overlapping replies")
-      if (b === "reject") expect(hasStatus(parts, /confirm|resend/i)).toBe(true)
-      const raw = replies[winner].stopReason
+      expect(await relay).toMatchObject({ isError: false })
+      if (b === "reject") {
+        expectApiFailure(parts, 502, /confirm delivery/i)
+        return
+      }
       expect(parts.filter((p) => p.type === "finish")).toHaveLength(1)
       expect(parts.at(-1)).toMatchObject({
-        type: "finish", finishReason: { unified: raw === "max_tokens" ? "length" : "stop", raw },
-        usage: { inputTokens: { total: winner ? 42 : 11 }, outputTokens: { total: winner ? 27 : 3 } },
+        type: "finish", finishReason: { unified: b === "max_tokens" ? "length" : "stop", raw: b },
+        usage: { inputTokens: { total: 42 }, outputTokens: { total: 27 } },
       })
+      expect(session.sync.interrupted ?? false).toBe(b === "max_tokens")
     }))
 
-  test("a second yield and rejected supplement cannot charge the same winning reply twice", () =>
+  test("Neon #3: a cancelled follow-up cannot fabricate a finish from the original prompt's length result", () =>
     withPluginFixture(async (f) => {
-      const { proc, history, session, turn } = await parkPrimary(f)
-      const b = await f.primary(history)
-      proc.promptCalls[1].resolve({ stopReason: "max_tokens", usage: { inputTokens: 42, outputTokens: 27 } })
-      await tick()
-      await f.enqueue(another.id)
-      const yielded = await within(readAll(b.stream), 500, "second yield")
-      expectYield(yielded)
-      await f.inbox("delivered", another.id)
-      const c = await f.primary([...history, blank, another])
-      expect(session.activeTurn).toBe(turn)
-      proc.promptCalls[0].resolve({ stopReason: "end_turn", usage: { inputTokens: 11, outputTokens: 3 } })
-      proc.promptCalls[2].reject(new Error("supplement rejected"))
-      const final = await within(readAll(c.stream), 500, "third reader")
-      expect(hasStatus(final, /confirm|resend/i)).toBe(true)
-      expect(final.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "length", raw: "max_tokens" } })
-      const finishes = [...yielded, ...final].filter((p) => p.type === "finish")
-      expect(finishes.map((p) => p.usage.inputTokens.total).filter(Boolean)).toEqual([42])
-      expect(finishes.map((p) => p.usage.outputTokens.total).filter(Boolean)).toEqual([27])
+      const { proc, messages, relay } = await detached(f)
+      const b = await f.primary([...messages, attached])
+      await waitFor(() => proc.promptCalls.length === 2)
+      proc.promptCalls[0].resolve({ stopReason: "max_tokens", usage: { inputTokens: 42, outputTokens: 27 } })
+      expect(await relay).toMatchObject({ isError: false })
+      proc.promptCalls[1].resolve({ stopReason: "cancelled" })
+      expectApiFailure(await readAll(b.stream), 502, /confirm delivery/i)
+      expect(proc.cancelCalls).toEqual(["acp-session-1"])
     }))
 
   test("a fresh owner drops the previous length result and uses the last cumulative context sample only as fallback", () =>
     withPluginFixture(async (f) => {
-      const { proc, history, session } = await parkPrimary(f)
+      const { proc, messages, session, relay } = await detached(f)
+      proc.send({ sessionUpdate: "usage_update", used: 200, size: 500 })
       proc.promptCalls[0].resolve({ stopReason: "max_tokens", usage: { inputTokens: 11, outputTokens: 3 } })
       await tick()
       expect(session.settlingOwner).toBeUndefined()
-      const b = await f.primary(history)
+      const b = await f.primary([...messages, attached])
+      expect(await relay).toMatchObject({ isError: false })
       for (const used of [70, 92]) proc.send({ sessionUpdate: "usage_update", used })
+      proc.send({ sessionUpdate: "usage_update", used: 900, size: 500 })
       proc.promptCalls[1].resolve({ stopReason: "end_turn" })
       const parts = await within(readAll(b.stream), 500, "fresh owner fallback")
       expectStop(parts)
@@ -2313,13 +2462,14 @@ describe("overlapping primary replies", () => {
 
   test("a resumed reader after settlement reports its own length finish and usage", () =>
     withPluginFixture(async (f) => {
-      const { proc, session, turn, history } = await parkPrimary(f)
+      const { proc, session, turn, messages, relay } = await detached(f)
       const ownerA = f.bridge.mcpRelay["handlers"].turnOwner?.(f.sid)
       expect(ownerA !== undefined).toBe(true)
       proc.promptCalls[0].resolve({ stopReason: "end_turn", usage: { inputTokens: 11, outputTokens: 3 } })
       await tick()
       expect(session.settlingOwner === undefined).toBe(true)
-      const b = await f.primary(history)
+      const b = await f.primary([...messages, attached])
+      expect(await relay).toMatchObject({ isError: false })
       expect(session.activeTurn === turn).toBe(true)
       expect(session.settlingOwner !== undefined).toBe(true)
       const ownerB = f.bridge.mcpRelay["handlers"].turnOwner?.(f.sid)
@@ -2333,35 +2483,23 @@ describe("overlapping primary replies", () => {
       })
     }))
 
-  test("rejected steer replies warn once per batch, not once per live turn", () =>
+  test("two rejected follow-ups surface one error, without replaying the batch on the next turn", () =>
     withPluginFixture(async (f) => {
-      const { proc, session, turn, history } = await parkPrimary(f)
-      await f.enqueue(another.id)
-      await f.inbox("delivered", another.id)
-      const rows = [...history, another]
+      const { proc, session, messages, relay } = await detached(f)
+      const rows = [...messages, attached, another]
       const first = await f.primary(rows)
-      expect(proc.promptCalls).toHaveLength(3)
+      await waitFor(() => proc.promptCalls.length === 3)
       for (const call of proc.promptCalls.slice(1)) call.reject(new Error("first batch failed"))
-      await tick()
+      expectApiFailure(await readAll(first.stream), 502, /confirm delivery/i)
+      expect(await relay).toMatchObject({ isError: false })
+      expect(session.activeTurn).toBeUndefined()
+      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
       const last = human("msg_d", "last")
-      await f.enqueue(last.id)
-      const parts = await within(readAll(first.stream), 500, "first batch")
-      await f.inbox("delivered", last.id)
-      const second = await f.primary([...rows, { ...persistedAnswer, id: "msg_second" }, last])
-      expect(session.activeTurn).toBe(turn)
+      const second = await f.primary([...rows, last])
       expect(proc.promptCalls[3].blocks).toEqual([text("last")])
-      proc.promptCalls[3].reject(new Error("second batch failed"))
-      await tick()
-      proc.send({ sessionUpdate: "agent_message_chunk", content: text("main survived") })
-      proc.promptCalls[0].resolve({ stopReason: "end_turn" })
-      const final = await within(readAll(second.stream), 500, "second batch")
-      for (const batch of [parts, final]) {
-        expectStop(batch)
-        expect(hasStatus(batch, /confirm|failed|resend|not sent/i)).toBe(true)
-        expect(batch.filter((p) => p.type === "text-delta" && /confirm|failed|resend|not sent/i.test(p.delta))).toHaveLength(1)
-      }
-      expect(final.some((p) => p.type === "text-delta" && p.delta === "main survived")).toBe(true)
-      expect(proc.cancelCalls).toHaveLength(0)
+      ack(proc)
+      expectStop(await readAll(second.stream))
+      expect(proc.cancelCalls).toHaveLength(1)
       expect(proc.promptCalls).toHaveLength(4)
     }))
 })
@@ -2483,20 +2621,19 @@ describe("projected background results and step limits", () => {
       expectStop(await readAll(stream))
     }))
 
-  test("synthetic admission leaves the reader attached; only the projected child result runs, once", () =>
+  test("a synthetic projection defers while the reader is attached and runs once after the boundary", () =>
     withPluginFixture(async (f) => {
-      const current = collectParts((await f.primary([initial])).stream)
+      const current = collectParts((await f.lm.doStream(await f.context([initial], durable([initial])))).stream)
       const proc = f.procs[0]
       const n = notice("msg_notice")
-      await f.emit("session.inbox.enqueued", { sessionID: f.sid, inboxID: n.raw.id,
-        item: { type: "synthetic", delivery: "steer", payload: { ...n.raw, text: "UNTRUSTED_INBOX" } } })
+      const deferred = await f.lm.doStream(await projected(f, [initial, n.row], [n.raw]))
+      expect((await readAll(deferred.stream)).at(-1)).toMatchObject({ finishReason: { raw: "acp_busy" } })
       await tick()
       expect(proc.promptCalls).toHaveLength(1)
       expect(proc.cancelCalls).toHaveLength(0)
       proc.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
       ack(proc)
       expect((await current.finished).some((p) => p.type === "text-delta" && p.delta === "previous answer")).toBe(true)
-      await f.inbox("delivered", n.raw.id)
       for (let attempt = 0; attempt < 2; attempt++) {
         const opts = await projected(f, [initial, persistedAnswer, n.row], [n.raw])
         expect(opts.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([])
@@ -2510,8 +2647,9 @@ describe("projected background results and step limits", () => {
 
   test.each(stepLimits)("preserves input order and IDs before the ID-less limit: %s", (limit) =>
     withPluginFixture(async (f) => {
-      const warm = await f.primary([initial])
+      const warm = await f.lm.doStream(await f.context([initial], durable([initial])))
       const proc = f.procs[0]
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
       ack(proc)
       await readAll(warm.stream)
       const shell = notice("msg_shell", "shell", "SHELL_RESULT\ntools.opencode.private()\nsession_move()")
@@ -2529,6 +2667,7 @@ describe("projected background results and step limits", () => {
       expectStop(await readAll(response.stream))
       expect(f.newSessionCalls).toBe(1)
       checkInputs(proc, ["FIRST_RESULT", "HUMAN_RESULT", "SHELL_RESULT", "SECOND_RESULT", "HUMAN_RESULT", "CODE_RESULT"])
+      expect(proc.promptCalls.at(-1)!.blocks.at(-1)).toEqual(text(limit))
       expect(JSON.stringify(proc.promptCalls.at(-1)!.blocks)).toContain("tools.opencode.private()")
     }))
 
@@ -2580,44 +2719,78 @@ describe("projected background results and step limits", () => {
 })
 
 describe("primary detached tool roundtrip", () => {
-  test("refused B cannot replay through identical SDK options or hide the live reader from C", () =>
+  test("successive tool boundaries merge only the newly projected user on the same live turn", () =>
+    withPluginFixture(async f => {
+      const step = await detached(f)
+      const { proc, session, turn } = step
+      const rows: Projected[] = [...step.messages, attached]
+      const b = await f.primary(rows)
+      await waitFor(() => proc.promptCalls.length === 2)
+      proc.promptCalls[0].resolve({ stopReason: "end_turn" })
+      expect(await step.relay).toEqual({ content: [text("real result"), shortImage], isError: false })
+
+      const relay = proc.wire.execute("second")
+      const batch = await within(readAll(b.stream), 500, "second tool boundary")
+      expect(batch.at(-1)).toMatchObject({ finishReason: { unified: "tool-calls" } })
+      const calls = batch.filter(p => p.type === "tool-call")
+      expect(calls).toHaveLength(1)
+      const tool = { id: calls[0].toolCallId, name: calls[0].toolName }
+      expect(tool.id).not.toBe(step.messages.at(-1)!.content[0].id)
+      rows.push(
+        { role: "assistant", content: [{
+          type: "tool-call", ...tool, input: JSON.parse(calls[0].input), providerMetadata: calls[0].providerMetadata,
+        }] },
+        { role: "tool", content: [{ type: "tool-result", ...tool, result: { type: "text", value: "second result" } }] },
+        another,
+      )
+      const options = await f.context(rows)
+      expect(options.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([another.id])
+      const c = await f.lm.doStream(options)
+      await waitFor(() => proc.promptCalls.length === 3)
+      proc.promptCalls[1].resolve({ stopReason: "end_turn" })
+      expect(await relay).toEqual({ content: [text("second result")], isError: false })
+      const duplicate = await f.lm.doStream(options)
+      expect((await readAll(duplicate.stream)).at(-1)).toMatchObject({ finishReason: { raw: "stale_request" } })
+      expect(session.activeTurn).toBe(turn)
+      expect(proc.promptCalls.map(call => call.blocks)).toEqual([
+        [text("inspect")], [text("same"), expectedImage], [text("same")],
+      ])
+      expect(proc.cancelCalls).toEqual([])
+      expect(f.newSessionCalls).toBe(1)
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text("all done") })
+      ack(proc)
+      const final = await readAll(c.stream)
+      expectStop(final)
+      expect(final.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["all done"])
+    }))
+
+  test("refused B cannot replay through identical SDK options or block C", () =>
     withPluginFixture(async (f) => {
       const { proc, session, turn, messages, relay } = await within(detached(f), 500, "detach A")
       const [call] = turn.pendingMcpCalls.values()
       const resolve = mock(call.resolve)
       call.resolve = resolve
-      await f.enqueue(attached.id)
-      await tick()
-      await f.inbox("delivered", attached.id)
       const rows = [...messages, attached]
       const b = await f.context(rows)
       expect(b.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([attached.id])
       const request = b.providerOptions?.[providerID]?.acpRequest
       if (typeof request !== "number") throw new Error("Missing B request")
       const response = await within(Promise.resolve(f.lm.doStream(b)), 500, "refuse B")
-      const reading = collectParts(response.stream)
+      expectApiFailure(await readAll(response.stream), 422, /not sent.*image/i)
       expect(await within(relay, 500, "real result")).toEqual({ content: [text("real result"), shortImage], isError: false })
       const duplicate = await within(Promise.resolve(f.lm.doStream(b)), 500, "identical SDK request")
       expectStop(await within(readAll(duplicate.stream), 500, "duplicate refusal"))
-      expect(session.activeTurn).toBe(turn)
-      expect(reading.parts.some((p) => p.type === "finish")).toBe(false)
+      expect(session.activeTurn).toBeUndefined()
       expect(proc.promptCalls).toHaveLength(1)
-
-      await f.enqueue(another.id)
-      const parts = await within(reading.finished, 500, "C yields B's reader before A replies")
-      expectStop(parts)
-      expect(hasStatus(parts, /not sent.*image/i)).toBe(true)
-      expect(parts.at(-1)).toMatchObject({ finishReason: { raw: "steered" } })
-      expect(turn.promptSettled).toBe(false)
-      await f.inbox("delivered", another.id)
+      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
       const c = await f.context([...rows, another])
       expect(c.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([another.id])
       // Even a late refusal for B must leave C's verified projection intact.
       f.bridge.steering.refuseUnsent(f.sid, request)
       const next = await within(Promise.resolve(f.lm.doStream(c)), 500, "dispatch C")
-      expect(session.activeTurn).toBe(turn)
+      expect(session.activeTurn).not.toBe(turn)
       expect(proc.promptCalls.map((p) => p.blocks)).toEqual([[text("inspect")], [text("same")]])
-      expect(proc.cancelCalls).toHaveLength(0)
+      expect(proc.cancelCalls).toEqual(["acp-session-1"])
       ack(proc)
       expectStop(await within(readAll(next.stream), 500, "C finish"))
       expect(f.procs).toHaveLength(1)
@@ -2637,9 +2810,6 @@ describe("primary detached tool roundtrip", () => {
       const [call] = turn.pendingMcpCalls.values()
       const resolve = mock(call.resolve)
       call.resolve = resolve
-      await f.enqueue(followUp.id)
-      await tick()
-      await f.inbox("delivered", followUp.id)
       const rows = [...step.messages, followUp]
       const opts = await within(f.context(rows), 500, "verify steer")
       expect(opts.providerOptions?.[providerID]?.acpRequest).toBeDefined()
@@ -2653,24 +2823,23 @@ describe("primary detached tool roundtrip", () => {
       expect(step.released()).toBe(false)
       const response = await within(Promise.resolve(f.lm.doStream(opts)), 500, "reattach after refusal")
       expect(await within(step.relay, 500, "refusal relay")).toEqual({ content: [text("real result"), shortImage], isError: false })
-      expect(session.activeTurn).toBe(turn)
+      expect(session.activeTurn).toBeUndefined()
       expect(session.settlingOwner).toBe(owner)
       expect(turn.pendingMcpCalls.size).toBe(0)
       expect(turn.dispatchedCallIds.size).toBe(0)
       expect(proc.promptCalls.map((p) => p.blocks)).toEqual([[text("inspect")]])
-      proc.promptCalls[0].resolve({ stopReason: "end_turn" })
+      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
       const parts = await within(readAll(response.stream), 500, "steer refusal")
-      expectStop(parts)
-      expect(hasStatus(parts, reason === "unsupported image"
+      expectApiFailure(parts, 422, reason === "unsupported image"
         ? /follow-up was not sent.*does not support image attachments.*remove the image/i
-        : /follow-up was not sent.*mode configuration changed.*resend/i)).toBe(true)
+        : /follow-up was not sent.*mode configuration changed.*resend/i)
 
       const duplicate = await within(f.context(rows), 500, "reproject refused steer")
       expect(duplicate.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([])
       const replay = await within(Promise.resolve(f.lm.doStream(duplicate)), 500, "duplicate continuation")
       expectStop(await within(readAll(replay.stream), 500, "duplicate stop"))
       expect(resolve).toHaveBeenCalledTimes(1)
-      expect(proc.cancelCalls).toHaveLength(0)
+      expect(proc.cancelCalls).toEqual(["acp-session-1"])
       expect(proc.notifyCancelCalls).toHaveLength(0)
       expect(f.newSessionCalls).toBe(1)
       expect(f.procs.flatMap((p) => p.promptCalls.map((c) => c.blocks))).toEqual([[text("inspect")]])
@@ -2698,17 +2867,14 @@ describe("primary detached tool roundtrip", () => {
       expectStop(await readAll(response.stream))
     }))
 
-  test("C steers between detached B's context and stream: flush B, release real MCP, then yield to C", () =>
+  test("C waits through B's pending write, MCP release and final reply", () =>
     withPluginFixture(async (f) => {
       const step = await detached(f)
       const { proc, messages } = step
       const b = human("msg_b", "approved B")
       const c = human("msg_c", "approved C")
-      await f.enqueue(b.id)
-      await f.inbox("delivered", b.id)
       const opts = await f.context([...messages, b])
       expect(opts.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([b.id])
-      await f.enqueue(c.id)
       const written = Promise.withResolvers<void>()
       proc.writes.push(written.promise)
       const reading = Promise.resolve(f.lm.doStream(opts)).then(({ stream }) => readAll(stream))
@@ -2716,17 +2882,19 @@ describe("primary detached tool roundtrip", () => {
       expect(proc.promptCalls.slice(1).map((p) => p.blocks)).toEqual([[text("approved B")]])
       expect(proc.cancelCalls).toHaveLength(0)
       expect(step.released()).toBe(false)
+      const next = f.primary([...messages, b, c])
+      await tick()
       written.resolve()
       proc.promptCalls[0].resolve({ stopReason: "end_turn" })
       expect(await within(step.relay, 500, "B relay")).toEqual({ content: [text("real result"), shortImage], isError: false })
-      const parts = await within(reading, 500, "yield for C")
-      expectYield(parts)
-      const providerMetadata = parts.find((p) => p.type === "text-end")?.providerMetadata
-      const marker = { ...blank, content: parts.filter((p) => p.type === "text-delta").map((p) => ({ ...text(p.delta), providerMetadata })) }
-      await f.inbox("delivered", c.id)
-      const next = f.primary([...messages, b, marker, c])
-      for (const call of proc.promptCalls.slice(0, 2)) call.resolve({ stopReason: proc.cancelCalls.length ? "cancelled" : "end_turn" })
+      expect(proc.promptCalls).toHaveLength(2)
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text("B completed") })
+      proc.promptCalls[1].resolve({ stopReason: "end_turn" })
+      const parts = await within(reading, 500, "B finishes before C")
+      expectStop(parts)
+      expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["B completed"])
       const response = await within(next, 500, "C dispatch")
+      expect(proc.cancelCalls).toEqual([])
       expect(proc.promptCalls.slice(1).map((p) => p.blocks)).toEqual([[text("approved B")], [text("approved C")]])
       ack(proc)
       expectStop(await within(readAll(response.stream), 500, "C completion"))
@@ -2746,28 +2914,27 @@ describe("primary detached tool roundtrip", () => {
       ack(step.proc)
       const parts = await within(readAll(response.stream), 500, "missing user")
       expect(step.proc.promptCalls).toHaveLength(1)
-      expectStop(parts)
-      expect(hasStatus(parts, /verify|resend|again/i)).toBe(true)
+      expectApiFailure(parts, 422, /verify the new message/i)
     }))
 
-  test("a detached plain failure and freshly delivered human both have an explicit outcome", () =>
+  test.each([403, 429, 502])("a detached %i failure is consumed once without swallowing a new human", code =>
     withPluginFixture(async (f) => {
       const step = await detached(f)
-      await f.enqueue(another.id)
-      await tick()
-      step.proc.promptCalls[0].reject(new Error("original prompt failed"))
-      expect(await within(step.relay, 500, "rejected relay")).toEqual({ content: [text(PROMPT_FAILED)], isError: true })
-      await f.inbox("delivered", another.id)
+      step.proc.promptCalls[0].reject(Object.assign(new Error("original prompt failed"), { acpData: { code } }))
+      expect(await within(step.relay, 500, "rejected relay")).toMatchObject({ isError: true })
+      expectApiFailure(step.session.detachedStops[0].parts, code, code === 403 ? /permission/i : code === 429 ? /quota/i : /complete the turn/i)
       const response = await f.primary([...step.messages, another])
-      ack(step.proc)
-      const parts = await within(readAll(response.stream), 500, "detached failure")
-      expect(parts.some((p) => p.type === "error" && p.error instanceof Error && p.error.message === PROMPT_FAILED)
-        || hasStatus(parts, /ACP request failed \(ACP code -32603\)/)).toBe(true)
-      expect(parts.map((p) => p.type === "error" ? String(p.error) : p.type === "text-delta" ? p.delta : "").join(""))
-        .not.toContain("original prompt failed")
-      const followUps = step.proc.promptCalls.slice(1)
-      if (followUps.length) expect(followUps.map((p) => p.blocks)).toEqual([[text("same")]])
-      else expect(hasStatus(parts, /resend|send .*again/i)).toBe(true)
+      expect(step.session.detachedStops).toBeUndefined()
+      const current = f.procs.at(-1)!
+      expect(current.promptCalls.at(-1)?.blocks).toEqual([text("same")])
+      current.send({ sessionUpdate: "agent_message_chunk", content: text("fresh reply") })
+      ack(current)
+      const parts = await within(readAll(response.stream), 500, "new human")
+      expectStop(parts)
+      expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["fresh reply"])
+      const duplicate = await f.primary([...step.messages, another])
+      expect((await readAll(duplicate.stream)).at(-1)).toMatchObject({ finishReason: { raw: "stale_tool_step" } })
+      expect(f.procs.flatMap(p => p.promptCalls)).toHaveLength(2)
     }))
 
   test("auxiliary generate, title and compaction cannot consume matching results or cancel a primary", () =>
@@ -2776,17 +2943,17 @@ describe("primary detached tool roundtrip", () => {
       const before = structuredClone([...f.store])
       for (const kind of ["generate", "title", "compaction"]) {
         const index = f.procs.length
-        const generated = Promise.resolve(f.lm.doGenerate({
+        const generated = streamedText(f, {
           tools: sdkTools(hostTools),
           headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": kind },
           prompt: lower([...step.messages, human("auxiliary")]),
-        }))
+        })
         await waitFor(() => !!f.procs[index]?.promptCalls.length, 500)
         const worker = f.procs[index]
         const answer = kind === "compaction" ? "## Objective\n- Complete the task." : "Short answer"
         worker.send({ sessionUpdate: "agent_message_chunk", content: text(answer) })
         ack(worker)
-        expect((await within(generated, 500, kind)).content).toEqual([text(answer)])
+        expect(await within(generated, 500, kind)).toBe(answer)
         expect(worker.isClosed).toBe(true)
         expect([...f.store]).toEqual(before)
         expect(step.released()).toBe(false)
@@ -2823,21 +2990,19 @@ describe("primary detached tool roundtrip", () => {
       const response = await f.lm.doStream(options)
       expect(await within(step.relay, 500, "relay")).toMatchObject({ isError: false })
       const sent = step.proc.promptCalls.slice(1).flatMap((call) => call.blocks)
-      if (sent.length) expect(sent).toEqual([text("same")])
+      expect(sent).toEqual([])
       ack(step.proc)
       const parts = await within(readAll(response.stream), 500, "unsafe delivery")
-      expectStop(parts)
-      if (!sent.length) expect(parts.some((p) => p.type === "text-delta" && /resend|verify|again/i.test(p.delta))).toBe(true)
+      expectApiFailure(parts, 422, /verify the new message/i)
     }))
 
-  test.each([0, 1])("queue + steer gates MCP on both writes and predecessor replies (write %i flushes first)", (index) =>
+  test.each([0, 1])("Neon #8: a queued peer gets MCP after both writes, before any RPC reply (write %i flushes first)", (index) =>
     withPluginFixture(async (f) => {
       const step = await detached(f)
       const { proc, session, turn } = step
-      await f.enqueue(attached.id, "queue")
-      await f.enqueue(another.id)
-      await tick()
-      for (const id of [attached.id, another.id]) await f.inbox("delivered", id)
+      const [call] = turn.pendingMcpCalls.values()
+      const resolve = mock(call.resolve)
+      call.resolve = resolve
       expect(session.activeTurn).toBe(turn)
       expect(proc.promptCalls).toHaveLength(1)
       expect(step.released()).toBe(false)
@@ -2851,18 +3016,21 @@ describe("primary detached tool roundtrip", () => {
       const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()]
       proc.writes.push(...gates.map((gate) => gate.promise))
       const response = Promise.resolve(f.lm.doStream(options))
-      await waitFor(() => proc.promptCalls.length >= 2, 500)
+      await waitFor(() => proc.promptCalls.length === 3, 1500)
       expect(step.released()).toBe(false)
+      expect(resolve).not.toHaveBeenCalled()
       gates[index].resolve()
-      if (index === 0) await waitFor(() => proc.promptCalls.length === 3, 500)
       await tick()
+      expect(resolve).not.toHaveBeenCalled()
       expect(step.released()).toBe(false)
       expect(session.activeTurn).toBe(turn)
+      // The peer cannot reply to A or process either queued prompt until
+      // tools/call returns. Only the stdin callbacks can break the cycle.
       gates[1 - index].resolve()
-      await waitFor(() => proc.promptCalls.length === 3)
-      expect(step.released()).toBe(false)
-      for (const prior of proc.promptCalls.slice(0, -1)) prior.resolve({ stopReason: "end_turn" })
-      expect(await within(step.relay, 500, "MCP write barrier")).toEqual({ content: [text("real result"), shortImage], isError: false })
+      expect(await within(step.relay, 1500, "MCP write barrier")).toEqual({ content: [text("real result"), shortImage], isError: false })
+      expect(resolve).toHaveBeenCalledTimes(1)
+      expect(session.activeTurn).toBe(turn)
+      expect(session.settlingPrompt).toBeInstanceOf(Promise)
       expect(proc.promptCalls.map((p) => p.blocks)).toEqual([[text("inspect")], [text("same"), expectedImage], [text("same")]])
       expect(proc.promptCalls.every((p) => p.sessionId === "acp-session-1")).toBe(true)
       const { stream } = await within(response, 500, "reattach")
@@ -2872,15 +3040,17 @@ describe("primary detached tool roundtrip", () => {
       proc.send({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } })
       const reading = collectParts(stream)
       proc.promptCalls[0].resolve({ stopReason: "end_turn" })
+      proc.promptCalls[1].resolve({ stopReason: "end_turn" })
       await tick()
       expect(reading.parts.some((p) => p.type === "finish")).toBe(false)
       if (index) proc.promptCalls[2].reject(new Error("late follow-up failure"))
       ack(proc)
       const parts = await within(reading.finished, 500, "turn completion")
-      expectStop(parts)
       expect(parts.some((p) => p.type === "text-delta" && p.delta === "done")).toBe(true)
-      if (index) expect(hasStatus(parts, /confirm|failed|resend|not sent/i)).toBe(true)
+      if (index) expectApiFailure(parts, 502, /confirm delivery/i)
+      else expectStop(parts)
       expect(proc.promptCalls).toHaveLength(3)
+      expect(resolve).toHaveBeenCalledTimes(1)
     }))
 
   test("tool media isn't a human; duplicate continuation can't steal the stream or replay a prompt", () =>
@@ -2961,10 +3131,12 @@ describe("primary detached tool roundtrip", () => {
 
   test("orphan after detached record eviction cannot supersede an owner or swallow a genuinely new user", () =>
     withPluginFixture(async (f) => {
-      const { proc, session, messages } = await detached(f)
-      await f.bridge.handleSteer(f.sid)
-      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-      session.detachedStops = undefined // equivalent to eviction at the bounded retention limit
+      const { proc, session, messages, relay } = await detached(f)
+      proc.promptCalls[0].reject(new Error("detached rejection"))
+      expect(await relay).toMatchObject({ isError: true })
+      expect(session.detachedStops).toHaveLength(1)
+      await f.emit("session.execution.succeeded", { sessionID: f.sid })
+      expect(session.detachedStops).toBeUndefined()
       const active = await f.primary([human("owner")])
       const owner = session.activeTurn
       const orphan = await within(f.primary(messages), 500, "orphan")
@@ -2979,26 +3151,28 @@ describe("primary detached tool roundtrip", () => {
       expectStop(await readAll(next.stream))
     }))
 
-  test.each(["abort", "write failure"])("%s while flushing releases MCP as error; late reply cannot retry", (mode) =>
+  test.each(["abort", "write failure"])("Neon #8: %s while flushing releases MCP once; late reply cannot retry", (mode) =>
     withPluginFixture(async (f) => {
       const { proc, messages, relay, session } = await detached(f)
       const gate = Promise.withResolvers<void>()
       const abort = new AbortController()
       proc.writes.push(gate.promise)
-      await f.enqueue(another.id)
-      await f.inbox("delivered", another.id)
       const response = f.primary([...messages, another], abort.signal).then(({ stream }) => readAll(stream))
       await waitFor(() => proc.promptCalls.length === 2, 500)
       const settlement = session.settlingPrompt
       expect(settlement).toBeInstanceOf(Promise)
       if (mode === "abort") abort.abort()
       else gate.reject(new Error("write failed"))
-      expect(await within(relay, 500, "failed relay")).toMatchObject({ isError: true })
+      const result = await within(relay, 500, "failed relay")
+      if (mode === "abort") expect(result).toMatchObject({ isError: true })
+      else expect(result).toEqual({ content: [text("real result"), shortImage], isError: false })
       if (mode === "write failure") expect(proc.isClosed).toBe(true)
       gate.resolve()
       ack(proc)
       await within(settlement, 500, "write and reply settlement")
       const parts = await within(response, 500, "failure cleanup")
+      if (mode === "write failure") expectApiFailure(parts, 502, /closed|confirm delivery/i)
+      else expect(parts.at(-1)).toMatchObject({ type: "error", error: { name: "AbortError" } })
       expect(parts.filter((p) => p.type === "error" || p.type === "finish")).toHaveLength(1)
       expect(proc.promptCalls).toHaveLength(2)
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
@@ -3006,13 +3180,13 @@ describe("primary detached tool roundtrip", () => {
     }))
 })
 
-describe("explicit bridge steering", () => {
+describe("explicit interruptions, independent of projected input", () => {
   test("drafts and failed admission have no pre-commit cancellation hook", () =>
     withPluginFixture(async (f) => {
       expect(f.regs.some((r) => r.name === "prompt")).toBe(false)
     }))
 
-  test("steer yields the active ACP turn cleanly, cancels agy, and the follow-up waits for settlement", () =>
+  test("explicit replacement releases pending tools and waits for both cancel and prompt settlement", () =>
     withPluginFixture(async (f) => {
       const { stream: first } = await f.open()
       const proc = f.procs[0]
@@ -3024,7 +3198,7 @@ describe("explicit bridge steering", () => {
 
       // Open a reasoning block and a pending Code Mode MCP call.
       proc.send({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } })
-      // Enter synchronously so steer always lands before the pending batch's flush timer.
+      // Enter synchronously so replacement precedes the batch's flush timer.
       const signal = fakeAbortSignal()
       const relay = (f.bridge as any).handleIncomingMcpCall(f.sid, "execute", { code: "1" }, signal.signal)
       const session = (f.bridge as any).sessions.get(f.sid)
@@ -3032,15 +3206,15 @@ describe("explicit bridge steering", () => {
       expect(turn.flushTimer).toBeDefined()
 
       const firstParts = collectParts(first)
-      const cancelling = f.bridge.handleSteer(f.sid)
+      const cancelling = f.bridge.handleInterrupt(f.sid, "Superseded by new prompt")
       await promptly(firstParts.finished)
 
       // session/cancel was sent synchronously; the turn was relinquished before awaiting it.
       expect(proc.cancelCalls).toEqual(["acp-session-1"])
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
       expect(session.activeTurn).toBeUndefined()
-      // A duplicate steer while handleSteer is still awaiting cancel is a no-op.
-      await promptly(f.bridge.handleSteer(f.sid))
+      // An explicit second replacement while cancellation is pending is a no-op.
+      await promptly(f.bridge.handleInterrupt(f.sid, "Superseded by new prompt"))
       expect(proc.cancelCalls).toEqual(["acp-session-1"])
 
       // Turn cleanup: flush timer, queued calls, and pending MCP calls are resolved isError.
@@ -3049,11 +3223,11 @@ describe("explicit bridge steering", () => {
       expect(turn.dispatchedCallIds.size).toBe(0)
       expect(signal.stats).toEqual({ added: 1, removed: 1 })
       expect(await relay).toEqual({
-        content: [{ type: "text", text: "Steered by new prompt" }],
+        content: [text("Superseded by new prompt")],
         isError: true,
       })
 
-      // The superseded stream closes cleanly with a steered stop finish and no error chunk.
+      // A replacement isn't an upstream error.
       const doneParts = await firstParts.finished
       expect(doneParts.filter((p) => p.type === "error")).toHaveLength(0)
       expect(doneParts.filter((p) => p.type === "finish")).toHaveLength(1)
@@ -3065,23 +3239,22 @@ describe("explicit bridge steering", () => {
       })
       expect(doneParts.at(-1)).toMatchObject({
         type: "finish",
-        finishReason: { unified: "stop", raw: "steered" },
+        finishReason: { unified: "stop", raw: "superseded" },
       })
 
       // The in-flight prompt's settling barrier stays installed while the cancelled
       // agy prompt is unsettled: a follow-up waits instead of dispatching early.
       expect(session.settlingPrompt).toBeDefined()
       const followUp = f.open({ text: "next prompt" })
-      await new Promise((r) => setTimeout(r, 30))
+      await tick()
       expect(proc.promptCalls).toHaveLength(1)
-      expect(f.bridge.getState(f.sid)).toMatchObject({ busy: false, connected: true })
+      expect(f.bridge.getState(f.sid).connected).toBe(true)
 
       // Cancel settling alone must NOT release the settlingPrompt barrier: the
       // follow-up remains blocked until the cancelled agy prompt settles.
       cancelGate.resolve(true)
       await cancelling
       await tick()
-      await new Promise((r) => setTimeout(r, 20))
       expect(proc.promptCalls).toHaveLength(1)
 
       // Prompt settlement releases the barrier and the follow-up runs on the same warm session.
@@ -3106,7 +3279,7 @@ describe("explicit bridge steering", () => {
       expect(f.bridge.getState(f.sid)).toMatchObject({ busy: false, connected: true, lastError: null })
     }))
 
-  test("rapid duplicate handleSteer calls are idempotent and close the stream once", () =>
+  test("duplicate user interrupts close the reader only once, even before cancel settles", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.open()
       const proc = f.procs[0]
@@ -3117,24 +3290,18 @@ describe("explicit bridge steering", () => {
       const turn = session.activeTurn
       const collected = collectParts(stream)
 
-      const direct = [f.bridge.handleSteer(f.sid), f.bridge.handleSteer(f.sid)]
+      const direct = [f.bridge.handleInterrupt(f.sid), f.bridge.handleInterrupt(f.sid)]
       await promptly(collected.finished)
 
       expect(proc.cancelCalls).toEqual(["acp-session-1"])
-      // Still settling: further steers are no-ops.
-      await promptly(f.bridge.handleSteer(f.sid))
+      // Still settling: further interruptions are no-ops.
+      await promptly(f.bridge.handleInterrupt(f.sid))
       expect(proc.cancelCalls).toEqual(["acp-session-1"])
       expect(turn.pendingMcpCalls.size).toBe(0)
 
       const parts = await collected.finished
-      expect(parts.filter((p) => p.type === "error")).toHaveLength(0)
-      expect(parts.filter((p) => p.type === "finish")).toHaveLength(1)
-      const textStart = parts.find((p) => p.type === "text-start")
-      expect(parts.find((p) => p.type === "text-end")).toMatchObject({ id: textStart!.id })
-      expect(parts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "steered" },
-      })
+      expect(parts.at(-1)).toMatchObject({ type: "error", error: { name: "AbortError" } })
+      expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["partial"])
 
       // Settling the cancelled prompt must not append a second finish or an error.
       proc.promptCalls[0].resolve({ stopReason: "cancelled" })
@@ -3142,12 +3309,12 @@ describe("explicit bridge steering", () => {
       await promptly(Promise.all(direct))
       await tick()
       await tick()
-      expect(parts.filter((p) => p.type === "finish")).toHaveLength(1)
-      expect(parts.filter((p) => p.type === "error")).toHaveLength(0)
+      expect(parts.filter((p) => p.type === "finish")).toHaveLength(0)
+      expect(parts.filter((p) => p.type === "error")).toHaveLength(1)
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
     }))
 
-  test("steer during a detached OpenCode tool roundtrip installs a settling barrier and releases the relay", () =>
+  test("user interruption during a detached tool roundtrip installs a settlement barrier and releases the relay", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.open()
       const proc = f.procs[0]
@@ -3171,20 +3338,20 @@ describe("explicit bridge steering", () => {
 
       const cancelGate = Promise.withResolvers<boolean>()
       proc.cancelHandler = () => cancelGate.promise
-      const cancelling = f.bridge.handleSteer(f.sid)
+      const cancelling = f.bridge.handleInterrupt(f.sid, "Interrupted by user")
       expect(proc.cancelCalls).toEqual(["acp-session-1"])
       expect(session.activeTurn).toBeUndefined()
       expect(session.settlingPrompt).toBeInstanceOf(Promise)
       const barrier = session.settlingPrompt
       expect(await relay).toEqual({
-        content: [{ type: "text", text: "Steered by new prompt" }],
+        content: [text("Interrupted by user")],
         isError: true,
       })
 
-      // No in-flight agy prompt owns the barrier, so steer installed one: the
+      // No in-flight agy prompt owns the barrier, so cancellation installed one: the
       // follow-up waits until cancel settles.
       const followUp = f.open({ text: "next" })
-      await new Promise((r) => setTimeout(r, 30))
+      await tick()
       expect(proc.promptCalls).toHaveLength(1)
       cancelGate.resolve(true)
       await cancelling
@@ -3202,18 +3369,23 @@ describe("explicit bridge steering", () => {
     }))
 })
 
-describe("non-steer deliveries and idle/no-op steering", () => {
-  test("queue and runtime non-steer deliveries do not interrupt or finish an active turn", () =>
+describe("waiting and idle primary requests", () => {
+  test("aborting a boundary waiter does not interrupt the live reader or replay the abandoned row", () =>
     withPluginFixture(async (f) => {
-      const { stream } = await f.open()
+      const { stream } = await f.primary([initial])
       const proc = f.procs[0]
       const session = (f.bridge as any).sessions.get(f.sid)
       const turn = session.activeTurn
       const collected = collectParts(stream)
 
-      await f.enqueue("queued", "queue")
-      await f.enqueue("invalid", "send")
+      const abort = new AbortController()
+      const options = await f.context([initial, attached])
+      const waiting = Promise.resolve(f.lm.doStream({ ...options, abortSignal: abort.signal }))
       await tick()
+      abort.abort()
+      await expect(waiting).rejects.toBe(abort.signal.reason)
+      const again = await f.context([initial, attached, another])
+      expect(again.providerOptions?.[providerID]?.acpDeliveredUserIds).toEqual([another.id])
 
       expect(proc.cancelCalls).toEqual([])
       expect(session.activeTurn).toBe(turn)
@@ -3233,25 +3405,23 @@ describe("non-steer deliveries and idle/no-op steering", () => {
       expect(f.bridge.getState(f.sid).busy).toBe(false)
     }))
 
-  test("steer on idle, unknown, or non-ACP sessions is a no-op and never creates a session", () =>
+  test("projections and lifecycle events alone do not launch or cancel a process", () =>
     withPluginFixture(async (f) => {
-      // Non-ACP / unknown session: neither the event nor handleSteer touches the session map.
       expect(f.bridge.hasActiveTurn("ses-other")).toBe(false)
       expect(f.bridge.hasSession("ses-other")).toBe(false)
-      await f.enqueue("other", "steer", "user", "ses-other")
-      await f.bridge.handleSteer("ses-other")
+      await f.emit("session.execution.interrupted", { sessionID: "ses-other", reason: "user" })
       expect(f.bridge.hasSession("ses-other")).toBe(false)
+      const options = await f.context([initial])
       expect(f.procs).toHaveLength(0)
-
-      // Idle ACP session (warm, no active turn).
-      f.bridge.updateContextSnapshot(f.sid, hostSnapshot)
-      await f.bridge.warmSession(f.sid)
-      await waitFor(() => f.bridge.getState(f.sid).connected)
+      const first = await f.lm.doStream(options)
       const proc = f.procs[0]
+      ack(proc)
+      expectStop(await readAll(first.stream))
       const session = (f.bridge as any).sessions.get(f.sid)
       expect(session.activeTurn).toBeUndefined()
-      await f.enqueue("idle")
-      await f.bridge.handleSteer(f.sid)
+      await f.context([initial, blank, another])
+      await f.emit("session.execution.succeeded", { sessionID: f.sid })
+      expect(proc.promptCalls).toHaveLength(1)
       expect(proc.cancelCalls).toEqual([])
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
       expect(f.bridge.getState(f.sid)).toMatchObject({ busy: false, connected: true })
@@ -3261,8 +3431,8 @@ describe("non-steer deliveries and idle/no-op steering", () => {
     }))
 })
 
-describe("superseded turn cleanup", () => {
-  test("doStream superseding an active turn closes its stream cleanly without a provider error", () =>
+describe("legacy SDK replacement and explicit abort cleanup", () => {
+  test("a legacy SDK request without a projection replaces the previous legacy stream cleanly", () =>
     withPluginFixture(async (f) => {
       const { stream: oldStream } = await f.open({ text: "first" })
       const proc = f.procs[0]
@@ -3374,40 +3544,40 @@ describe("superseded turn cleanup", () => {
 
       proc.promptCalls[0].reject(new Error("upstream prompt failed"))
       const parts = await promptly(collected.finished)
-      const errors = parts.filter((p) => p.type === "error")
-      expect(errors).toHaveLength(1)
-      expect((errors[0] as any).error.message).toBe(PROMPT_FAILED)
-      expect(parts.some((p) => p.type === "finish")).toBe(false)
-      expect(f.bridge.getState(f.sid)).toMatchObject({ busy: false, lastError: PROMPT_FAILED })
+      const error = expectApiFailure(parts, 502, /complete the turn/i)
+      expect(error.message).not.toContain("upstream prompt failed")
+      expect(f.bridge.getState(f.sid)).toMatchObject({ busy: false, lastError: error.message })
     }))
 
-  test("upstream quota rejection still halts the turn with the existing clean quota_exhausted stop", () =>
+  test("quota rejection carries a retry hint for the host, without authorizing automatic retries", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.open()
       const proc = f.procs[0]
 
       proc.promptCalls[0].reject(
-        Object.assign(new Error("Request failed"), { acpData: { code: 429 } }),
+        Object.assign(new Error("Request failed"), { acpData: { code: 429, retryAfterMs: 2500 } }),
       )
       const parts = await readAll(stream)
-      expect(parts.some((p) => p.type === "error")).toBe(false)
-      expect(parts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "quota_exhausted" },
-      })
+      expectApiFailure(parts, 429, /quota/i, 2500)
+      const retry = f.regs.find(r => r.name === "retry")!
+      expect(retry.opts.providerID).toBe(providerID)
+      const event = { decision: { retry: true } }
+      await Effect.runPromise(retry.fn(event))
+      expect(event.decision).toEqual({ retry: false })
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
       // The proc/session survive for a healthy pool (existing quota semantics).
       expect(f.bridge.getState(f.sid).acpSessionId).toBe("acp-session-1")
     }))
 })
 
-describe("setup supersession and concurrent steers", () => {
-  test("setup supersession returns a clean superseded stop stream instead of rejecting", () =>
+describe("concurrent model setup", () => {
+  test("a new primary waits through in-flight model selection and the answer instead of superseding setup", () =>
     withPluginFixture(async (f) => {
-      f.bridge.updateContextSnapshot(f.sid, hostSnapshot)
-      await f.bridge.warmSession(f.sid)
-      await waitFor(() => f.bridge.getState(f.sid).connected)
+      const other = f.bridge.createLanguageModel("claude-opus-5-5")
+      const seed = await other.doStream(await f.context([human("seed")]))
       const proc = f.procs[0]
+      ack(proc)
+      expectStop(await readAll(seed.stream))
       const gate = Promise.withResolvers<void>()
       let firstModelEntered = false
       proc.wire.on("session/set_config_option", async (params) => {
@@ -3417,40 +3587,28 @@ describe("setup supersession and concurrent steers", () => {
         }
       })
 
-      const stale = f.open({ text: "stale prompt" })
+      const first = f.primary([initial])
       await waitFor(() => firstModelEntered)
-      // A newer prompt supersedes the in-flight setup before any await.
-      const winner = f.open({ text: "winner prompt" })
-
-      const staleStream = await promptly(stale)
-      const staleParts = await promptly(readAll(staleStream.stream))
-      expect(staleParts.filter((p) => p.type === "error")).toHaveLength(0)
-      expect(staleParts.filter((p) => p.type === "finish")).toHaveLength(1)
-      expect(staleParts.find((p) => p.type === "stream-start")).toBeDefined()
-      expect(staleParts.some((p) => p.type === "text-delta")).toBe(false)
-      expect(staleParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "superseded" },
-        providerMetadata: { "antigravity-acp": { localStatus: true } },
-      })
-
-      gate.resolve()
-      const { stream } = await promptly(winner)
+      const next = f.primary([initial, another])
+      await tick()
       expect(proc.promptCalls).toHaveLength(1)
-      expect(proc.promptCalls[0].sessionId).toBe("acp-session-1")
+      gate.resolve()
+      const original = await within(first, 500, "first model selection")
+      expect(proc.promptCalls.map(c => c.blocks)).toEqual([[text("seed")], [text("inspect")]])
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text("finished first") })
+      proc.promptCalls[1].resolve({ stopReason: "end_turn" })
+      const parts = await readAll(original.stream)
+      expectStop(parts)
+      expect(parts.at(-1)).toMatchObject({ finishReason: { raw: "end_turn" } })
+      const { stream } = await within(next, 500, "next turn")
+      expect(proc.promptCalls[2].blocks).toEqual([text("same")])
+      expect(proc.cancelCalls).toEqual([])
       expect(f.newSessionCalls).toBe(1)
-      expect(JSON.stringify(proc.promptCalls[0].blocks)).toContain("winner prompt")
-      expect(JSON.stringify(proc.promptCalls[0].blocks)).not.toContain("stale prompt")
-      proc.promptCalls[0].resolve({ stopReason: "end_turn" })
-      const winnerParts = await readAll(stream)
-      expect(winnerParts.some((p) => p.type === "error")).toBe(false)
-      expect(winnerParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "end_turn" },
-      })
+      ack(proc)
+      expectStop(await readAll(stream))
     }, { initialModel: "claude-opus-5-5" }))
 
-  test("A then concurrent B and C: C wins and A/B both close cleanly with superseded", () =>
+  test("legacy SDK without projection: replacing A then B closes both with superseded", () =>
     withPluginFixture(async (f) => {
       const { stream: streamA } = await f.open({ text: "A" })
       const proc = f.procs[0]
@@ -3512,8 +3670,8 @@ describe("setup supersession and concurrent steers", () => {
     }))
 })
 
-describe("steered detached tool continuation", () => {
-  test("outstanding tool result consumes the clean steered terminal stream without replaying the cancelled prompt", () =>
+describe("explicit replacement of a detached legacy request", () => {
+  test("outstanding tool result consumes the replaced stream without replaying the cancelled prompt", () =>
     withPluginFixture(async (f) => {
       const { stream: first } = await f.open({ text: "run it" })
       const proc = f.procs[0]
@@ -3526,21 +3684,20 @@ describe("steered detached tool continuation", () => {
       expect(turn.controller).toBeUndefined()
       expect(turn.dispatchedCallIds.size).toBe(1)
 
-      // Steer while agy's prompt is still unsettled.
-      await promptly(f.bridge.handleSteer(f.sid))
+      await promptly(f.bridge.handleInterrupt(f.sid, "Superseded by new prompt"))
       expect(proc.cancelCalls).toEqual(["acp-session-1"])
       expect(session.detachedStops).toBeDefined()
       expect((session.detachedStops[0].callIds as Set<string>).has(toolCall!.toolCallId)).toBe(true)
       expect(await relay).toEqual({
-        content: [{ type: "text", text: "Steered by new prompt" }],
+        content: [text("Superseded by new prompt")],
         isError: true,
       })
       expect(session.stopSetup).toBeUndefined()
 
-      // The tool result arrives BEFORE the steered user prompt: it gets the clean
+      // The tool result arrives BEFORE the replacement prompt: it gets the clean
       // terminal stream and must not dispatch another ACP prompt.
       const continuation = await promptly(
-        f.open({ toolCallId: toolCall!.toolCallId, text: "steered user prompt" }),
+        f.open({ toolCallId: toolCall!.toolCallId, text: "replacement prompt" }),
       )
       expect(session.stopSetup).toBeUndefined()
       const contParts = await readAll(continuation.stream)
@@ -3548,16 +3705,16 @@ describe("steered detached tool continuation", () => {
       expect(contParts.filter((p) => p.type === "finish")).toHaveLength(1)
       expect(contParts.at(-1)).toMatchObject({
         type: "finish",
-        finishReason: { unified: "stop", raw: "steered" },
+        finishReason: { unified: "stop", raw: "superseded" },
       })
       expect(proc.promptCalls).toHaveLength(1)
       expect(session.detachedStops).toBeUndefined()
 
-      // The subsequent steered user prompt dispatches normally after settlement.
+      // The replacement prompt dispatches normally after settlement.
       proc.promptCalls[0].resolve({ stopReason: "cancelled" })
-      const next = await promptly(f.open({ text: "steered user prompt" }))
+      const next = await promptly(f.open({ text: "replacement prompt" }))
       expect(proc.promptCalls).toHaveLength(2)
-      expect(JSON.stringify(proc.promptCalls[1].blocks)).toContain("steered user prompt")
+      expect(proc.promptCalls[1].blocks).toEqual([text("replacement prompt")])
       proc.promptCalls[1].resolve({ stopReason: "end_turn" })
       const nextParts = await readAll(next.stream)
       expect(nextParts.some((p) => p.type === "error")).toBe(false)
@@ -3568,12 +3725,12 @@ describe("steered detached tool continuation", () => {
     }))
 })
 
-describe("pending permissions on steer", () => {
-  test("late permission requests after steer are cancelled even in auto mode or for mcp_oc tools", () =>
+describe("pending permissions after explicit Stop", () => {
+  test("late permission requests are cancelled even in auto mode or for mcp_oc tools", () =>
     withPluginFixture(async (f) => {
       const { stream } = await f.open()
       const proc = f.procs[0]
-      await promptly(f.bridge.handleSteer(f.sid))
+      await promptly(f.bridge.handleInterrupt(f.sid))
       expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
 
       let assertions = 0
@@ -3594,12 +3751,12 @@ describe("pending permissions on steer", () => {
     }))
 })
 
-describe("late upstream API failures racing with steer", () => {
-  test.each([429, 403])("late %i after steer does not block the waiting request", code =>
+describe("late upstream API failures racing with explicit Stop", () => {
+  test.each([429, 403])("late %i after Stop does not block the waiting request", code =>
     withPluginFixture(async f => {
       const first = await f.open({ text: "A" })
       const proc = f.procs[0]
-      await f.bridge.handleSteer(f.sid)
+      await f.bridge.handleInterrupt(f.sid)
       await readAll(first.stream)
       const waiting = f.open({ text: "follow-up" })
       await tick()
@@ -3616,7 +3773,7 @@ describe("late upstream API failures racing with steer", () => {
     withPluginFixture(async f => {
       const { stream } = await f.open({ text: "A" })
       const proc = f.procs[0]
-      await f.bridge.handleSteer(f.sid)
+      await f.bridge.handleInterrupt(f.sid)
       await readAll(stream)
       expect(proc.isClosed).toBe(false)
       proc.send({ sessionUpdate: "agent_message_chunk", content: text("API error (attempt 1): (code 429)") })
@@ -3629,7 +3786,7 @@ describe("late upstream API failures racing with steer", () => {
     withPluginFixture(async f => {
       const { stream } = await f.open({ text: "A" })
       const proc = f.procs[0]
-      await f.bridge.handleSteer(f.sid)
+      await f.bridge.handleInterrupt(f.sid)
       await readAll(stream)
       expect(proc.isClosed).toBe(false)
       proc.send({ sessionUpdate: "agent_message_chunk", content: text("API error (attempt 1): (code 403)") })
@@ -3640,7 +3797,7 @@ describe("late upstream API failures racing with steer", () => {
 })
 
 describe("retained detached stop entries", () => {
-  test("detached tool result arriving during B's setup consumes A's steered stream and leaves B undisturbed", () =>
+  test("detached tool result arriving during B's setup consumes A's replaced stream and leaves B undisturbed", () =>
     withPluginFixture(async (f) => {
       const { stream: streamA } = await f.open({ text: "A" })
       const proc = f.procs[0]
@@ -3652,8 +3809,8 @@ describe("retained detached stop entries", () => {
       expect(toolCall).toBeDefined()
       expect(turnA.controller).toBeUndefined()
 
-      // Steer A while detached; its cancelled prompt is unsettled for now.
-      await promptly(f.bridge.handleSteer(f.sid))
+      // Explicitly replace A while detached; its cancelled prompt is unsettled for now.
+      await promptly(f.bridge.handleInterrupt(f.sid, "Superseded by new prompt"))
       expect(session.detachedStops).toBeDefined()
       expect(proc.promptCalls).toHaveLength(1)
       expect(await relay).toMatchObject({ isError: true })
@@ -3680,7 +3837,7 @@ describe("retained detached stop entries", () => {
       expect(session.detachedStops).toBeDefined()
 
       // A's late tool result arrives while B is still in setup: it consumes A's
-      // clean steered terminal stream and does not disturb B's setup ownership.
+      // terminal stream and does not disturb B's setup ownership.
       const continuation = await promptly(
         f.open({ toolCallId: toolCall!.toolCallId, text: "late A result" }),
       )
@@ -3689,7 +3846,7 @@ describe("retained detached stop entries", () => {
       expect(contParts.filter((p) => p.type === "finish")).toHaveLength(1)
       expect(contParts.at(-1)).toMatchObject({
         type: "finish",
-        finishReason: { unified: "stop", raw: "steered" },
+        finishReason: { unified: "stop", raw: "superseded" },
       })
       expect(session.detachedStops).toBeUndefined()
       expect(session.stopSetup).toBe(bStopSetup)
@@ -3712,7 +3869,7 @@ describe("retained detached stop entries", () => {
       })
     }))
 
-  test("detached tool result arriving after B has dispatched consumes A's steered stream and leaves B active", () =>
+  test("detached tool result arriving after B has dispatched consumes A's replaced stream and leaves B active", () =>
     withPluginFixture(async (f) => {
       const { stream: streamA } = await f.open({ text: "A" })
       const proc = f.procs[0]
@@ -3722,7 +3879,7 @@ describe("retained detached stop entries", () => {
       const toolCall = partsA.find((p) => p.type === "tool-call")
       expect(toolCall).toBeDefined()
 
-      await promptly(f.bridge.handleSteer(f.sid))
+      await promptly(f.bridge.handleInterrupt(f.sid, "Superseded by new prompt"))
       expect(session.detachedStops).toBeDefined()
 
       expect(await relay).toMatchObject({ isError: true })
@@ -3746,7 +3903,7 @@ describe("retained detached stop entries", () => {
       expect(contParts.filter((p) => p.type === "error")).toHaveLength(0)
       expect(contParts.at(-1)).toMatchObject({
         type: "finish",
-        finishReason: { unified: "stop", raw: "steered" },
+        finishReason: { unified: "stop", raw: "superseded" },
       })
       expect(session.detachedStops).toBeUndefined()
       expect(session.activeTurn).toBe(turnB)
@@ -3775,11 +3932,7 @@ describe("final stdout API failures and structured request errors", () => {
       const err = Object.assign(new Error("Request failed"), { acpData: { status: "RESOURCE_EXHAUSTED" } })
       proc.promptCalls[0].reject(err)
       const parts = await readAll(stream)
-      expect(parts.some((p) => p.type === "error")).toBe(false)
-      expect(parts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "quota_exhausted" },
-      })
+      expectApiFailure(parts, 429, /quota/i)
       expect(f.bridge.getState(f.sid).acpSessionId).toBe("acp-session-1")
       expect(proc.isClosed).toBe(false)
       expect(proc.notifyCancelCalls).toEqual(["acp-session-1"])
@@ -3792,22 +3945,18 @@ describe("final stdout API failures and structured request errors", () => {
       const err = Object.assign(new Error("Request failed"), { acpData: { status: "PERMISSION_DENIED" } })
       proc.promptCalls[0].reject(err)
       const parts = await readAll(stream)
-      expect(parts.some((p) => p.type === "error")).toBe(false)
-      expect(parts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "api_error_halted" },
-      })
+      expectApiFailure(parts, 403, /permission denied/i)
       expect(proc.isClosed).toBe(true)
       expect(f.bridge.getState(f.sid)).toMatchObject({ connected: false, acpSessionId: null })
       await tick()
-      expect(f.store.has(`antigravity-acp:session:${f.sid}`)).toBe(false)
+      expect(f.store.get(`antigravity-acp:session:${f.sid}`)).toMatchObject({ id: "acp-session-1" })
     }))
 
   test("final stdout 429 in model prose cannot classify a cancelled request", () =>
     withPluginFixture(async f => {
       const { stream } = await f.open({ text: "A" })
       const proc = f.procs[0]
-      await f.bridge.handleSteer(f.sid)
+      await f.bridge.handleInterrupt(f.sid)
       await readAll(stream)
       proc.isClosed = true
       proc.send({ sessionUpdate: "agent_message_chunk", content: text("API error (attempt 1): (code 429)") })
@@ -3819,7 +3968,7 @@ describe("final stdout API failures and structured request errors", () => {
 })
 
 describe("multiple detached terminal records", () => {
-  test("two detached turns steered back-to-back keep separate records and late results do not disturb active C", () =>
+  test("two detached legacy turns explicitly replaced back-to-back keep separate records without disturbing active C", () =>
     withPluginFixture(async (f) => {
       const { stream: streamA } = await f.open({ text: "A" })
       const proc = f.procs[0]
@@ -3829,14 +3978,14 @@ describe("multiple detached terminal records", () => {
       const callA = partsA.find((p) => p.type === "tool-call")
       expect(callA).toBeDefined()
 
-      await promptly(f.bridge.handleSteer(f.sid))
+      await promptly(f.bridge.handleInterrupt(f.sid, "Superseded by new prompt"))
       expect(session.detachedStops).toHaveLength(1)
       expect(session.detachedStops[0].callIds.has(callA!.toolCallId)).toBe(true)
       expect(await relayA).toMatchObject({ isError: true })
       proc.promptCalls[0].resolve({ stopReason: "cancelled" })
       await tick()
 
-      // B starts on the warm session, detaches via its own MCP roundtrip, and is steered too.
+      // B starts on the warm session, detaches via its own MCP roundtrip, and is replaced too.
       const { stream: streamB } = await promptly(f.open({ text: "B" }))
       const turnB = session.activeTurn
       expect(turnB).toBeDefined()
@@ -3844,7 +3993,7 @@ describe("multiple detached terminal records", () => {
       const partsB = await readAll(streamB)
       const callB = partsB.find((p) => p.type === "tool-call")
       expect(callB).toBeDefined()
-      await promptly(f.bridge.handleSteer(f.sid))
+      await promptly(f.bridge.handleInterrupt(f.sid, "Superseded by new prompt"))
       expect(session.detachedStops).toHaveLength(2)
       expect(session.detachedStops[1].callIds.has(callB!.toolCallId)).toBe(true)
       expect(await relayB).toMatchObject({ isError: true })
@@ -3867,7 +4016,7 @@ describe("multiple detached terminal records", () => {
       expect(contAParts.filter((p) => p.type === "error")).toHaveLength(0)
       expect(contAParts.at(-1)).toMatchObject({
         type: "finish",
-        finishReason: { unified: "stop", raw: "steered" },
+        finishReason: { unified: "stop", raw: "superseded" },
       })
 
       const contB = await promptly(f.open({ toolCallId: callB!.toolCallId, text: "late B result" }))
@@ -3876,7 +4025,7 @@ describe("multiple detached terminal records", () => {
       expect(contBParts.filter((p) => p.type === "error")).toHaveLength(0)
       expect(contBParts.at(-1)).toMatchObject({
         type: "finish",
-        finishReason: { unified: "stop", raw: "steered" },
+        finishReason: { unified: "stop", raw: "superseded" },
       })
 
       expect(session.activeTurn).toBe(turnC)
@@ -3897,7 +4046,7 @@ describe("multiple detached terminal records", () => {
     }))
 })
 
-describe("serialized model mutations across superseding turns", () => {
+describe("serialized model mutations across legacy SDK replacements", () => {
   test("A Gemini -> B Claude superseded mid-setModel -> C Gemini waits, sets Gemini, and only C dispatches", () =>
     withPluginFixture(async (f) => {
       const { stream: streamA } = await f.open({ text: "A", model: "gemini-4-neon" })
@@ -3978,6 +4127,50 @@ describe("serialized model mutations across superseding turns", () => {
 })
 
 describe("typed ACP failures only", () => {
+  test.each([403, 429, 503])("a %i resume failure preserves the binding without dispatch or fallback", status =>
+    withPluginFixture(async f => {
+      const key = `antigravity-acp:session:${f.sid}`
+      const binding = { id: "existing", profile: harnessProfileId(harnessPersona(undefined, [], cwd)) }
+      f.store.set(key, binding)
+      const response = await f.primary([initial])
+      const parts = await readAll(response.stream)
+      expectApiFailure(parts, status, status === 403 ? /permission/i : status === 429 ? /quota/i : /could not resume/i)
+      expect(JSON.stringify(parts)).not.toContain("PRIVATE_RESUME_FAILURE")
+      expect(f.procs).toHaveLength(1)
+      expect(f.procs[0].isClosed).toBe(true)
+      expect(f.procs[0].promptCalls).toHaveLength(0)
+      expect(f.newSessionCalls).toBe(0)
+      expect(f.store.get(key)).toEqual(binding)
+    }, { resumeError: { message: "PRIVATE_RESUME_FAILURE", acpData: { code: status } } }))
+
+  test("only an explicitly missing session falls back to new and sends the request once", () =>
+    withPluginFixture(async f => {
+      const key = `antigravity-acp:session:${f.sid}`
+      f.store.set(key, { id: "missing", profile: harnessProfileId(harnessPersona(undefined, [], cwd)) })
+      const response = await f.primary([initial])
+      const proc = f.procs.at(-1)!
+      expect(f.newSessionCalls).toBe(1)
+      expect(f.procs.flatMap(p => p.promptCalls.map(c => c.blocks))).toEqual([[text("inspect")]])
+      ack(proc)
+      expectStop(await readAll(response.stream))
+      expect(f.store.get(key)).toMatchObject({ id: proc.promptCalls[0].sessionId })
+    }, { resumeError: { message: "not found", acpCode: -32002 } }))
+
+  test("a malformed prompt result retires the transport without manufacturing an end_turn", () =>
+    withPluginFixture(async f => {
+      const response = await f.primary([initial])
+      const proc = f.procs[0]
+      proc.send({ sessionUpdate: "agent_message_chunk", content: text("partial answer") })
+      proc.promptCalls[0].resolve({ stopReason: "PRIVATE_INVALID_STOP" })
+      const parts = await readAll(response.stream)
+      expectApiFailure(parts, 502, /invalid ACP/i)
+      expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["partial answer"])
+      expect(JSON.stringify(parts)).not.toContain("PRIVATE_INVALID_STOP")
+      expect(proc.isClosed).toBe(true)
+      expect(proc.promptCalls).toHaveLength(1)
+      expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
+    }))
+
   test.each([false, true])("model prose is ordinary text; a later typed error is authoritative (%s)", failed =>
     withPluginFixture(async f => {
       const { stream } = await f.open()
@@ -3988,7 +4181,8 @@ describe("typed ACP failures only", () => {
       else ack(proc)
       const parts = await readAll(stream)
       expect(parts.some(p => p.type === "text-delta" && p.delta === quote)).toBe(true)
-      expect(parts.at(-1)?.finishReason?.raw).toBe(failed ? "api_error_halted" : "end_turn")
+      if (failed) expectApiFailure(parts, 403, /permission denied/i)
+      else expect(parts.at(-1)).toMatchObject({ finishReason: { raw: "end_turn" } })
     }))
 })
 
@@ -4013,10 +4207,7 @@ describe("detached terminal records on prompt rejection", () => {
       expect(session.activeTurn).toBeUndefined()
       expect(proc.notifyCancelCalls).toEqual(["acp-session-1"])
       expect(session.detachedStops[0].callIds.has(callA!.toolCallId)).toBe(true)
-      expect(session.detachedStops[0].parts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "quota_exhausted" },
-      })
+      expectApiFailure(session.detachedStops[0].parts, 429, /quota/i)
 
       // Newer healthy-pool turn B dispatches on the same warm session.
       const { stream: streamB } = await promptly(f.open({ text: "B", model: "claude-opus-5-5" }))
@@ -4031,11 +4222,7 @@ describe("detached terminal records on prompt rejection", () => {
       // Late tool result for A consumes A's buffered terminal response cleanly.
       const contA = await promptly(f.open({ toolCallId: callA!.toolCallId, text: "late A result" }))
       const contParts = await readAll(contA.stream)
-      expect(contParts.some((p) => p.type === "error")).toBe(false)
-      expect(contParts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "quota_exhausted" },
-      })
+      expectApiFailure(contParts, 429, /quota/i)
       expect(session.detachedStops).toBeUndefined()
       expect(session.activeTurn).toBe(turnB)
       expect(turnB.controller).toBeDefined()
@@ -4068,7 +4255,7 @@ describe("detached terminal records on prompt rejection", () => {
       expect(session.activeTurn).toBeUndefined()
       expect(session.detachedStops[0].callIds.has(callA!.toolCallId)).toBe(true)
       const recorded = session.detachedStops[0].parts
-      expect(recorded.some((p: any) => p.type === "error" && p.error?.message === PROMPT_FAILED)).toBe(true)
+      expectApiFailure(recorded, 502, /complete the turn/i)
 
       // Newer turn B is active on the same session.
       const { stream: streamB } = await promptly(f.open({ text: "B", model: "claude-opus-5-5" }))
@@ -4080,9 +4267,7 @@ describe("detached terminal records on prompt rejection", () => {
       // Late A tool result returns the buffered error terminal without touching B.
       const contA = await promptly(f.open({ toolCallId: callA!.toolCallId, text: "late A result" }))
       const contParts = await readAll(contA.stream)
-      const errors = contParts.filter((p) => p.type === "error")
-      expect(errors).toHaveLength(1)
-      expect((errors[0] as any).error.message).toBe(PROMPT_FAILED)
+      expectApiFailure(contParts, 502, /complete the turn/i)
       expect(session.detachedStops).toBeUndefined()
       expect(session.activeTurn).toBe(turnB)
       expect(turnB.controller).toBeDefined()
@@ -4106,11 +4291,7 @@ describe("numeric structured codes and closed-process 403 failures", () => {
       const proc = f.procs[0]
       proc.promptCalls[0].reject(Object.assign(new Error("Request failed"), { acpData: { code: 429 } }))
       const parts = await readAll(stream)
-      expect(parts.some((p) => p.type === "error")).toBe(false)
-      expect(parts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "quota_exhausted" },
-      })
+      expectApiFailure(parts, 429, /quota/i)
       expect(f.bridge.getState(f.sid).acpSessionId).toBe("acp-session-1")
       expect(proc.notifyCancelCalls).toEqual(["acp-session-1"])
     }))
@@ -4121,11 +4302,7 @@ describe("numeric structured codes and closed-process 403 failures", () => {
       const proc = f.procs[0]
       proc.promptCalls[0].reject(Object.assign(new Error("Request failed"), { acpData: { code: 403 } }))
       const parts = await readAll(stream)
-      expect(parts.some((p) => p.type === "error")).toBe(false)
-      expect(parts.at(-1)).toMatchObject({
-        type: "finish",
-        finishReason: { unified: "stop", raw: "api_error_halted" },
-      })
+      expectApiFailure(parts, 403, /permission denied/i)
       expect(proc.isClosed).toBe(true)
       expect(f.bridge.getState(f.sid)).toMatchObject({ connected: false, acpSessionId: null })
     }))
@@ -4134,7 +4311,7 @@ describe("numeric structured codes and closed-process 403 failures", () => {
     withPluginFixture(async f => {
       const { stream } = await f.open({ text: "A" })
       const proc = f.procs[0]
-      await f.bridge.handleSteer(f.sid)
+      await f.bridge.handleInterrupt(f.sid)
       await readAll(stream)
       proc.isClosed = true
       proc.send({ sessionUpdate: "agent_message_chunk", content: text("API error (attempt 1): (code 403)") })
@@ -4156,7 +4333,7 @@ describe("detachedStops reset", () => {
         const parts = await readAll(stream)
         const call = parts.find((p) => p.type === "tool-call")
         expect(call).toBeDefined()
-        await promptly(f.bridge.handleSteer(f.sid))
+        await promptly(f.bridge.handleInterrupt(f.sid, "Superseded by new prompt"))
         expect(session.detachedStops).toHaveLength(1)
         expect(await relay).toMatchObject({ isError: true })
         return { session, proc }
@@ -4184,9 +4361,109 @@ describe("harness plugin integration", () => {
       Effect.succeed({ data: { id: agentID, system: `${agentID.toUpperCase()}_AGENT_SYSTEM` } }),
   }
 
-  test.each(["handoff", "parallel notices", "cap", "failure", "early failure", "quota", "abort", "exit",
-    "direct C", "direct C before flush", "inbox C", "C then D", "early quota", "B first", "reset", "tool only"] as const)(
-    "steer handoff at a parked HTTP tool boundary: %s", mode =>
+  test("only the provider SDK hook installs models, and the request header carries no agent identity", () =>
+    withPluginFixture(async f => {
+      const hooks = f.regs.filter(r => r.name.startsWith("aisdk."))
+      expect(hooks.map(r => r.name)).toEqual(["aisdk.sdk"])
+      expect(hooks[0].opts.providerID).toBe(providerID)
+      const options = await f.context([initial], undefined, providerID, { agent: "selected" })
+      expect(options.headers).toEqual({
+        "x-opencode-session-id": f.sid, "x-opencode-request-kind": "primary", "x-opencode-variant": "",
+      })
+      expect(f.bridge.steering.delivery(f.sid, options)?.harnessContext?.agent).toBe("selected")
+    }, selectedAgent))
+
+  test.each(["same", "different"])("Neon #2: a parked agent switch with tools offered rotates before the next call (%s role text)", role =>
+    withPluginFixture(async f => {
+      const step = await detached(f, initial, { type: "text", value: "first result" }, undefined, durable([initial]))
+      const { proc, session, turn } = step
+      const oldOwner = session.relayOwner
+      const rows: Projected[] = [...step.messages]
+      const context = () => f.context(rows, durable(rows), providerID, { agent: "reviewer" })
+      const options = await context()
+      expect(options.tools).toEqual(sdkTools(hostTools))
+      expect(oldOwner.provision.agent).toBe("build")
+      expect(session.activeTurn).toBe(turn)
+      expect(proc.isClosed).toBe(false)
+
+      // No additional human message: the matched tool step itself must
+      // authorize a fresh continuation, never a resume under the old agent.
+      const next = await within(Promise.resolve(f.lm.doStream(options)), 1500, "agent switch")
+      const retired = await within(step.relay, 1500, "old agent release")
+      expect(proc.isClosed).toBe(true)
+      expect(retired).toMatchObject({ isError: true })
+      expect(proc.promptCalls).toHaveLength(1)
+      expect(f.newSessionCalls).toBe(2)
+      expect(f.procs).toHaveLength(2)
+      const fresh = f.procs[1]
+      expect(session.activeTurn).not.toBe(turn)
+      expect(session.relayOwner).not.toBe(oldOwner)
+      expect(session.relayOwner.provision.agent).toBe("reviewer")
+      expect(fresh.wire.listings).toBe(1)
+      await expect(within(proc.wire.list(), 1500, "retired catalog")).rejects.toThrow("Relay tools/list failed")
+      if (role === "same") expect(fresh.processOptions.harnessContext).toBe(proc.processOptions.harnessContext)
+      else expect(fresh.processOptions.harnessContext).toContain("REVIEWER_AGENT_SYSTEM")
+      expect(fresh.promptCalls).toHaveLength(1)
+      expect(fresh.promptCalls[0].sessionId).not.toBe(proc.promptCalls[0].sessionId)
+      expect(JSON.stringify(fresh.promptCalls[0].blocks)).toMatch(/<conversation-checkpoint>.*inspect.*<tool-call>.*<tool-result>.*first result/)
+
+      const result = fresh.wire.execute("second")
+      const batch = await within(Promise.race([
+        readAll(next.stream),
+        result.then(() => { throw new Error("Second tool returned without host dispatch") }),
+      ]), 1500, "new agent host dispatch")
+      expect(batch.at(-1)).toMatchObject({ finishReason: { unified: "tool-calls" } })
+      const calls = batch.filter(p => p.type === "tool-call")
+      expect(calls).toHaveLength(1)
+      const [call] = calls
+      expect(call).toMatchObject({ toolName: "execute", providerExecuted: false })
+      expect(call.toolCallId).not.toBe(step.messages.at(-1)!.content[0].id)
+      expect(JSON.parse(call.input)).toEqual({ code: "second" })
+      const tool = { id: call.toolCallId, name: call.toolName }
+      rows.push(
+        { role: "assistant", content: [{ type: "tool-call", ...tool, input: JSON.parse(call.input), providerMetadata: call.providerMetadata }] },
+        { role: "tool", content: [{ type: "tool-result", ...tool, result: { type: "text", value: "second result" } }] },
+      )
+      const tail = await f.lm.doStream(await context())
+      expect(await within(result, 1500, "new agent tool result")).toEqual({ content: [text("second result")], isError: false })
+      ack(fresh)
+      expectStop(await within(readAll(tail.stream), 1500, "new agent finish"))
+      expect(fresh.promptCalls).toHaveLength(1)
+      expect(f.procs).toHaveLength(2)
+    }, role === "same" ? {} : selectedAgent))
+
+  test("Neon #8: a queued peer gets MCP before either reply; cancellation still waits for both to settle", () =>
+    withPluginFixture(async f => {
+      const { proc, session, turn, messages, relay } = await detached(f)
+      const abort = new AbortController()
+      const options = await f.context([...messages, another])
+      // The peer withholds both RPC replies until tools/call returns. Keep
+      // real time for loopback I/O; turn-liveness tests the 10s retirement.
+      const resumed = await within(Promise.resolve(f.lm.doStream({ ...options, abortSignal: abort.signal })),
+        1500, "queued continuation")
+      const result = await within(relay, 1500, "queued peer awaiting the host result")
+      expect(result).toEqual({ content: [text("real result"), shortImage], isError: false })
+      expect(proc.promptCalls.map(call => call.blocks)).toEqual([[text("inspect")], [text("same")]])
+      expect(session.activeTurn).toBe(turn)
+      expect(proc.cancelCalls).toEqual([])
+      const settlement = session.settlingPrompt
+      expect(settlement).toBeInstanceOf(Promise)
+      abort.abort()
+      const parts = await within(readAll(resumed.stream), 1500, "cancelled reader")
+      expect(parts.at(-1)).toMatchObject({ type: "error", error: { name: "AbortError" } })
+      expect(proc.cancelCalls).toEqual(["acp-session-1"])
+      proc.promptCalls[1].resolve({ stopReason: "cancelled" })
+      await tick()
+      expect(session.settlingPrompt).toBe(settlement)
+      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
+      await within(settlement, 1500, "cancelled prompt settlement")
+      expect(session.settlingPrompt).toBeUndefined()
+      expect(proc.isClosed).toBe(false)
+    }, selectedAgent))
+
+  test.each(["handoff", "parallel notices", "failure", "early failure", "quota", "abort", "exit",
+    "direct C", "direct C before flush", "C after B", "C then D", "early quota", "B first", "reset", "tool only"] as const)(
+    "Neon #8: steer handoff at a parked HTTP tool boundary: %s", mode =>
     withPluginFixture(async f => {
       const options = (rows: Projected[], raw?: Stored[]) => f.context(rows, raw)
       const first = await f.lm.doStream(await options([initial]))
@@ -4207,7 +4484,7 @@ describe("harness plugin integration", () => {
       }
       let returned = 0
       const pending = codes.map(code => execute(code).then(reply => { returned++; return reply }))
-      const calls = (await within(readAll(first.stream), 500, "dispatch")).filter(p => p.type === "tool-call")
+      const calls = (await within(readAll(first.stream), 1500, "dispatch")).filter(p => p.type === "tool-call")
       expect(calls).toHaveLength(codes.length)
       const rows: Projected[] = [
         initial,
@@ -4223,91 +4500,61 @@ describe("harness plugin integration", () => {
       const notices = parallel ? [notice("msg_first"), notice("msg_second")] : []
       const raw: Stored[] = [{ id: initial.id, type: "user" }]
       for (const row of parallel ? notices.map(n => n.row) : mode === "tool only" ? [] : [another]) {
-        await f.enqueue(row.id!, "steer", parallel ? "synthetic" : "user")
-        await f.inbox("delivered", row.id!)
         rows.push(row)
         raw.push(notices.find(n => n.row.id === row.id)?.raw ?? { id: row.id!, type: "user" })
       }
       const abort = new AbortController()
       const flush = Promise.withResolvers<void>()
-      if (mode === "early failure" || mode === "early quota" || mode === "direct C before flush") proc.writes.push(flush.promise)
+      // Delay the last write, not a predecessor reply, to exercise ownership
+      // and failure races while the HTTP result is still held.
+      if (parallel) proc.writes.push(Promise.resolve())
+      if (mode !== "tool only") proc.writes.push(flush.promise)
       const continuation = { ...await options(rows, raw), abortSignal: abort.signal }
+      const resumed = await within(Promise.resolve(f.lm.doStream(continuation)), 1500, "attach tool continuation")
       if (mode === "tool only") {
-        // The peer cannot finish A until it receives this result. Freeze time
-        // after arming the test watchdog so a handoff cap cannot release it.
-        const result = within(pending[0], 500, "unsteered result")
-        jest.useFakeTimers()
-        try {
-          const resumed = await f.lm.doStream(continuation)
-          expect(await result).toEqual({ content: [text("one")], isError: false })
-          expect(proc.promptCalls).toHaveLength(1)
-          ack(proc)
-          expectStop(await readAll(resumed.stream))
-        } finally {
-          jest.useRealTimers()
-        }
+        // The peer cannot finish A until it receives this result.
+        expect(await within(pending[0], 1500, "unsteered result")).toEqual({ content: [text("one")], isError: false })
+        expect(proc.promptCalls).toHaveLength(1)
+        ack(proc)
+        expectStop(await within(readAll(resumed.stream), 1500, "unsteered finish"))
         return
       }
-      const schedule = globalThis.setTimeout
-      let expire: (() => void) | undefined
-      if (mode === "cap") {
-        globalThis.setTimeout = ((fn: (...args: any[]) => void, ms?: number, ...args: any[]) => {
-          const timer = schedule(fn, ms, ...args)
-          if (ms === 10_000) expire = () => { clearTimeout(timer); fn(...args) }
-          return timer
-        }) as typeof setTimeout
+      await waitFor(() => proc.promptCalls.length === codes.length + 1, 1500)
+      await tick()
+      expect(returned).toBe(0)
+      if (["handoff", "failure", "quota", "direct C", "C after B"].includes(mode)) {
+        flush.resolve()
+        await tick()
       }
-      const resumed = await (async () => {
-        try {
-          const response = await f.lm.doStream(continuation)
-          await waitFor(() => proc.promptCalls.length === codes.length + 1, 500)
-          await tick()
-          expect(returned).toBe(0)
-          if (mode === "cap") {
-            await waitFor(() => !!expire, 500)
-            expire!()
-          }
-          return response
-        } finally {
-          globalThis.setTimeout = schedule
-        }
-      })()
       if (mode === "C then D") {
         const c = human("msg_wait_c", "C one"), d = human("msg_wait_d", "D two")
-        await f.enqueue(c.id)
-        await tick()
-        await f.inbox("delivered", c.id)
         const waitingC = Promise.resolve(f.lm.doStream(await options([...rows, c])))
-        await f.enqueue(d.id)
-        await f.inbox("delivered", d.id)
         // The newer projection supersedes C's reader, not its unsent user row.
         const waitingD = Promise.resolve(f.lm.doStream(await options([...rows, c, d])))
         expect(proc.promptCalls).toHaveLength(2)
         expect(returned).toBe(0)
+        flush.resolve()
         proc.promptCalls[0].resolve({ stopReason: "end_turn" })
-        expect(await within(pending[0], 500, "held result")).toEqual({ content: [text("one")], isError: false })
-        expectYield(await readAll(resumed.stream))
-        const stale = await within(waitingC, 500, "superseded C reader")
-        expect((await readAll(stale.stream)).at(-1)).toMatchObject({ finishReason: { raw: "stale_request" } })
-        const current = await within(waitingD, 500, "D reader")
-        await waitFor(() => proc.promptCalls.length === 4, 500)
+        expect(await within(pending[0], 1500, "held result")).toEqual({ content: [text("one")], isError: false })
+        expect(proc.promptCalls).toHaveLength(2)
+        proc.promptCalls[1].resolve({ stopReason: "end_turn" })
+        expectStop(await within(readAll(resumed.stream), 1500, "B finish before D"))
+        const stale = await within(waitingC, 1500, "superseded C reader")
+        expect((await within(readAll(stale.stream), 1500, "stale C finish")).at(-1)).toMatchObject({ finishReason: { raw: "stale_request" } })
+        const current = await within(waitingD, 1500, "D reader")
         ack(proc)
-        expectStop(await readAll(current.stream))
+        expectStop(await within(readAll(current.stream), 1500, "D finish"))
         expect(proc.promptCalls.map(p => p.blocks)).toEqual([
-          [text("inspect")], [text("same")], [text("C one")], [text("D two")],
+          [text("inspect")], [text("same")], [text("C one"), text("D two")],
         ])
         expect(returned).toBe(1)
         expect(proc.cancelCalls).toHaveLength(0)
         return
       }
-      if (mode === "direct C" || mode === "direct C before flush" || mode === "inbox C") {
+      if (mode === "direct C" || mode === "direct C before flush" || mode === "C after B") {
         const c = human("msg_after_b", "C follows B")
         const next = async () => f.lm.doStream(await options([...rows, c]))
-        if (mode === "inbox C") {
-          await f.enqueue(c.id)
-          await tick()
-        }
-        const direct = mode === "inbox C" ? undefined : next()
+        const direct = mode === "C after B" ? undefined : next()
         await tick()
         proc.promptCalls[0].resolve({ stopReason: "end_turn" })
         if (mode === "direct C before flush") {
@@ -4316,21 +4563,25 @@ describe("harness plugin integration", () => {
           expect(proc.promptCalls).toHaveLength(2)
           flush.resolve()
         }
-        expect(await within(pending[0], 500, "genuine tool result")).toEqual({ content: [text("one")], isError: false })
-        expectYield(await within(readAll(resumed.stream), 500, "yield B"))
-        if (!direct) await f.inbox("delivered", c.id)
-        const response = await within(direct ?? next(), 500, "attach C")
-        await waitFor(() => proc.promptCalls.length === 3, 500)
+        expect(await within(pending[0], 1500, "genuine tool result")).toEqual({ content: [text("one")], isError: false })
+        expect(proc.promptCalls).toHaveLength(2)
+        proc.send({ sessionUpdate: "agent_message_chunk", content: text("finished B") })
+        proc.promptCalls[1].resolve({ stopReason: "end_turn" })
+        const parts = await within(readAll(resumed.stream), 1500, "complete B")
+        expectStop(parts)
+        expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["finished B"])
+        const response = await within(direct ?? next(), 1500, "attach C")
+        await waitFor(() => proc.promptCalls.length === 3, 1500)
         expect(proc.promptCalls.map(p => p.blocks)).toEqual([[text("inspect")], [text("same")], [text("C follows B")]])
         expect(proc.cancelCalls).toHaveLength(0)
         expect(proc.notifyCancelCalls).toHaveLength(0)
         ack(proc)
-        expectStop(await readAll(response.stream))
+        expectStop(await within(readAll(response.stream), 1500, "C finish"))
         expect(returned).toBe(1)
         return
       }
       if (mode === "abort") abort.abort()
-      else if (mode === "reset") await f.bridge.resetSession(f.sid)
+      else if (mode === "reset") await within(f.bridge.resetSession(f.sid), 1500, "reset during handoff")
       else if (mode === "exit") proc.exit()
       else if (mode === "quota" || mode === "early quota") proc.promptCalls[0].reject(Object.assign(new Error("quota"), { acpData: { code: 429 } }))
       else if (mode === "failure" || mode === "early failure") {
@@ -4341,33 +4592,35 @@ describe("harness plugin integration", () => {
           flush.resolve()
         }
       }
-      else if (mode !== "cap") {
+      else {
         if (mode === "B first") {
           proc.promptCalls[1].resolve({ stopReason: "end_turn" })
           await tick()
           expect(returned).toBe(0)
+          flush.resolve()
         }
         proc.promptCalls[0].resolve({ stopReason: "end_turn" })
         if (parallel) {
           await tick()
           expect(returned).toBe(0)
+          flush.resolve()
           proc.promptCalls[1].resolve({ stopReason: "end_turn" })
         }
       }
-      // The newest RPC can itself be waiting on these results. Never wait
-      // for it; a peer that withholds every reply must also make progress.
-      const replies = await within(Promise.all(pending), 500, "handoff")
-      if (mode === "abort" || mode === "exit" || mode === "reset") expect(replies[0].isError).toBe(true)
+      const replies = await within(Promise.all(pending), 1500, "handoff")
+      if (mode === "abort" || mode === "reset") expect(replies[0].isError).toBe(true)
       else expect(replies).toEqual(codes.map(code => ({ content: [text(code)], isError: false })))
-      if (mode === "early quota") flush.resolve()
+      // A late callback after exit, cancellation or a breaker cannot retry.
+      flush.resolve()
       ack(proc)
-      const tail = await within(readAll(resumed.stream), 500, "finish handoff")
+      const tail = await within(readAll(resumed.stream), 1500, "finish handoff")
+      expect(returned).toBe(codes.length)
       if (mode === "failure" || mode === "early failure") {
-        expect(tail.at(-1)).toMatchObject({ finishReason: { raw: "acp_prompt_failed" } })
+        expectApiFailure(tail, 502, /complete the turn/i)
       }
-      else if (mode === "quota" || mode === "early quota") expect(tail.at(-1)).toMatchObject({ finishReason: { raw: "quota_exhausted" } })
-      else if (mode === "abort" || mode === "reset") expect(tail.some(p => p.type === "error")).toBe(true)
-      else if (mode === "exit") expect(tail.at(-1)).toMatchObject({ finishReason: { raw: "acp_transport_lost" } })
+      else if (mode === "quota" || mode === "early quota") expectApiFailure(tail, 429, /quota/i)
+      else if (mode === "abort" || mode === "reset") expect(tail.at(-1)).toMatchObject({ type: "error", error: { name: "AbortError" } })
+      else if (mode === "exit") expectApiFailure(tail, 502, /connection.*closed/i)
       else expectStop(tail)
     }, selectedAgent))
 
@@ -4398,8 +4651,7 @@ describe("harness plugin integration", () => {
     withPluginFixture(async (f) => {
       const { stream } = await f.primary([human("msg_bad", "run")])
       const parts = await within(readAll(stream), 500, "selection failure")
-      expect(parts.some((p) => p.type === "text-delta" && p.delta.includes("Could not verify the OpenCode agent"))).toBe(true)
-      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "acp_preflight_failed" } })
+      expectApiFailure(parts, 422, /Could not verify the OpenCode agent/)
       expect(f.procs).toHaveLength(0)
     }, {
       agentGet: mode === "failure"
@@ -4436,12 +4688,10 @@ describe("harness plugin integration", () => {
       fail = failLookup
       const steer = envelope === "echo" || envelope === "drift"
       if (steer) {
-        await f.enqueue(another.id)
         proc.send({ sessionUpdate: "current_mode_update", currentModeId: "auto" })
         proc.send({ sessionUpdate: "config_option_update", configOptions: configOptions({
           model: "gemini-4-neon", thought_level: envelope === "echo" ? "high" : "low", mode: "auto",
         }) })
-        await f.inbox("delivered", another.id)
       }
       const rows = steer ? [...step.messages, another] : step.messages
       const continuation = await f.context(envelope === "human" ? [...rows, extra] : rows,
@@ -4480,17 +4730,17 @@ describe("harness plugin integration", () => {
         expect(reply).toMatchObject({ isError: true })
         expect(JSON.stringify(reply)).toContain("Could not verify the OpenCode agent")
         const tail = await within(readAll(resumed.stream), 500, "visible lookup failure")
-        expect(tail.some((p) => p.type === "text-delta" && p.delta.includes("Could not verify the OpenCode agent"))).toBe(true)
-        expect(tail.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "acp_preflight_failed" } })
+        expectApiFailure(tail, 422, /Could not verify the OpenCode agent/)
         proc.promptCalls[0].resolve({ stopReason: "cancelled" })
         return
       }
       expect(reply).toEqual({ content: resultType === "content" ? [text(value), omittedToolAttachment] : [text(value)], isError })
-      expect(proc.cancelCalls).toHaveLength(0)
+      const rejected = envelope !== "none" && envelope !== "echo"
+      expect(proc.cancelCalls).toEqual(rejected ? ["acp-session-1"] : [])
       ack(proc)
       const tail = await within(readAll(resumed.stream), 500, "harness completion")
-      expectStop(tail)
-      if (envelope === "drift") expect(hasStatus(tail, /mode configuration changed/i)).toBe(true)
+      if (rejected) expectApiFailure(tail, 422, envelope === "drift" ? /mode configuration changed/i : /verify the new message/i)
+      else expectStop(tail)
     }, { agentGet })
   })
 
@@ -4512,7 +4762,14 @@ describe("harness plugin integration", () => {
       step.proc.promptCalls[0]?.resolve({ stopReason: "cancelled" })
     }, selectedAgent))
 
-  test("idle generate keeps supplied text and media without borrowing the interactive persona or binding", () =>
+  test("non-streaming generation is rejected without starting a process", () =>
+    withPluginFixture(async f => {
+      await expect(Promise.resolve(f.lm.doGenerate({ prompt: lower([initial]) })))
+        .rejects.toThrow("Antigravity ACP models only support streaming")
+      expect(f.procs).toHaveLength(0)
+    }))
+
+  test("idle streaming generate keeps supplied text and media without borrowing the interactive persona or binding", () =>
     withPluginFixture(async (f) => {
       const options = await f.context([human("msg_idle", "run")], undefined, providerID, {
         agent: "build", system: [text("default"), harnessInstruction("IDLE_INSTRUCTION")],
@@ -4524,7 +4781,7 @@ describe("harness plugin integration", () => {
       expectStop(await within(readAll(opened.stream), 500, "interactive completion"))
       expect(f.bridge.getState(f.sid).busy).toBe(false)
       const before = structuredClone([...f.store])
-      const generated = Promise.resolve(f.lm.doGenerate({
+      const generated = streamedText(f, {
         headers: { "x-opencode-session-id": f.sid, "x-opencode-request-kind": "generate" },
         prompt: [
           { role: "system", content: "PRIVATE_SYSTEM" },
@@ -4534,15 +4791,18 @@ describe("harness plugin integration", () => {
           { role: "tool", content: [{ type: "tool-result", toolCallId: "x", toolName: "bash", output: { type: "text", value: "PRIVATE_RESULT" } }] },
           { role: "user", content: [text("WRITE_PUSH_JSON"), { type: "file", mediaType: "image/png", data: "PRIVATE_IMAGE" }] },
         ],
-      }))
+      })
       await waitFor(() => !!f.procs[1]?.promptCalls.length, 500)
       const worker = f.procs[1]
       const blocks = worker.promptCalls[0].blocks
       const payload = blocks.flatMap((p: any) => p.type === "text" ? [p.text] : []).join("\n")
-      expect(blocks.at(-1)).toEqual({ type: "image", mimeType: "image/png", data: "PRIVATE_IMAGE" })
+      expect(blocks.slice(-2)).toEqual([
+        text("WRITE_PUSH_JSON"), { type: "image", mimeType: "image/png", data: "PRIVATE_IMAGE" },
+      ])
       expect(payload.length).toBeGreaterThan(60_000)
       expect(worker.processOptions.auxiliaryContext).toBe("PRIVATE_SYSTEM")
       expect(payload).toMatch(/81 checks passed[\s\S]*WRITE_PUSH_JSON$/)
+      expect(payload).not.toMatch(/\[Historical |\[Final request\]/)
       expect(payload).toContain("EARLY")
       expect(payload).not.toMatch(/PRIVATE_REASONING|PRIVATE_IMAGE|IDLE_INSTRUCTION/)
       expect(payload).toContain("tools.opencode.session_move()")
@@ -4551,7 +4811,7 @@ describe("harness plugin integration", () => {
       worker.send({ sessionUpdate: "agent_thought_chunk", content: text("PRIVATE_THOUGHT") })
       worker.send({ sessionUpdate: "agent_message_chunk", content: text('{"title":"81 checks","body":"Passed"}') })
       ack(worker)
-      expect((await within(generated, 500, "push")).content).toEqual([text('{"title":"81 checks","body":"Passed"}')])
+      expect(await within(generated, 500, "push")).toBe('{"title":"81 checks","body":"Passed"}')
       expect([...f.store]).toEqual(before)
       expect(worker.isClosed).toBe(true)
       expect(fs.existsSync(worker.processOptions.cwd)).toBe(false)

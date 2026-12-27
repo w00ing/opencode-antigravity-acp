@@ -1,12 +1,12 @@
 import type { AcpProcess } from "./acp-client.js"
 import type { AcpMode } from "./rpc.js"
 
-export interface AcpConfigValue {
+interface AcpConfigValue {
   value: string
   name: string
 }
 
-export interface AcpModelTarget {
+interface AcpModelTarget {
   acpModelId: string
   baseModelId: string
   thoughtLevel?: string
@@ -155,6 +155,11 @@ function syncLegacy(
 /** Per-session ACP config state with no global state. Mutations invalidate current values before RPCs. */
 export class AcpSessionConfig {
   private options: Option[] = []
+  private efforts?: { readonly model: string; readonly levels: readonly string[] }
+
+  /** Identity changes on accepted snapshots, even if the selected values did not. */
+  get advertisedEfforts() { return this.efforts }
+
   private receipt: number | undefined
   private revision = 0
   private modeEpoch = 0
@@ -252,7 +257,6 @@ export class AcpSessionConfig {
     }
     if (this.modes.current === chosen) return chosen
     this.modes.current = undefined
-    this.invalidateKind("mode")
     check()
     const before = this.revision
     const epoch = this.modeEpoch
@@ -273,7 +277,6 @@ export class AcpSessionConfig {
         this.modes.current = undefined
         throw new Error(E.modeNotApplied)
       }
-      if (!this.hasModeOption && current !== undefined && current !== chosen) throw new Error(E.modeNotApplied)
     }
     return this.modes.current ?? chosen
   }
@@ -364,6 +367,13 @@ export class AcpSessionConfig {
       if (parsed) picked.push(parsed)
     }
     this.options = picked
+    // Never associate a partial update with the model from a previous receipt.
+    const model = this.find("model")
+    const thought = this.find("thought_level")
+    this.efforts = model && thought && model.id !== thought.id &&
+      has(model, model.currentValue) && has(thought, thought.currentValue)
+      ? { model: model.currentValue, levels: [...new Set(thought.values.map(v => v.value))] }
+      : undefined
     if (this.sawModelOption || this.sawThoughtOption) this.models.current = undefined
     if (this.sawModeOption) this.modes.current = undefined
   }
@@ -470,10 +480,7 @@ export class AcpSessionConfig {
     const model = this.find("model")
     if (!model) return !this.hasModelOption
     const current = model.currentValue
-    if (current !== target.baseModelId && current !== target.acpModelId) return false
-    if (target.thoughtLevel === undefined || !this.hasThoughtOption) return true
-    const thought = this.find("thought_level")
-    return !!thought && thought.currentValue === target.thoughtLevel
+    return current === target.baseModelId || current === target.acpModelId
   }
 
   private async modelOption(
@@ -493,9 +500,10 @@ export class AcpSessionConfig {
     if (effort !== undefined && !hasThought && this.hasThoughtOption) throw new Error(E.noThought)
     const useCombined = effort !== undefined && !hasThought && combinedOk && acp !== base
     if (effort !== undefined && !hasThought && !useCombined) {
-      // Without a thought selector or a distinct combined model value, effort cannot be applied.
-      if (acp === base) throw new Error(E.noThought)
-      if (this.models.advertised) {
+      // A different base can introduce its own selector. Validate the requested
+      // level against the post-switch snapshot below before setting it.
+      if (acp === base && option.currentValue === base) throw new Error(E.noThought)
+      if (acp !== base && this.models.advertised) {
         // Some AGY replies list combined effort IDs only in legacy models while the config
         // option lists base models. Use that exact advertised ID (never retry on RPC errors).
         if (this.configMalformed || !this.models.ids.has(acp)) throw new Error(E.noThought)
@@ -556,7 +564,7 @@ export class AcpSessionConfig {
     if (!applied() || legacyConflict) {
       if (legacyConflict) this.models.current = undefined
       if (!sawStale) {
-        if (!applied() || legacyConflict) this.invalidateKind("model")
+        this.invalidateKind("model")
         if (legacyConflict) this.invalidateKind("thought_level")
       }
       throw new Error(E.modelNotApplied)

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { performance as nodePerformance } from "node:perf_hooks"
 import { PassThrough } from "node:stream"
-import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart as Part } from "@ai-sdk/provider"
+import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3StreamPart as Part } from "@ai-sdk/provider"
 import { Effect, JsonSchema, Schema, SchemaRepresentation } from "effect"
 import {
   AcpProcess,
@@ -76,11 +76,12 @@ async function readAll(stream: ReadableStream<Part>): Promise<Part[]> {
 function expectFinish(parts: Part[], raw = "end_turn") {
   expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw } })
 }
-function expectLocalStop(parts: Part[]) {
-  expect(parts.some((part) => part.type === "error")).toBe(false)
-  const finish = parts.at(-1)
-  expect(finish).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
-  if (finish?.type === "finish") expect(finish.finishReason.raw).not.toBe("end_turn")
+function expectFailure(parts: Part[], statusCode = 422) {
+  const last = parts.at(-1)
+  if (last?.type !== "error" || !APICallError.isInstance(last.error)) throw new Error("Expected terminal APICallError")
+  expect(last.error).toMatchObject({ statusCode, isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+  expect(parts.some(p => p.type === "finish")).toBe(false)
+  return last.error.message
 }
 function makeHarness(options: AcpProcessOptions, nextId: () => string) {
   const wire: any[] = []
@@ -113,8 +114,8 @@ function makeHarness(options: AcpProcessOptions, nextId: () => string) {
   }
   const replyPrompt = (index = 0, result: AcpPromptResult = { stopReason: "end_turn" }) =>
     send({ jsonrpc: "2.0", id: attend(index).id, result })
-  const failPrompt = (index: number, code: number, message: string) =>
-    send({ jsonrpc: "2.0", id: attend(index).id, error: { code, message } })
+  const failPrompt = (index: number, code: number, message: string, data?: unknown) =>
+    send({ jsonrpc: "2.0", id: attend(index).id, error: { code, message, data } })
   const sessionPayload = (id: string) => ({
     sessionId: id, configOptions: configOptions(values),
     modes: { currentModeId: values.mode, availableModes: MODE_OPTIONS.map((o) => ({ id: o.value, name: o.name })) },
@@ -334,17 +335,51 @@ test.each(["title", "generate", "compaction"])("batch4: %s gets one whole prompt
     await wire.waitFor(m => m.method === "session/prompt")
     expect(wire.options.auxiliaryContext === long).toBe(true)
     expect(wire.prompts).toHaveLength(1)
-    expect(wire.prompts[0].params.prompt[0].text === `[Historical user]: ${long}\n\n[Final request]\n${long}`).toBe(true)
+    expect(wire.prompts[0].params.prompt).toEqual(kind === "compaction"
+      ? [{ type: "text", text: long }, { type: "text", text: "\n\n" }, { type: "text", text: long }]
+      : [{ type: "text", text: `<user>\n${long}\n</user>` }, { type: "text", text: "\n\n" }, { type: "text", text: long }])
+    expect(wire.wire.some(m => m.method === "session/set_config_option" && m.params.value === "low")).toBe(false)
     const answer = "x".repeat(1_050_000) + "end"
     wire.update(text(answer))
     wire.replyPrompt()
     expect((await readAll(stream)).some(p => p.type === "text-delta" && p.delta === answer)).toBe(true)
   }))
 
+for (const { status, statusCode, code } of [
+  { status: "RESOURCE_EXHAUSTED", statusCode: 429, code: "insufficient_quota" },
+  { status: "PERMISSION_DENIED", statusCode: 403, code: "permission_denied" },
+]) {
+  test.each(["compaction", "title", "generate"])(`Neon #5: %s preserves ${status} without returning a partial answer`, kind =>
+    withWorker(async f => {
+      const opts = auxiliary(kind, "Summarize")
+      if (kind === "compaction") opts.prompt.unshift({ role: "assistant", content: [{ type: "text", text: "History" }] })
+      const { stream } = await f.bridge.createLanguageModel("gemini-4-neon").doStream(opts)
+      const wire = f.procs[0]
+      await wire.waitFor(m => m.method === "session/prompt")
+      wire.update(text("PRIVATE_PARTIAL_ANSWER"))
+      wire.failPrompt(0, -32603, "PRIVATE_UPSTREAM_MESSAGE", {
+        status, code: statusCode, retryAfterMs: 2500, detail: "PRIVATE_UPSTREAM_DETAIL",
+      })
+
+      const parts = await readAll(stream)
+      const message = expectFailure(parts, statusCode)
+      expect(parts.map(p => p.type)).toEqual(["stream-start", "error"])
+      const last = parts.at(-1)
+      if (last?.type !== "error" || !APICallError.isInstance(last.error)) throw new Error("Expected terminal APICallError")
+      expect(last.error.responseHeaders?.["retry-after-ms"]).toBe(statusCode === 429 ? "2500" : undefined)
+      expect(JSON.parse(last.error.responseBody ?? "null")).toEqual({ error: { code, message } })
+      expect(message).not.toContain("PRIVATE_")
+      expect(JSON.stringify(parts)).not.toContain("PRIVATE_")
+      expect(wire.prompts).toHaveLength(1)
+      expect(f.procs).toHaveLength(1)
+      expect(wire.child.exitCode).toBe(0)
+    }))
+}
+
 test("parity: upstream session registration rejection surfaces the method and code, not private parameters", () =>
   withWorker(async f => {
     const parts = await readAll(await f.open())
-    const message = parts.flatMap(p => p.type === "text-delta" ? [p.delta] : []).join("")
+    const message = expectFailure(parts)
     expect(message).toMatch(/session\/new.*MCP catalog.*-32602/)
     expect(message).not.toContain("PRIVATE_SERVER_ECHO")
     expect(f.procs[0].prompts).toHaveLength(0)
@@ -364,21 +399,24 @@ test("parity: named choice leaves other functions available; incomplete batches 
     const replies = [oc.call("execute"), oc.call("read")]
     const batch = await hostBatch(stream, Promise.race(replies))
     expect(batch).toHaveLength(2)
-    const stopped = await f.open([{ role: "tool", content: [{
-      type: "tool-result", toolCallId: batch[0].toolCallId, toolName: batch[0].toolName,
-      output: { type: "text", value: "partial" },
-    }] }])
-    expect((await readAll(stopped)).at(-1)).toMatchObject({ finishReason: { raw: "tool_step_interrupted" } })
+    const recovery = await f.open([
+      { role: "user", content: [{ type: "text", text: "begin" }] },
+      { role: "tool", content: [{
+        type: "tool-result", toolCallId: batch[0].toolCallId, toolName: batch[0].toolName,
+        output: { type: "text", value: "partial" },
+      }] },
+    ], { tools: stepTools("read"), toolChoice: { type: "none" } })
     expect(JSON.stringify(await Promise.allSettled(replies))).not.toMatch(/Tool result missing|partial/)
-    expect(f.state().connected).toBe(false)
-    const next = await f.open("next", { tools: stepTools("read"), toolChoice: { type: "none" } })
+    expect(f.procs).toHaveLength(2)
     const fresh = f.procs[1]
+    expect(fresh.prompts).toHaveLength(1)
+    expect(JSON.stringify(fresh.prompts[0].params.prompt)).toContain("begin")
     const server = relay(fresh)
     await server.list()
     expect(await server.call("read")).toMatchObject({ isError: true })
     expect(fresh.wire.some(m => m.method === "session/resume")).toBe(false)
     fresh.replyPrompt()
-    expectFinish(await readAll(next))
+    expectFinish(await readAll(recovery))
   }))
 
 test.each(["title", "generate"])("batch4: stalled %s requests start directly and release children on cancellation", kind =>
@@ -457,7 +495,8 @@ test("auxiliary: empty output is not a completed summary", () =>
     expect(f.procs).toHaveLength(1)
     const wire = f.procs[0]
     await wire.waitFor(m => m.method === "session/prompt")
-    expect(wire.prompts[0].params.prompt.map(p => p.type === "text" ? p.text : "").join("\n"))
+    expect(wire.prompts[0].params.prompt.at(-1)).toEqual({ type: "text", text: "Summarize this transcript" })
+    expect(wire.prompts[0].params.prompt.map(p => p.type === "text" ? p.text : "").join(""))
       .toMatch(/OBJECTIVE [x]+ LAST[\s\S]*Summarize this transcript$/)
     wire.replyPrompt()
     expect((await readAll(stream)).map(p => p.type)).toEqual(["stream-start", "error"])
@@ -648,7 +687,7 @@ test("harness: parallel subagent requests route reversed synthetic host results 
     expectFinish(await readAll(tail))
     expect(f.procs.flatMap(proc => proc.prompts)).toHaveLength(1)
   }))
-test("harness: guidance changes update the same session once; an agent switch still hands off", () =>
+test("harness: guidance changes rotate the worker once; an agent switch still hands off", () =>
   withWorker(async f => {
     const first = "Review code for correctness."
     const second = "Review code for readability."
@@ -684,21 +723,23 @@ test("harness: guidance changes update the same session once; an agent switch st
       { role: "user", content: [{ type: "text", text: "NEW_REQUEST" }] },
     ]
     const revised = await f.open(request, { tools })
-    expect(f.procs).toHaveLength(1)
-    expect(wire.prompts[2].params).toMatchObject({ sessionId: originalId, prompt: [
-      { type: "text", text: expect.stringContaining(second) }, { type: "text", text: "NEW_REQUEST" },
-    ] })
-    expect(JSON.stringify(wire.prompts[2])).not.toMatch(/Historical conversation|PRIVATE_|FIRST_REPLY/)
-    wire.replyPrompt(2)
+    expect(f.procs).toHaveLength(2)
+    const rotated = f.procs[1]
+    expect(rotated.options.harnessContext).toBe(second)
+    expect(rotated.sessionId).not.toBe(originalId)
+    expect(rotated.prompts[0].params.prompt.at(-1)).toEqual({ type: "text", text: "NEW_REQUEST" })
+    expect(JSON.stringify(rotated.prompts[0])).not.toMatch(/guidance update|PRIVATE_|Review code for readability/)
+    rotated.replyPrompt()
     expectFinish(await readAll(revised))
     const last = await f.open("STILL_HERE", { tools })
-    expect(wire.prompts[3].params.prompt).toEqual([{ type: "text", text: "STILL_HERE" }])
-    wire.replyPrompt(3)
+    expect(rotated.prompts[1].params.prompt).toEqual([{ type: "text", text: "STILL_HERE" }])
+    rotated.replyPrompt(1)
     expectFinish(await readAll(last))
     f.bridge.updateContextSnapshot(SID, { agent: "review", systemText: second, tools: {} })
     const changed = await f.open(request, { tools })
-    expect(f.procs).toHaveLength(2)
-    const fresh = f.procs[1]
+    expect(f.procs).toHaveLength(3)
+    const fresh = f.procs[2]
+    expect(fresh.sessionId).not.toBe(rotated.sessionId)
     await fresh.waitFor(m => m.method === "session/prompt")
     expect(wire.options.harnessContext).toBe(first)
     expect(fresh.options.harnessContext).toBe(second)
@@ -723,13 +764,7 @@ test("idle catalog replacement resumes the original id with a fresh authenticate
     await oc.list()
     wire.replyPrompt()
     expectFinish(await readAll(stream))
-    snapshot(f, "Updated agent guidance")
-    const changed = await f.open("UPDATE")
-    expect(wire.prompts.at(-1)?.params.sessionId).toBe(id)
-    expect(wire.prompts).toHaveLength(2)
-    wire.replyPrompt(1)
-    expectFinish(await readAll(changed))
-    snapshot(f, "Updated agent guidance", ["compass"])
+    snapshot(f, "Original agent guidance", ["compass"])
     const next = await f.open(migrationHistory, { tools: stepTools("compass") })
     expect(f.procs.flatMap(p => p.wire.filter(m => m.method === "session/new"))).toHaveLength(1)
     const resumed = f.procs.at(-1)!
@@ -741,7 +776,7 @@ test("idle catalog replacement resumes the original id with a fresh authenticate
     resumed.replyPrompt()
     expectFinish(await readAll(next))
   }))
-test("guidance receipt survives a worker restart; a rejected update is still owed", () =>
+test("the launch profile survives a rejected request and worker restart", () =>
   withWorker(async (f, cwd) => {
     snapshot(f, "Original project rules")
     const { stream, wire } = await startWorkerTurn(f)
@@ -749,18 +784,17 @@ test("guidance receipt survives a worker restart; a rejected update is still owe
     expectFinish(await readAll(stream))
     snapshot(f, "New rules for this agent")
     const failed = await f.open("FIRST")
-    expect(wire.prompts).toHaveLength(2)
-    wire.failPrompt(1, -32603, "rejected")
-    expect((await readAll(failed)).at(-1)?.type).toBe("error")
+    const rotated = f.procs[1]
+    expect(rotated.options.harnessContext).toBe("New rules for this agent")
+    expect(rotated.prompts[0].params.prompt).toEqual([{ type: "text", text: "FIRST" }])
+    rotated.failPrompt(0, -32603, "rejected")
+    expectFailure(await readAll(failed), 502)
     await restart(f, cwd, async next => {
       snapshot(next, "New rules for this agent")
       const retry = await next.open("RETRY")
       const resumed = next.procs[0]
-      expect(resumed.wire.find(m => m.method === "session/resume")?.params.sessionId).toBe(wire.sessionId)
-      expect(resumed.prompts[0].params.prompt).toEqual([
-        { type: "text", text: expect.stringContaining("New rules for this agent") },
-        { type: "text", text: "RETRY" },
-      ])
+      expect(resumed.options.harnessContext).toBe("New rules for this agent")
+      expect(resumed.prompts[0].params.prompt).toEqual([{ type: "text", text: "RETRY" }])
       resumed.replyPrompt()
       expectFinish(await readAll(retry))
       expect(JSON.stringify(next.store.get(KEY))).not.toContain("New rules")
@@ -773,7 +807,7 @@ test("guidance receipt survives a worker restart; a rejected update is still owe
       })
     })
   }))
-test("guidance review: large baseline arrives before the task and the confirmed receipt survives restart", () =>
+test("guidance review: large baseline is loaded at launch and its profile survives restart", () =>
   withWorker(async (f, cwd) => {
     const { wire, stream } = await startWorkerTurn(f)
     wire.replyPrompt()
@@ -781,9 +815,10 @@ test("guidance review: large baseline arrives before the task and the confirmed 
     const body = "BASELINE_START " + "界".repeat(8180) + " BASELINE_END"
     snapshot(f, body)
     const one = await f.open("ONE")
-    const head = wire.prompts[1].params.prompt[0] as { text: string }
-    expect(head.text).toContain(body)
-    wire.replyPrompt(1)
+    const rotated = f.procs[1]
+    expect(rotated.options.harnessContext === body).toBe(true)
+    expect(rotated.prompts[0].params.prompt).toEqual([{ type: "text", text: "ONE" }])
+    rotated.replyPrompt()
     expectFinish(await readAll(one))
     expect(f.store.get(KEY)).toMatchObject({ profile: harnessProfileId(body) })
     await restart(f, cwd, async next => {
@@ -793,14 +828,14 @@ test("guidance review: large baseline arrives before the task and the confirmed 
       expect(proc.prompts[0].params.prompt).toEqual([{ type: "text", text: "TWO" }])
       proc.replyPrompt()
       expectFinish(await readAll(two))
-      expect(next.store.get(KEY)).toMatchObject({ profile: harnessProfileId(body), id: wire.sessionId })
+      expect(next.store.get(KEY)).toMatchObject({ profile: harnessProfileId(body), id: rotated.sessionId })
       const three = await next.open("THREE")
       expect(proc.prompts[1].params.prompt).toEqual([{ type: "text", text: "THREE" }])
       proc.replyPrompt(1)
       expectFinish(await readAll(three))
     })
   }))
-test("after transport loss the same worker resumes with its frozen launch file and sends only the new guidance", () =>
+test("after transport loss the new worker launches with revised guidance", () =>
   withWorker(async f => {
     snapshot(f, "Original policy")
     const { wire, stream } = await startWorkerTurn(f)
@@ -811,11 +846,9 @@ test("after transport loss the same worker resumes with its frozen launch file a
     snapshot(f, "Revised policy")
     const send = await f.open("CURRENT")
     const next = f.procs[1]
-    expect(next.options.harnessContext).toBe("Original policy")
-    expect(next.wire.find(m => m.method === "session/resume")?.params.sessionId).toBe(wire.sessionId)
-    expect(next.prompts[0].params.prompt).toMatchObject([
-      { text: expect.stringContaining("Revised policy") }, { text: "CURRENT" },
-    ])
+    expect(next.options.harnessContext).toBe("Revised policy")
+    expect(next.wire.some(m => m.method === "session/resume")).toBe(false)
+    expect(next.prompts[0].params.prompt).toEqual([{ type: "text", text: "CURRENT" }])
     next.replyPrompt()
     expectFinish(await readAll(send))
   }))
@@ -863,9 +896,7 @@ test("without resume, a changed catalog keeps the session and grants only unchan
       read: { description: "read", input: { type: "object" } },
     } })
     const next = await f.open("NEXT", { tools: stepTools("execute", "compass", "read", "edit") })
-    expect(wire.prompts[1].params.prompt).toMatchObject([
-      { text: expect.stringMatching(/not yet registered.*compass/) }, { text: "NEXT" },
-    ])
+    expect(wire.prompts[1].params.prompt).toEqual([{ type: "text", text: "NEXT" }])
     for (const name of ["execute", "compass", "edit"]) expect(await oc.call(name)).toMatchObject({ isError: true })
     const pending = oc.call("read")
     const call = await dispatch(next, pending)
@@ -901,10 +932,11 @@ test("harness: an agy form reaches only a registered, step-enabled host question
       }
       const call = await dispatch(stream, response)
       expect(call.toolName).toBe("question")
-      expect(JSON.parse(call.input).questions[0].question).toBe("Which color?")
+      const question = JSON.parse(call.input).questions[0].question
+      expect(question).toBe("Which color?\nListed options only.")
       const next = await f.open([{ role: "tool", content: [{
         type: "tool-result", toolName: call.toolName, toolCallId: call.toolCallId,
-        output: { type: "text", value: `User has answered your questions: "Which color?"="Blue". You can now continue with the user's answers in mind.` },
+        output: { type: "text", value: `User has answered your questions: "${question}"="Blue". You can now continue with the user's answers in mind.` },
       }] }], { tools: [] })
       expect(await response).toEqual({ action: "accept", content: { q1: ["blue"] } })
       wire.replyPrompt()
@@ -982,7 +1014,8 @@ test("harness: cumulative credits and context size appear only on the owning tur
     expect(f.store.get(KEY)).toMatchObject({ profile, id: wire.sessionId, handoff: false })
     const next = await f.open("NEXT", { tools: stepTools(...hostTools) })
     await wire.waitFor(m => m.method === "session/prompt" && m.id !== wire.prompts[0].id)
-    wire.update({ sessionUpdate: "usage_update", used: 42, size: -1, cost: { amount: -9, currency: "credits" } })
+    wire.update({ sessionUpdate: "usage_update", used: 42 })
+    wire.update({ sessionUpdate: "usage_update", used: 43, size: -1, cost: { amount: -9, currency: "credits" } })
     wire.replyPrompt(1)
     const last = (await readAll(next)).at(-1)
     expect(last).toMatchObject({ type: "finish", usage: { inputTokens: { total: 42 } } })
@@ -990,6 +1023,16 @@ test("harness: cumulative credits and context size appear only on the owning tur
       expect(last.usage.raw?.acpSessionCost).toBeUndefined()
       expect(last.usage.raw?.acpContextSize).toBeUndefined()
     }
+  }))
+test("usage_update: an over-capacity reading does not replace the last valid token count", () =>
+  withWorker(async f => {
+    const { stream, wire } = await startWorkerTurn(f)
+    wire.update({ sessionUpdate: "usage_update", used: 42, size: 8192 })
+    wire.update({ sessionUpdate: "usage_update", used: 8193, size: 8192 })
+    wire.replyPrompt()
+    expect((await readAll(stream)).at(-1)).toMatchObject({ type: "finish", usage: {
+      inputTokens: { total: 42 }, raw: { acpContextSize: 8192 },
+    } })
   }))
 test("harness: an incomplete call_mcp_tool cannot deadlock owned dispatch; host errors and final-step revocation reach MCP", () =>
   withWorker(async f => {
@@ -1391,9 +1434,9 @@ async function expectBlocked(f: Worker) {
       throw new Error("Blocked session sent a prompt")
     })),
   ])
-  expectLocalStop(parts)
+  const message = expectFailure(parts)
   expect(f.procs.flatMap(w => w.prompts)).toHaveLength(count)
-  return parts
+  return message
 }
 test.each([undefined, "   "])("harness: missing or blank host directory (%p) cannot fall back to a valid default cwd", directory =>
   withWorker(async f => {
@@ -1446,8 +1489,7 @@ test.each(["invalid digest", "null", "read failure"])("stored session: %s fails 
         return get(key)
       }
     }
-    const parts = await expectBlocked(f)
-    const notice = parts.map(p => p.type === "text-delta" ? p.delta : "").join("")
+    const notice = await expectBlocked(f)
     expect(notice).toMatch(/invalid|could not verify/i)
     expect(notice).not.toMatch(/agy-reset|unverified|not-a-digest|private storage failure/)
     expect(new Map(f.store).get(KEY)).toEqual(malformed)
@@ -1559,12 +1601,10 @@ test("profile migration: failed publication keeps the old ID and blocks dispatch
     }
   }([[KEY, "old"]])
   await withWorker(async f => {
-    await f.bridge.warmSession(SID)
-    await eventually(() => f.state().connected && !f.state().starting, "replacement warm")
     expect(store.get(KEY)).toBe("old")
     const history = structuredClone(migrationHistory)
     delete history[1].providerOptions
-    expectLocalStop(await readAll(await f.open(history)))
+    expectFailure(await readAll(await f.open(history)))
     expect(f.procs[0].prompts).toHaveLength(0)
     expect(store.get(KEY)).toBe("old")
     unavailable = false
@@ -1580,7 +1620,7 @@ test("profile migration: a failed cross-provider start preserves the old binding
   withWorker(async f => {
     const history = structuredClone(migrationHistory)
     delete history[1].providerOptions
-    expectLocalStop(await readAll(await f.open(history)))
+    expectFailure(await readAll(await f.open(history)))
     expect(f.procs[0].wire.some(m => m.method === "session/new")).toBe(true)
     expect(f.store.get(KEY)).toBe("old")
     expect(f.procs[0].prompts).toHaveLength(0)
@@ -1722,7 +1762,7 @@ test("exit clears live state, reconnect resumes the stored id, and stale process
     await eventually(() => f.state().phase === "started", "started")
     const firstUpdateMs = f.state().firstUpdateMs
     old.exit()
-    expectFinish(await readAll(stream), "acp_transport_lost")
+    expectFailure(await readAll(stream), 502)
     await eventually(() => f.state().phase === null, "cleared after exit")
     expect(f.state()).toMatchObject({ waitMs: null, connected: false, busy: false, firstUpdateMs })
     const next = await f.open("RECONNECT")
@@ -1806,7 +1846,6 @@ test("resetIdleSession rejects a busy turn, resets when idle, and handoff preser
   }))
 test.each([
   ["missing capability", undefined],
-  ["Method not found", -32601],
   ["Resource not found", -32002],
   ["Failed to read session unresumable; retry, or load it with session/load", -32603],
 ] as const)("permanent resume refusal (%s) creates a replacement with bounded history", (reason, code) =>
@@ -1838,7 +1877,7 @@ test("unsupported HTTP MCP or images fail safely without unsupported requests", 
     await withWorker(async (f) => {
       const stream = await f.open(testCase.input ?? "BLOCKED")
       const harness = f.procs[0]
-      expectLocalStop(await readAll(stream))
+      expectFailure(await readAll(stream))
       expect(harness.wire.some((m) => m.method === "session/prompt")).toBe(false)
       if (testCase.noNew) expect(harness.wire.some((m) => m.method === "session/new" || m.method === "session/resume")).toBe(false)
       if (testCase.image) expect(JSON.stringify(harness.wire)).not.toContain(testCase.image)
@@ -1848,6 +1887,7 @@ test("unsupported HTTP MCP or images fail safely without unsupported requests", 
   }
 })
 test.each([
+  [-32601, "Method not found"],
   [-32001, "SYNTHETIC_RESUME_FAILURE"],
   [-32603, "Failed to read session: operation timed out"],
 ] as const)("transient resume failure (%i) preserves the stored id for a later send", async (code, message) => {
@@ -1857,7 +1897,7 @@ test.each([
     const firstHarness = f.procs[0]
     expect(firstHarness.wire.find((m) => m.method === "session/resume")?.params).toMatchObject({ sessionId: "acp-stored" })
     expect(firstHarness.wire.some((m) => m.method === "session/new" || m.method === "session/prompt")).toBe(false)
-    expectLocalStop(await readAll(first))
+    expectFailure(await readAll(first), 503)
     expect(f.store.get(KEY)).toEqual({ profile, id: "acp-stored" })
     await eventually(() => f.state().phase === null && !f.state().starting, "failed resume idle")
     const second = await f.open("SECOND_ATTEMPT")
@@ -1930,16 +1970,14 @@ test("privacy timing is off by default and emits only sanitized prepare/first_up
     clock.restore()
   }
 })
-test("warm after idle reset followed by worker replacement preserves history through the shared store before the first send", async () => {
+test("idle reset followed by worker replacement preserves history through the shared store before the first send", async () => {
   const sharedStore = new Map<string, unknown>([[KEY, { profile, id: "acp-old" }]])
   await withWorker(async workerA => {
     await workerA.bridge.resetIdleSession(SID)
     expect(sharedStore.has(KEY)).toBe(false)
     snapshot(workerA, "")
-    await workerA.bridge.warmSession(SID)
-    await eventually(() => sharedStore.has(KEY), "warm installs the fresh stored id")
-    expect(sharedStore.get(KEY)).toMatchObject({ profile, id: "acp-1", handoff: true })
-    expect(workerA.procs[0].prompts).toHaveLength(0)
+    expect(sharedStore.has(KEY)).toBe(false)
+    expect(workerA.procs).toHaveLength(0)
     expect(sharedStore.has(HANDOFF_KEY)).toBe(false)
   }, { store: sharedStore }, async workerB => {
     const historyPrompt: Prompt[] = [
@@ -1950,8 +1988,8 @@ test("warm after idle reset followed by worker replacement preserves history thr
     const stream = await workerB.open(historyPrompt)
     const harness = workerB.procs[0]
     await eventually(() => harness.prompts.length === 1, "replacement dispatch")
-    expect(harness.wire.find((m) => m.method === "session/resume")?.params).toMatchObject({ sessionId: "acp-1" })
-    expect(harness.wire.some((m) => m.method === "session/new")).toBe(false)
+    expect(harness.wire.some(m => m.method === "session/resume")).toBe(false)
+    expect(harness.wire.some(m => m.method === "session/new")).toBe(true)
     const blocks = harness.prompts[0].params.prompt
     const historyBlock = blocks.find((block) => block.type === "text" && block.text.startsWith(CHECKPOINT))
     expect(historyBlock?.type === "text" ? historyBlock.text : "").toContain("EARLIER_USER_TEXT")

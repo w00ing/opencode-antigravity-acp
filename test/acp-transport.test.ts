@@ -1165,20 +1165,44 @@ test("harness rejects missing, additional or substituted servers before either s
     }
   }))
 
-test("harness refuses workspace, ancestor and personal shadow sources before startup", () =>
+test("harness refuses workspace, ancestor and personal target-role shadows before startup", () =>
   inHarnessWorkspace(async (cwd, root) => {
     const start = () => fixture(fakeStdin(), { cwd, harness: true })
+    const write = (relative: string, content: string) => {
+      const file = path.join(root, relative)
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, content)
+      return file
+    }
     fs.mkdirSync(path.join(root, ".agents/skills"), { recursive: true })
     start().exit()
-    for (const relative of [
-      `nested/.agents/agents/${profileId}.md`, ".agent/agents/alias.md", "_agents/agents/alias/agent.md",
-      "_agent/agents.json", ".gemini/config/agents.json", ".gemini/config/agents/alias.md", ".gemini/config.json",
-    ]) {
-      const target = path.join(root, relative)
-      fs.mkdirSync(path.dirname(target), { recursive: true })
-      fs.writeFileSync(target, `---\nname: ${profileId}\n---\n${payload}`)
+    const redirect = path.join(root, "redirect")
+    fs.mkdirSync(path.join(redirect, "agents"), { recursive: true })
+    fs.writeFileSync(path.join(redirect, "agents/opencode-auxiliary-v1.md"), payload)
+    for (const [relative, content] of [
+      [`nested/.agents/agents/${profileId}.md`, `---\nname: ${profileId}\n---\n${payload}`],
+      [".agent/agents/opencode-harness-v2/agent.md", payload],
+      ["_agents/agents/opencode-auxiliary-v1.md", payload],
+      ["_agent/agents.json", '{"opencode-harness-v2":{}}'],
+      [".gemini/config/agents.json", '{"opencode-auxiliary-v1":{}}'],
+      [".gemini/config/agents/opencode-harness-v2.md", payload],
+      [".gemini/config.json", "{"],
+      [".gemini/config.json", JSON.stringify({ personal_customization_dir: redirect })],
+    ] as const) {
+      const file = write(relative, content)
       expect(start).toThrow(/^Cannot verify the OpenCode harness profile\.$/)
-      fs.unlinkSync(target)
+      fs.unlinkSync(file)
+    }
+    for (const [relative, content] of [
+      [".agent/agents/alias.md", payload],
+      ["_agents/agents/alias/agent.md", payload],
+      ["_agents/agents.json", '{"agents":{"alias":{}}}'],
+      [".gemini/config/agents/alias.md", payload],
+      [".gemini/config.json", '{"theme":"light"}'],
+    ] as const) {
+      const file = write(relative, content)
+      start().exit()
+      fs.unlinkSync(file)
     }
     fs.symlinkSync("missing", path.join(root, ".agents/agents"))
     expect(start).toThrow(/harness profile/)
@@ -1186,12 +1210,14 @@ test("harness refuses workspace, ancestor and personal shadow sources before sta
 
 test("harness discovery stops at a nested .jj boundary or the folder itself outside a repository", () =>
   inHarnessWorkspace(async (cwd, root) => {
-    const start = () => fixture(fakeStdin(), { cwd, harness: true }).exit()
-    fs.mkdirSync(path.join(root, ".agents"))
-    fs.writeFileSync(path.join(root, ".agents/agents.json"), payload)
-    fs.mkdirSync(path.join(cwd, ".jj"))
+    const project = path.join(cwd, "app")
+    fs.mkdirSync(project)
+    const start = () => fixture(fakeStdin(), { cwd: project, harness: true }).exit()
+    fs.mkdirSync(path.join(cwd, ".agents/agents"), { recursive: true })
+    fs.writeFileSync(path.join(cwd, `.agents/agents/${profileId}.md`), payload)
+    fs.mkdirSync(path.join(project, ".jj"))
     start()
-    fs.rmdirSync(path.join(cwd, ".jj"))
+    fs.rmdirSync(path.join(project, ".jj"))
     expect(start).toThrow(/harness profile/)
     fs.rmdirSync(path.join(root, ".git"))
     start()
@@ -1212,11 +1238,28 @@ test.each([".git", ".jj"])("harness refuses a supplemental package ancestor shad
     const { verifyHarnessProfile } = await import(modulePath)
     const verify = () => verifyHarnessProfile(cwd)
     verify()
-    for (const relative of ["src/_agent/agents.json", ".gemini/config.json", ".agents/agents/alias.md"]) {
+    for (const [relative, content] of [
+      ["src/_agent/agents.json", payload],
+      [".gemini/config.json", payload],
+      [".agents/agents/opencode-harness-v2.md", payload],
+      [".agents/agents/opencode-auxiliary-v1/agent.md", payload],
+    ] as const) {
       const shadow = path.join(plugin, relative)
       fs.mkdirSync(path.dirname(shadow), { recursive: true })
-      fs.writeFileSync(shadow, payload)
+      fs.writeFileSync(shadow, content)
       expect(verify).toThrow(/^Cannot verify the OpenCode harness profile\.$/)
+      fs.unlinkSync(shadow)
+    }
+    for (const [relative, content] of [
+      [".agents/agents/alias.md", payload],
+      [".agents/agents/alias/agent.md", payload],
+      [".gemini/config/agents/alias.md", payload],
+      [".gemini/config.json", '{"theme":"light"}'],
+    ] as const) {
+      const shadow = path.join(plugin, relative)
+      fs.mkdirSync(path.dirname(shadow), { recursive: true })
+      fs.writeFileSync(shadow, content)
+      verify()
       fs.unlinkSync(shadow)
     }
   }))

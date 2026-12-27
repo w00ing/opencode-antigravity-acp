@@ -2,7 +2,7 @@ import { expect, mock, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart as Part } from "@ai-sdk/provider"
+import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3StreamPart as Part } from "@ai-sdk/provider"
 import { Effect } from "effect"
 import {
   AcpProtocolError,
@@ -122,11 +122,11 @@ function fixture(directory: string) {
       prompt(sessionId: string, blocks: readonly AcpContentBlock[], options?: { onWrite?: (written: Promise<void>) => void }) {
         prompts.push({ sessionId, blocks })
         options?.onWrite?.(Promise.resolve())
-        return reply.promise
+        return this.reply.promise
       },
       async dispose() { this.isClosed = true },
       send: (update: AcpSessionUpdate, id = "acp") => onUpdate!(id, update),
-      reject() { this.isClosed = true; reply.reject(new AcpTransportClosedError("stdout_end")) },
+      reject() { this.isClosed = true; this.reply.reject(new AcpTransportClosedError("stdout_end")) },
       exit() { this.isClosed = true; onExit!(1, null, "synthetic stderr") },
     }
     return proc
@@ -150,15 +150,32 @@ function fixture(directory: string) {
   }
   snapshot("Execute")
   const lm = bridge.createLanguageModel("gemini-4-neon")
-  async function warm() {
-    const ready = afterList()
-    await bridge.warmSession(sid)
-    await ready
-    expect(bridge.getState(sid)).toMatchObject({ starting: false, connected: true, acpSessionId: "acp" })
+  async function installPristine() {
+    // Only an installed session with no dispatched prompt takes the
+    // tools-refresh path. A completed turn would instead rebind via resume.
+    const abort = new AbortController()
+    setModel.mockImplementationOnce(async () => { abort.abort() })
+    await expect(open({ abortSignal: abort.signal, followUp: "abandoned" })).rejects.toHaveProperty("name", "AbortError")
+    await tick()
+    expect(prompts).toHaveLength(0)
+    expect(bridge.getState(sid)).toMatchObject({ connected: true, acpSessionId: "acp" })
     return procs[0]
   }
-  async function open({ abortSignal, toolCallId, followUp, answer, model = "gemini-4-neon" }: {
-    abortSignal?: AbortSignal; toolCallId?: string; followUp?: string; answer?: string; model?: string
+  async function establish() {
+    // Complete a normal turn on another model so the next request still
+    // exercises model selection on an already connected session.
+    const stream = await open({ model: "seed" })
+    const [proc] = procs
+    proc.reply.resolve({ stopReason: "end_turn" })
+    expectStop(await closed(stream), "end_turn", false)
+    expect(bridge.getState(sid)).toMatchObject({ starting: false, connected: true, acpSessionId: "acp" })
+    proc.reply = Promise.withResolvers<AcpPromptResult>()
+    prompts.length = 0
+    setModel.mockClear()
+    return proc
+  }
+  async function open({ abortSignal, toolCallId, followUp, answer, model = "gemini-4-neon", variant = "" }: {
+    abortSignal?: AbortSignal; toolCallId?: string; followUp?: string; answer?: string; model?: string; variant?: string
   } = {}) {
     const prompt: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text: "Check" }] }]
     if (followUp) prompt.push(
@@ -170,7 +187,7 @@ function fixture(directory: string) {
       type: "tool-result", toolCallId, toolName: answer ? "question" : "execute", output: { type: "text", value: answer ?? "done" },
     }] })
     const use = model === "gemini-4-neon" ? lm : bridge.createLanguageModel(model)
-    return (await use.doStream({ prompt, tools, headers: { "x-opencode-session-id": sid }, abortSignal })).stream
+    return (await use.doStream({ prompt, tools, headers: { "x-opencode-session-id": sid, "x-opencode-variant": variant }, abortSignal })).stream
   }
   function holdStorageGet(key: string) {
     const entered = Promise.withResolvers<void>()
@@ -187,7 +204,7 @@ function fixture(directory: string) {
   let disposing: Promise<void> | undefined
   const unload = () => disposing ??= bridge.disposeAll()
   return {
-    bridge, procs, open, warm, snapshot, afterList, gate, initialize, newSession, setMode, setModel, cancel, prompts,
+    bridge, procs, open, establish, installPristine, snapshot, afterList, gate, initialize, newSession, setMode, setModel, cancel, prompts,
     store, storage: ctx.storage, unload, options: ctx.options, assert, changed, holdStorageGet,
   }
 }
@@ -195,9 +212,10 @@ function fixture(directory: string) {
 async function withBridge(run: (f: ReturnType<typeof fixture>) => Promise<void>) {
   const directory = mkdtempSync(join(tmpdir(), "opencode-liveness-"))
   const f = fixture(directory)
-  const keys = ["ANTIGRAVITY_ACP_DEBUG_TOOLS"]
+  const keys = ["ANTIGRAVITY_ACP_DEBUG_TOOLS", process.platform === "win32" ? "USERPROFILE" : "HOME"]
   const previous = keys.map((key) => process.env[key])
-  for (const key of keys) delete process.env[key]
+  delete process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS
+  process.env[keys[1]] = directory
   try {
     await run(f)
   } finally {
@@ -216,11 +234,6 @@ async function withBridge(run: (f: ReturnType<typeof fixture>) => Promise<void>)
   }
 }
 
-const native = {
-  sessionUpdate: "tool_call", toolCallId: "n", name: "run_command", status: "in_progress",
-  rawInput: { CommandLine: "SYNTHETIC_ONLY" },
-}
-const bash = { toolCallId: "n", toolName: "bash" }
 const text = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
 const local = { providerMetadata: { "antigravity-acp": { localStatus: true } } }
 
@@ -231,18 +244,13 @@ function expectStop(parts: Part[], raw: string, isLocal = true) {
   })
 }
 
-function expectInterrupted(parts: Part[], raw: string, block: "text" | "reasoning") {
-  expectStop(parts, raw)
-  expect(parts.find((p) => p.type === "tool-call")).toMatchObject({ ...bash, providerExecuted: true })
-  const chunk = parts.find((p) => p.type === "text-delta" || p.type === "reasoning-delta")
-  expect(chunk).toMatchObject({ type: `${block}-delta`, delta: "partial" })
-  const ends = parts.filter((p) => p.type === "text-end" || p.type === "reasoning-end" || p.type === "tool-result")
-  expect(ends).toHaveLength(3)
-  expect(ends[0]).toMatchObject({ type: `${block}-end`, id: chunk!.id })
-  expect(ends[1]).toMatchObject({
-    type: "tool-result", ...bash, result: { status: "unknown" }, isError: true,
-  })
-  expect(ends[2]).toMatchObject({ type: "text-end", ...local })
+function expectFailure(parts: Part[], statusCode: number) {
+  expect(parts.filter(p => p.type === "error" || p.type === "finish" || p.type === "text-delta")).toHaveLength(1)
+  const last = parts.at(-1)
+  if (last?.type !== "error" || !APICallError.isInstance(last.error)) throw new Error("Expected terminal APICallError")
+  expect(last.error).toMatchObject({ statusCode, isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+  expect(JSON.parse(last.error.responseBody!)).toMatchObject({ error: { message: last.error.message } })
+  return last.error.message
 }
 
 test.each(["resolve", "reject"])("setModel can %s after disposal without fallback or prompt", (outcome) =>
@@ -274,7 +282,7 @@ test("loss after relay dispatch consumes the matching continuation without repla
   const continuation = await promptly(f.open({ toolCallId: call!.toolCallId }))
   expect(f.prompts).toHaveLength(1)
   const parts = await closed(continuation)
-  expectStop(parts, "acp_transport_lost")
+  expectFailure(parts, 502)
   expect(parts.some((p) => p.type === "tool-call")).toBe(false)
   await promptly(result)
   expect(f.bridge.getState(sid).busy).toBe(false)
@@ -303,7 +311,7 @@ test("stale abort, update and prompt rejection cannot disturb the replacement tu
 }))
 
 test("a closed proc's late exit cannot cancel its replacement during initialize", () => withBridge(async (f) => {
-  const old = await f.warm()
+  const old = await f.establish()
   old.isClosed = true // transport closed, exit callback not delivered yet
   f.initialize.mockImplementationOnce(() => f.gate.promise)
   const opening = f.open()
@@ -335,7 +343,7 @@ async function expectHandoff(f: ReturnType<typeof fixture>, stream: ReadableStre
 }
 
 test("superseding a tools refresh shares one new session and hands history to the winner", () => withBridge(async (f) => {
-  await f.warm()
+  await f.installPristine()
   f.snapshot("Updated execute")
   let refreshes = 0
   f.newSession.mockImplementation(async () => {
@@ -357,7 +365,7 @@ test("superseding a tools refresh shares one new session and hands history to th
 }))
 
 test("failed tools refresh invalidated by reset cannot retry on the next generation", () => guarded(async (f) => {
-  const old = await f.warm()
+  const old = await f.installPristine()
   f.snapshot("Updated execute")
   f.newSession.mockImplementationOnce(() => f.gate.promise.then(() => ({ sessionId: "unused" })))
   const opening = f.open()
@@ -371,25 +379,25 @@ test("failed tools refresh invalidated by reset cannot retry on the next generat
   expect(f.newSession).toHaveBeenCalledTimes(2)
   expect(old.resumeSession).not.toHaveBeenCalled()
   expect(f.prompts).toHaveLength(0)
-  expectStop(await closed(stream), "acp_refresh_failed")
+  expectFailure(await closed(stream), 503)
   expect(f.bridge.getState(sid)).toMatchObject({ connected: false, acpSessionId: null, lastError: null })
   expect(f.store.has(`antigravity-acp:session:${sid}`)).toBe(false)
 }))
 
-test.each(["acp_refresh_failed", "acp_transport_lost"])("failed tools refresh stops locally as %s until explicit resume", (raw) =>
+test.each(["refresh", "transport"])("failed tools refresh reports a %s error until explicit resume", (raw) =>
   guarded(async (f, clock) => {
-    const old = await f.warm()
+    const old = await f.installPristine()
     f.snapshot("Updated execute")
     f.newSession.mockImplementationOnce(async () => {
-      if (raw === "acp_transport_lost") throw new AcpTransportClosedError("stdout_end")
+      if (raw === "transport") throw new AcpTransportClosedError("stdout_end")
       throw new Error("SYNTHETIC_ONLY")
     })
     const parts = await closed(await f.open({ followUp: "USER_PAYLOAD" }))
-    expectStop(parts, raw)
+    expectFailure(parts, raw === "transport" ? 502 : 503)
     expect(JSON.stringify(parts)).not.toMatch(/SYNTHETIC_ONLY|USER_PAYLOAD/)
     expect(f.procs).toHaveLength(2)
     expect(f.procs.every(p => p.isClosed)).toBe(true)
-    expect(f.newSession).toHaveBeenCalledTimes(2) // warm + one refresh
+    expect(f.newSession).toHaveBeenCalledTimes(2) // initial turn + one refresh
     expect(old.resumeSession).not.toHaveBeenCalled()
     expect(f.prompts).toHaveLength(0)
     expect(f.store.get(`antigravity-acp:session:${sid}`)).toMatchObject(stored("acp"))
@@ -490,10 +498,17 @@ test("the public change guard rejects foreground setup and live turns without in
     expect(check).not.toThrow()
   }))
 
+// An agent without Auto must verify the conservative default instead.
+function defaultOnly(f: ReturnType<typeof fixture>) {
+  f.newSession.mockImplementationOnce(async () => ({
+    sessionId: "acp", modes: { currentModeId: "default", availableModes: [{ id: "default" }] },
+  }))
+}
+
 test.each(["exact id", "legacy modes", "newer notification"])(
   "a model reply cannot silently switch Ask to Auto: %s", (source) =>
     withBridge(async (f) => {
-      await f.bridge.setMode(sid, "default")
+      defaultOnly(f)
       const option = (id: string, currentValue: string) => ({
         id, category: "mode", type: "select", currentValue, options: [{ value: "default" }, { value: "auto" }],
       })
@@ -511,10 +526,10 @@ test.each(["exact id", "legacy modes", "newer notification"])(
       })
       const first = await f.open()
       expect(f.prompts).toHaveLength(0)
-      expectStop(await closed(first), "acp_preflight_failed")
+      expectFailure(await closed(first), 422)
       expect(f.bridge.getState(sid)).toMatchObject({ mode: "auto", lastError: expect.stringMatching(/mode/i) })
       expect(f.setModel).toHaveBeenCalledTimes(1)
-      expectStop(await closed(await f.open()), "acp_preflight_failed")
+      expectFailure(await closed(await f.open()), 422)
       expect(f.setModel).toHaveBeenCalledTimes(1)
     }))
 
@@ -522,13 +537,12 @@ const currentMode = (currentModeId: string) => ({ sessionUpdate: "current_mode_u
 
 test.each(["new", "resume"])("same-chunk session/%s config changes apply before setup", (method) =>
   withBridge(async (f) => {
-    await f.bridge.setMode(sid, "default")
     const list = (value: string) => [{ id: "mode", type: "select", currentValue: value, options: [{ value }] }]
     const setup = async () => {
       const proc = f.procs[0]
       const reply = list("default")
       markConfigReceipt(reply)
-      for (const [id, value] of [["acp", "default"], ["acp", "auto"], ["foreign", "default"]]) {
+      for (const [id, value] of [["acp", "default"], ["acp", "plan"], ["foreign", "auto"]]) {
         const configOptions = list(value)
         markConfigReceipt(configOptions)
         proc.send({ sessionUpdate: "config_option_update", configOptions }, id)
@@ -542,114 +556,108 @@ test.each(["new", "resume"])("same-chunk session/%s config changes apply before 
     const stream = await f.open()
     expect(f.prompts).toHaveLength(0)
     expect(f.setModel).not.toHaveBeenCalled()
-    expectStop(await closed(stream), "acp_preflight_failed")
+    expectFailure(await closed(stream), 422)
   }))
 
 test("a pre-install current_mode_update supersedes the legacy mode in the setup reply", () =>
   withBridge(async (f) => {
-    await f.bridge.setMode(sid, "default")
     f.newSession.mockImplementationOnce(async () => {
-      f.procs[0].send(currentMode("auto"))
-      f.procs[0].send(currentMode("default"), "foreign")
-      return { sessionId: "acp", modes: { currentModeId: "default", availableModes: [{ id: "auto" }, { id: "default" }] } }
+      f.procs[0].send(currentMode("default"))
+      f.procs[0].send(currentMode("auto"), "foreign")
+      return { sessionId: "acp", modes: { currentModeId: "auto", availableModes: [{ id: "auto" }, { id: "default" }] } }
     })
-    f.setMode.mockRejectedValueOnce(new Error("cannot restore Ask"))
+    f.setMode.mockRejectedValueOnce(new Error("cannot restore Auto"))
     const stream = await f.open()
     expect(f.prompts).toHaveLength(0)
-    expectStop(await closed(stream), "acp_preflight_failed")
+    expect(f.setMode.mock.calls).toEqual([["acp", "auto"]])
+    expectFailure(await closed(stream), 422)
   }))
 
-test.each(["during model RPC", "after warm"])("legacy mode drift %s prevents silent dispatch", (when) =>
+test.each(["during model RPC", "between turns"])("legacy mode drift %s prevents silent dispatch", (when) =>
   withBridge(async (f) => {
-    await f.bridge.setMode(sid, "default")
-    const proc = await f.warm()
-    proc.send(currentMode("auto"), "foreign")
-    expect(f.bridge.getState(sid)).toMatchObject({ mode: "default", lastError: null })
+    const proc = await f.establish()
+    proc.send(currentMode("default"), "foreign")
+    expect(f.bridge.getState(sid)).toMatchObject({ mode: "auto", lastError: null })
     if (when === "during model RPC") {
       f.setModel.mockImplementationOnce(async () => {
-        proc.send(currentMode("auto"))
-        return { modes: { currentModeId: "default" } }
+        proc.send(currentMode("default"))
+        return { modes: { currentModeId: "auto" } }
       })
-    } else proc.send(currentMode("auto"))
+    } else proc.send(currentMode("default"))
     const stream = await f.open()
     expect(f.prompts).toHaveLength(0)
-    expectStop(await closed(stream), "acp_preflight_failed")
-    expect(f.bridge.getState(sid)).toMatchObject({ mode: "auto", lastError: expect.stringMatching(/mode/i) })
+    expectFailure(await closed(stream), 422)
+    expect(f.bridge.getState(sid)).toMatchObject({ mode: "default", lastError: expect.stringMatching(/mode/i) })
   }))
 
 test.each(["current mode", "config", "reinstall"])("matching approval after drift via %s unblocks dispatch", (via) =>
   withBridge(async (f) => {
-    await f.bridge.setMode(sid, "default")
-    const proc = await f.warm()
-    proc.send(currentMode("auto"))
-    expect(f.bridge.getState(sid)).toMatchObject({ mode: "auto", lastError: expect.stringMatching(/mode/i) })
-    expectStop(await closed(await f.open()), "acp_preflight_failed")
+    const proc = await f.establish()
+    proc.send(currentMode("default"))
+    expect(f.bridge.getState(sid)).toMatchObject({ mode: "default", lastError: expect.stringMatching(/mode/i) })
+    expectFailure(await closed(await f.open()), 422)
     if (via === "reinstall") proc.exit()
     else {
-      const update = via === "current mode" ? currentMode("default") : {
+      const update = via === "current mode" ? currentMode("auto") : {
         sessionUpdate: "config_option_update",
-        configOptions: [{ id: "mode", currentValue: "default", options: [{ value: "default" }, { value: "auto" }] }],
+        configOptions: [{ id: "mode", currentValue: "auto", options: [{ value: "default" }, { value: "auto" }] }],
       }
       f.changed.mockClear()
       proc.send(update)
       proc.send(update)
       expect(f.changed).toHaveBeenCalledTimes(1)
-      expect(f.bridge.getState(sid)).toMatchObject({ mode: "default", lastError: null })
+      expect(f.bridge.getState(sid)).toMatchObject({ mode: "auto", lastError: null })
     }
     const next = await f.open()
     expect(f.prompts).toHaveLength(1)
-    expect(f.bridge.getState(sid)).toMatchObject({ mode: "default", lastError: null })
+    expect(f.bridge.getState(sid)).toMatchObject({ mode: "auto", lastError: null })
     f.procs.at(-1)!.reply.resolve({ stopReason: "end_turn" })
     expectStop(await closed(next), "end_turn", false)
   }))
 
-test("failed Ask selection stays blocked on unrelated metadata or confirmation of prior Auto", () =>
+test("default mode drift stays blocked on unrelated metadata or confirmation of Auto", () =>
   withBridge(async (f) => {
-    const proc = await f.warm()
-    f.setMode.mockRejectedValueOnce(new Error("mode refused"))
-    await f.bridge.setMode(sid, "default")
+    defaultOnly(f)
+    const proc = await f.establish()
+    proc.send(currentMode("auto"))
     proc.send({ sessionUpdate: "config_option_update", configOptions: [] })
     proc.send(currentMode("auto"))
     expect(f.bridge.getState(sid).lastError).toMatch(/mode/i)
-    expectStop(await closed(await f.open()), "acp_preflight_failed")
+    expectFailure(await closed(await f.open()), 422)
     expect(f.prompts).toHaveLength(0)
     proc.send(currentMode("default"))
     expect(f.bridge.getState(sid)).toMatchObject({ mode: "default", lastError: null })
   }))
 
 test.each(["matching mode", "matching config", "different", "denied"])(
-  "notification during a rejected mode mutation: %s", (scenario) =>
+  "notification cannot override rejected startup mode verification: %s", (scenario) =>
     withBridge(async (f) => {
-      await f.bridge.setMode(sid, "default")
-      const proc = await f.warm()
       f.setMode.mockImplementationOnce(async () => {
+        const [proc] = f.procs
         proc.send(scenario === "matching config" ? {
           sessionUpdate: "config_option_update",
-          configOptions: [{ id: "mode", currentValue: "plan", options: [{ value: "plan" }] }],
-        } : currentMode("plan"))
-        if (scenario === "different") proc.send(currentMode("auto"))
-        throw new Error(scenario === "denied" ? "Permission denied" : "mutation failed")
+          configOptions: [{ id: "mode", currentValue: "auto", options: [{ value: "auto" }] }],
+        } : currentMode("auto"))
+        if (scenario === "different") proc.send(currentMode("plan"))
+        if (scenario === "denied") throw Object.assign(new Error("private denial"), { acpCode: 403 })
+        throw new Error("mutation failed")
       })
-      const state = await f.bridge.setMode(sid, scenario === "different" ? "default" : "plan")
-      expect(state.mode).toBe(scenario === "different" ? "auto" : "plan")
-      const next = await f.open()
-      if (scenario.startsWith("matching")) {
-        expect(state.lastError).toBeNull()
-        expect(f.prompts).toHaveLength(1)
-        proc.reply.resolve({ stopReason: "end_turn" })
-        expectStop(await closed(next), "end_turn", false)
-      } else {
-        expect(f.prompts).toHaveLength(0)
-        expectStop(await closed(next), "acp_preflight_failed")
-      }
-      expect(f.setMode).toHaveBeenCalledTimes(2) // setup and selection, no retry
+      expectFailure(await closed(await f.open()), scenario === "denied" ? 403 : 422)
+      expect(f.prompts).toHaveLength(0)
+      expect(f.setMode.mock.calls).toEqual([["acp", "auto"]])
+      expect(f.store.get(`antigravity-acp:session:${sid}`)).toMatchObject(stored("acp"))
     }))
 
 test("a transport error during mode selection does not latch a mode failure", () =>
   withBridge(async (f) => {
-    await f.warm()
     f.setMode.mockRejectedValueOnce(new AcpTransportClosedError("stdout_end"))
-    expect((await f.bridge.setMode(sid, "default")).lastError).toBeNull()
+    expectFailure(await closed(await f.open()), 502)
+    expect(f.prompts).toHaveLength(0)
+    const next = await f.open()
+    expect(f.setMode).toHaveBeenCalledTimes(2)
+    expect(f.bridge.getState(sid).lastError).toBeNull()
+    f.procs.at(-1)!.reply.resolve({ stopReason: "end_turn" })
+    expectStop(await closed(next), "end_turn", false)
   }))
 
 test("config-only effort variants sharing a model ID switch high → low once", () =>
@@ -661,19 +669,17 @@ test("config-only effort variants sharing a model ID switch high → low once", 
     ]
     f.newSession.mockImplementationOnce(async () => ({ sessionId: "acp", configOptions: configOptions("high") }))
     try {
-      const proc = await f.warm()
-      proc.setConfigOption.mockImplementation(async (_sid, _key, value) => ({ configOptions: configOptions(value) }))
-      const lm = f.bridge.createLanguageModel(model)
+      f.initialize.mockImplementationOnce(async () => {
+        f.procs[0].setConfigOption.mockImplementation(async (_sid, _key, value) => ({ configOptions: configOptions(value) }))
+      })
       for (const variant of ["high", "low", "low"]) {
-        const { stream } = await lm.doStream({
-          tools: [execute],
-          headers: { "x-opencode-session-id": sid, "x-opencode-variant": variant },
-          prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }],
-        })
+        const stream = await f.open({ variant })
+        const [proc] = f.procs
         proc.reply.resolve({ stopReason: "end_turn" })
         expectStop(await closed(stream), "end_turn", false)
+        proc.reply = Promise.withResolvers<AcpPromptResult>()
       }
-      expect(proc.setConfigOption.mock.calls).toEqual([["acp", "thought_level", "low"]])
+      expect(f.procs[0].setConfigOption.mock.calls).toEqual([["acp", "thought_level", "low"]])
       expect(f.setModel).not.toHaveBeenCalled()
       expect(f.prompts).toHaveLength(3)
     } finally {
@@ -685,8 +691,8 @@ test("explicit reset waits for a stopped prompt but can retire a wedged cancelle
   guarded(async (f, clock) => {
     const stream = await f.open()
     const [old] = f.procs
-    await f.bridge.handleSteer(sid)
-    expectStop(await closed(stream), "steered", false)
+    await f.bridge.handleInterrupt(sid)
+    expect((await closed(stream)).at(-1)).toMatchObject({ type: "error", error: { name: "AbortError" } })
     expect(() => f.bridge.assertIdleForChange(sid)).toThrow(/busy/)
     const reset = f.bridge.resetIdleSession(sid)
     await tick()
@@ -700,7 +706,7 @@ test("explicit reset waits for a stopped prompt but can retire a wedged cancelle
     expect(f.prompts).toHaveLength(1)
   }))
 
-test("a connection setup timeout keeps the binding and stops locally until the user sends again", () =>
+test("a connection setup timeout keeps the binding and reports a sanitized failure", () =>
   withBridge(async f => {
     const key = `antigravity-acp:session:${sid}`
     f.store.set(key, stored("acp"))
@@ -708,9 +714,8 @@ test("a connection setup timeout keeps the binding and stops locally until the u
       throw Object.assign(new Error("private timeout details"), { acpTimeout: true })
     })
     const parts = await closed(await f.open())
-    expectStop(parts, "acp_preflight_failed")
-    const text = parts.map(part => part.type === "text-delta" ? part.delta : "").join("")
-    expect(text).toMatch(/send.*again/i)
+    const text = expectFailure(parts, 503)
+    expect(text).toMatch(/timed out/i)
     expect(text).not.toMatch(/private|agy-reset/)
     expect(f.store.get(key)).toEqual(stored("acp"))
     expect(f.prompts).toHaveLength(0)
@@ -721,7 +726,7 @@ test("a malformed reply retains unconfirmed context, never the failed request, o
     const stream = await f.open({ followUp: "first" })
     const [old] = f.procs
     old.reply.reject(new AcpProtocolError())
-    expectStop(await closed(stream), "acp_protocol_error")
+    expectFailure(await closed(stream), 502)
     expect(old.killImmediate).toHaveBeenCalledTimes(1)
     expect(f.bridge.getState(sid)).toMatchObject({ phase: null, connected: false, acpSessionId: "acp" })
     expect(f.prompts).toHaveLength(1)
@@ -759,7 +764,7 @@ test("a rejected handoff stays pending on reconnect until a prompt succeeds", ()
   }))
 test("softResetForHandoff waits for a pending setModel before closing or restarting setup", () =>
   withBridge(async (f) => {
-    const proc = await f.warm()
+    const proc = await f.establish()
     const events: string[] = []
     const entered = Promise.withResolvers<void>()
     const gate = Promise.withResolvers<void>()
@@ -810,7 +815,7 @@ function modelOptions(model: string, effort: string) {
 
 test.each(["abort", "supersede"] as const)("softResetForHandoff waits for a pending V1 config option after %s", (mode) =>
   withBridge(async (f) => {
-    const proc = await f.warm()
+    const proc = await f.establish()
     // V1 negotiates the selector before dispatch, never as a retry after an RPC error.
     proc.send({ sessionUpdate: "config_option_update", configOptions: modelOptions("other", "low") })
     const events: string[] = []
@@ -905,9 +910,9 @@ test("softResetForHandoff unblocks a waiting B within the 10s bound when fake di
   }))
 
 test.each(["setModel", "model", "thought_level"] as const)(
-  "setup stops locally on %s rejection and an explicit retry reconfigures", (failKey) =>
+  "setup reports %s rejection and an explicit retry reconfigures", (failKey) =>
   withBridge(async (f) => {
-    const proc = await f.warm()
+    const proc = await f.establish()
     if (failKey === "setModel") f.setModel.mockRejectedValueOnce(new Error("synthetic rejection"))
     else proc.send({ sessionUpdate: "config_option_update", configOptions: modelOptions("other", "low") })
     const configCalls: string[] = []
@@ -921,30 +926,31 @@ test.each(["setModel", "model", "thought_level"] as const)(
       return { configOptions: modelOptions("gemini-4-neon", key === "thought_level" ? value : "low") }
     })
 
-    const parts = await closed(await promptly(f.open()))
-    expectStop(parts, "acp_preflight_failed")
+    const request = { variant: failKey === "setModel" ? "" : "high" }
+    const parts = await closed(await promptly(f.open(request)))
+    expectFailure(parts, 422)
     expect(f.bridge.getState(sid).lastError).toMatch(/model or mode/i)
     expect(f.prompts).toHaveLength(0)
     expect(f.setModel).toHaveBeenCalledTimes(failKey === "setModel" ? 1 : 0)
     const model = "model=gemini-4-neon", effort = "thought_level=high"
     expect(configCalls).toEqual(failKey === "setModel" ? [] : failKey === "model" ? [model] : [model, effort])
 
-    const stream = await promptly(f.open())
+    const stream = await promptly(f.open(request))
     expect(f.setModel).toHaveBeenCalledTimes(failKey === "setModel" ? 2 : 0)
     expect(configCalls).toEqual(failKey === "setModel" ? [] :
       failKey === "model" ? [model, model, effort] : [model, effort, effort])
     expect(f.prompts).toEqual([{ sessionId: "acp", blocks: [{ type: "text", text: "Check" }] }])
-    if (failKey === "setModel") expect(f.setModel.mock.calls).toEqual(Array(2).fill(["acp", "gemini-4-neon-high"]))
+    if (failKey === "setModel") expect(f.setModel.mock.calls).toEqual(Array(2).fill(["acp", "gemini-4-neon"]))
     f.procs.at(-1)!.reply.resolve({ stopReason: "end_turn" })
     expectStop(await closed(stream), "end_turn", false)
   }))
 
-test("legacy steer cancellation retires a hung proc at the 10s bound without another doStream", () =>
+test("user cancellation retires a hung proc at the 10s bound without another doStream", () =>
   guarded(async (f, clock) => {
     const stream = await f.open()
     const proc = f.procs[0]
-    await promptly(f.bridge.handleSteer(sid))
-    expectStop(await closed(stream), "steered", false)
+    await promptly(f.bridge.handleInterrupt(sid))
+    expect((await closed(stream)).at(-1)).toMatchObject({ type: "error", error: { name: "AbortError" } })
     expect(proc.isClosed).toBe(false)
     clock.advance(9999)
     expect(proc.isClosed).toBe(false)
@@ -971,8 +977,8 @@ test("10s hung-proc retirement never retires a healthy successor", () =>
   guarded(async (f, clock) => {
     const first = await f.open()
     const old = f.procs[0]
-    await promptly(f.bridge.handleSteer(sid))
-    expectStop(await closed(first), "steered", false)
+    await promptly(f.bridge.handleInterrupt(sid))
+    expect((await closed(first)).at(-1)).toMatchObject({ type: "error", error: { name: "AbortError" } })
     const staleTimer = clock.armed(10_000)
     await promptly(f.bridge.resetSession(sid))
     const next = await f.open()

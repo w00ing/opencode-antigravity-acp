@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test"
 import { Projection, decision, historyText, replyCheckpoint, snapshot, validRecord } from "../src/history-sync.js"
 import * as sync from "../src/history-sync.js"
-import { auxiliaryPrompt, extractToolResultsFromPrompt, toolAttachment } from "../src/history-sanitizer.js"
+import { ACP_PROVIDER_ID, auxiliaryBlocks, auxiliaryPrompt, extractToolResultsFromPrompt,
+  sanitizeForAcpModel, sanitizeForNonAcpModel, toolAttachment } from "../src/history-sanitizer.js"
 
 const text = (text: string) => ({ type: "text" as const, text })
 const image = (data: string | Uint8Array) => ({ type: "media", media: {
@@ -86,9 +87,147 @@ test("title and generation preserve large history and final request in one promp
   const past = "古".repeat(100_000)
   const request = "x".repeat(300_000)
   for (const kind of ["title", "generate"] as const) {
-    expect(auxiliaryPrompt(kind, [{ role: "assistant", content: [text(past)] }, { role: "user", content: [text(request)] }]))
-      .toBe(`[Historical assistant]: ${past}\n\n[Final request]\n${request}`)
+    const prompt = [{ role: "assistant" as const, content: [text(past)] }, { role: "user" as const, content: [text(request)] }]
+    expect(auxiliaryPrompt(kind, prompt)).toBe(`<assistant>\n${past}\n</assistant>\n\n${request}`)
+    expect(auxiliaryBlocks(kind, prompt)).toEqual([
+      text(`<assistant>\n${past}\n</assistant>`), text("\n\n"), text(request),
+    ])
   }
+})
+
+test("non-ACP sanitizer requires assistant hosted tool provenance, not a name prefix", () => {
+  const call = { type: "tool-call", name: "acp_foreign", providerExecuted: true, input: {} }
+  const hosted = { ...call, name: "native", providerMetadata: { [ACP_PROVIDER_ID]: {} } }
+  const result = { type: "tool-result", providerExecuted: true, providerOptions: { [ACP_PROVIDER_ID]: { acp: true } }, result: "done" }
+  const rows = [{ role: "assistant", content: [call, { ...hosted, providerExecuted: false }, { type: "compaction" }] },
+    { role: "system", content: [{ type: "effort" }] }, { role: "tool", content: [result] }]
+  const before = structuredClone(rows)
+  sanitizeForNonAcpModel(rows)
+  expect(rows).toEqual(before)
+  const mixed = [{ role: "assistant", content: [hosted, call, result] }]
+  sanitizeForNonAcpModel(mixed)
+  expect(mixed[0].content).toMatchObject([{ type: "text" }, call, { type: "text" }])
+})
+
+test("non-ACP sanitizer keeps adjacent native text and metadata object-exact beside hosted tools", () => {
+  const lead = { type: "text", text: "LEAD", providerOptions: { keep: { lead: true } } }
+  const next = { type: "text", text: "NEXT", providerMetadata: { keep: { next: true } } }
+  const tail = { type: "text", text: "TAIL" }
+  const call = { type: "tool-call", name: "native", providerExecuted: true, input: { CommandLine: "echo CMD" },
+    providerMetadata: { [ACP_PROVIDER_ID]: {} } }
+  const result = { type: "tool-result", name: "native", providerExecuted: true,
+    result: { type: "text", value: "OUT" }, providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } }
+  const rows = [{ role: "assistant", content: [lead, next, call, tail, result] }]
+  sanitizeForNonAcpModel(rows)
+  expect(rows[0].content).toHaveLength(5)
+  expect(rows[0].content[0]).toBe(lead)
+  expect(rows[0].content[1]).toBe(next)
+  expect(rows[0].content[2]).toEqual({ type: "text",
+    text: `[Antigravity tool call \`native\`: {"CommandLine":"echo CMD"}]` })
+  expect(rows[0].content[3]).toBe(tail)
+  expect(rows[0].content[4]).toEqual({ type: "text",
+    text: `[Antigravity tool \`native\` result: {"type":"text","value":"OUT"}]` })
+  expect(lead).toEqual({ type: "text", text: "LEAD", providerOptions: { keep: { lead: true } } })
+  expect(next).toEqual({ type: "text", text: "NEXT", providerMetadata: { keep: { next: true } } })
+  expect(tail).toEqual({ type: "text", text: "TAIL" })
+})
+
+test("ACP sanitizer drops effort-only rows but keeps mixed and already empty rows", () => {
+  const effort = { type: "effort" }
+  const rows = [...["system", "assistant", "user"].map(role => ({ role, content: [effort, effort] })),
+    { role: "user", content: [effort, text("keep")] }, { role: "assistant", content: [] }]
+  sanitizeForAcpModel(rows)
+  expect(rows).toEqual([{ role: "user", content: [text("keep")] }, { role: "assistant", content: [] }])
+})
+
+test("auxiliary requests stay bare alone and preserve multimodal history in role order", () => {
+  const file = (data: string) => ({ type: "file" as const, mediaType: "image/png", data })
+  const user = { role: "user" as const, content: [text("ask"), file("Ag=="), text("now")] }
+  expect(auxiliaryPrompt("title", [user])).toBe("ask\nnow")
+  expect(auxiliaryBlocks("generate", [user])).toEqual([text("ask"), toolAttachment("image/png", "Ag=="), text("now")])
+  const split = { role: "user" as const, content: [text("first"), text("second")] }
+  expect(auxiliaryPrompt("generate", [split])).toBe("first\nsecond")
+  expect(auxiliaryBlocks("generate", [split])).toEqual([text("first"), text("second")])
+  expect(auxiliaryBlocks("compaction", [user])).toEqual([])
+  const rows = [{ role: "assistant" as const, content: [text("past"), file("AQ==")] },
+    { role: "tool" as const, content: [{ type: "tool-result" as const, toolName: "read", toolCallId: "x",
+      output: { type: "text" as const, value: "result" } }] }, user]
+  const blocks = auxiliaryBlocks("compaction", rows)
+  expect(blocks.map(b => b.type === "text" ? b.text : `[${b.type}]`).join(""))
+    .toBe("<assistant>\npast[image]\n</assistant>\n\n<tool>\nresult\n</tool>\n\nask[image]now")
+  expect(blocks.slice(-3)).toEqual([text("ask"), toolAttachment("image/png", "Ag=="), text("now")])
+  expect(auxiliaryBlocks("generate", [...rows, { role: "user", content: [] }])).toEqual([])
+})
+
+test("compaction keeps terminal user rows unwrapped, separate and in order through a nudge", () => {
+  const template = "Fill this template:\n<template>\n## Objective\n## Work State\n</template>"
+  const nudge = "The previous response did not fill in the required summary template. Do not call tools. " +
+    "Return the summary as text using the exact section headings from the template."
+  const rows = [
+    { role: "assistant" as const, content: [text("past answer")] },
+    { role: "tool" as const, content: [{ type: "tool-result" as const, toolName: "read", toolCallId: "x",
+      output: { type: "text" as const, value: "result" } }] },
+    { role: "user" as const, content: [text(template)] },
+    { role: "user" as const, content: [text(nudge)] },
+  ]
+  const blocks = auxiliaryBlocks("compaction", rows)
+  expect(blocks).toEqual([
+    text("<assistant>\npast answer\n</assistant>\n\n<tool>\nresult\n</tool>"),
+    text("\n\n"), text(template), text("\n\n"), text(nudge),
+  ])
+  expect(blocks.some(block => block.type === "text" && /<\/?user>|\[Historical |\[Final request\]/.test(block.text))).toBe(false)
+  expect(auxiliaryPrompt("compaction", rows)).toBe(
+    `<assistant>\npast answer\n</assistant>\n\n<tool>\nresult\n</tool>\n\n${template}\n\n${nudge}`)
+})
+
+test("compaction text fallback keeps the terminal user history and request rows raw and separate", () => {
+  const transcript = "[previous compaction]\nUser: first question\nAssistant: first answer"
+  const template = "Summarize the conversation above."
+  const nudge = "The previous response did not fill in the required summary template."
+  const rows = [
+    { role: "user" as const, content: [text(transcript)] },
+    { role: "user" as const, content: [text(template)] },
+    { role: "user" as const, content: [text(nudge)] },
+  ]
+  expect(auxiliaryBlocks("compaction", rows)).toEqual([
+    text(transcript), text("\n\n"), text(template), text("\n\n"), text(nudge),
+  ])
+  expect(auxiliaryPrompt("compaction", rows)).toBe(`${transcript}\n\n${template}\n\n${nudge}`)
+})
+
+test("generate keeps a historical user turn tagged and its final request blocks raw", () => {
+  const rows = [
+    { role: "user" as const, content: [text("earlier question")] },
+    { role: "assistant" as const, content: [text("earlier answer")] },
+    { role: "user" as const, content: [
+      text("final request"), text("second part"), { type: "file" as const, mediaType: "image/png", data: "Ag==" },
+    ] },
+  ]
+  expect(auxiliaryBlocks("generate", rows)).toEqual([
+    text("<user>\nearlier question\n</user>\n\n<assistant>\nearlier answer\n</assistant>"),
+    text("\n\n"), text("final request"), text("second part"), toolAttachment("image/png", "Ag=="),
+  ])
+})
+
+test("auxiliary guards never promote an earlier user turn when the last row is local or empty", () => {
+  const local = { role: "assistant" as const, content: [{ ...text("STATUS"),
+    providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } }] }
+  const rows = [{ role: "user" as const, content: [text("earlier")] }, { role: "user" as const, content: [text("request")] }]
+  expect(auxiliaryBlocks("generate", [...rows, local] as any)).toEqual([])
+  expect(auxiliaryBlocks("compaction", [...rows, local] as any)).toEqual([])
+  expect(auxiliaryPrompt("generate", [...rows, local] as any)).toBeUndefined()
+  expect(auxiliaryBlocks("compaction", [...rows, { role: "user" as const, content: [text("  ")] }] as any)).toEqual([])
+})
+
+test("checkpoint interleaves each group's attachments, respects start and closes after the last file", () => {
+  const groups = ["skip", "first", "second"].map((text, i) => ({
+    text, hash: text, settled: true, images: [toolAttachment("image/png", String(i))],
+  }))
+  const blocks = sync.historyBlocks(groups, 1)
+  expect(blocks.map(b => b.type === "text" ? b.text : b.type === "image" ? `[${b.data}]` : "").join(""))
+    .toMatch(/^<conversation-checkpoint>[^]*first\[1\]\s*second\[2\]\s*<\/conversation-checkpoint>$/)
+  expect(JSON.stringify(blocks)).not.toContain("skip")
+  expect(sync.historyBlocks(groups, 4)).toEqual([])
 })
 
 test("tool image payloads are not validated, padded or clipped by the bridge", () => {

@@ -15,21 +15,24 @@ export interface OpenCodeQuestion {
   readonly multiple?: boolean
 }
 
-export interface BridgedQuestions {
+/** Internal only: never add fields outside the Core question tool schema. */
+const questionMeta = new WeakMap<OpenCodeQuestion, { readonly textAllowed: boolean }>()
+
+interface BridgedQuestions {
   readonly questions: readonly OpenCodeQuestion[]
   /**
    * Maps answers (labels or typed text, per question) back to elicitation
-   * content. Returns `undefined` when nothing was answered, so the caller can
-   * cancel instead of sending agy a schema-violating empty payload.
+   * content. Empty or invalid submissions return `undefined`.
    */
   readonly respond: (answers: ReadonlyArray<readonly string[] | undefined>) => AcpElicitationContent | undefined
 }
 
-export type AcpElicitationContent = Record<string, string | string[]>
+type AcpElicitationContent = Record<string, string | string[] | boolean>
 
 interface Choice {
   readonly label: string
   readonly value: string
+  readonly description: string
 }
 
 interface QuestionPlan {
@@ -40,10 +43,13 @@ interface QuestionPlan {
   readonly textKey?: string
   readonly choices: readonly Choice[]
   readonly multiple: boolean
+  readonly boolean?: boolean
 }
 
 /** agy names questions `qN` (choices) and `qN_other` (typed text). */
-const QUESTION_KEY = /^q(\d+)(_other)?$/
+const QUESTION_KEY = /^q(\d+)$/
+const FREE_TEXT_ALLOWED = "Free text is allowed."
+const LISTED_OPTIONS_ONLY = "Listed options only."
 
 function asRecord(value: unknown): Record<string, any> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, any>) : undefined
@@ -53,34 +59,78 @@ function nonEmpty(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined
 }
 
+const choiceForms = ["oneOf", "anyOf", "enum"]
+
+// Only accept keywords whose effect we can preserve. Apply this at every
+// schema level, including array items and individual const alternatives.
+function supported(schema: Record<string, any>, ...keys: string[]): boolean {
+  return Object.keys(schema).every(key =>
+    key === "type" || key === "title" || key === "description" || keys.includes(key))
+}
+
 function readChoices(schema: Record<string, any> | undefined): Choice[] | undefined {
-  const variants = Array.isArray(schema?.oneOf) ? schema.oneOf : Array.isArray(schema?.anyOf) ? schema.anyOf : undefined
-  if (!variants || variants.length === 0) return undefined
+  if (!schema || !supported(schema, ...choiceForms) || ("type" in schema && schema.type !== "string")) return
+  const forms = choiceForms.filter(key => key in schema)
+  if (forms.length !== 1) return
+  const variants = schema[forms[0]]
+  if (!Array.isArray(variants) || !variants.length) return
   // Labels are the answer identity in OpenCode, so they must be unique.
   const seen = new Set<string>()
+  const values = new Set<string>()
   const choices: Choice[] = []
-  for (const variant of variants) {
-    const value = asRecord(variant)?.const
-    if (typeof value !== "string") return undefined
+  for (const item of variants) {
+    const variant = forms[0] === "enum" ? { const: item } : asRecord(item)
+    if (!variant || !supported(variant, "const") || ("type" in variant && variant.type !== "string")) return
+    const value = variant.const
+    // Repeated const values match more than one branch of oneOf.
+    if (typeof value !== "string" || (forms[0] === "oneOf" && values.has(value))) return
+    values.add(value)
     const label = nonEmpty(variant.title) ?? value
     let unique = label
     for (let n = 2; seen.has(unique); n++) unique = `${label} (${n})`
     seen.add(unique)
-    choices.push({ label: unique, value })
+    choices.push({ label: unique, value, description: nonEmpty(variant.description) ?? "" })
   }
   return choices
 }
 
-function planQuestion(n: number, choice?: Record<string, any>, other?: Record<string, any>): QuestionPlan | undefined {
-  const textKey = other?.type === "string" ? `q${n}_other` : undefined
-  if (!choice) {
-    return textKey ? { question: nonEmpty(other!.title) ?? textKey, textKey, choices: [], multiple: false } : undefined
+function freeText(field: Record<string, any>): boolean {
+  return field.type === "string" && supported(field)
+}
+
+function planQuestion(key: string, field: Record<string, any>, required: readonly string[], other?: Record<string, any>): QuestionPlan | undefined {
+  if (other && !freeText(other)) return
+  const multiple = field.type === "array"
+  const choiceRequired = required.includes(key)
+  const textRequired = required.includes(`${key}_other`)
+  // Core single-select can submit a choice OR custom text, never both.
+  if (other && !multiple && choiceRequired && textRequired) return
+  const textKey = other && (multiple || !choiceRequired) ? `${key}_other` : undefined
+  const title = nonEmpty(field.title) ?? key
+  const hint = textKey ? nonEmpty(other?.description) : undefined
+  const prompt = [title, nonEmpty(field.description), hint === `Optional free-form answer to: ${title}` ? undefined : hint]
+    .filter(Boolean).join("\n")
+  if (freeText(field)) {
+    if (other) return
+    return { question: `${prompt}\n${FREE_TEXT_ALLOWED}`, textKey: key, choices: [], multiple: false }
   }
-  const multiple = choice.type === "array"
-  if (!multiple && choice.type !== "string") return undefined
-  const choices = readChoices(multiple ? asRecord(choice.items) : choice)
-  if (!choices) return undefined
-  return { question: nonEmpty(choice.title) ?? `q${n}`, choiceKey: `q${n}`, textKey, choices, multiple }
+  const boolean = field.type === "boolean"
+  if (!multiple && !boolean && field.type !== "string") return
+  if (multiple && !supported(field, "items")) return
+  if (boolean && (other || !supported(field))) return
+  const choices = boolean ? ["Yes", "No"].map(label => ({ label, value: label, description: "" }))
+    : readChoices(multiple ? asRecord(field.items) : field)
+  if (!choices) return
+  if (!multiple && textRequired) {
+    return { question: `${prompt}\n${FREE_TEXT_ALLOWED}`, textKey, choices: [], multiple: false }
+  }
+  const instructions = [textKey ? FREE_TEXT_ALLOWED : LISTED_OPTIONS_ONLY]
+  if (multiple && textKey && choiceRequired) instructions.push("Select at least one listed option.")
+  if (multiple && textRequired) instructions.push("Include a free-text answer.")
+  return {
+    question: `${prompt}\n${instructions.join(" ")}`,
+    choiceKey: key, textKey, choices, multiple, boolean,
+  }
 }
 
 /**
@@ -89,57 +139,72 @@ function planQuestion(n: number, choice?: Record<string, any>, other?: Record<st
  */
 export function elicitationToQuestions(params: AcpElicitationRequestParams): BridgedQuestions | undefined {
   if (params.mode !== undefined && params.mode !== "form") return undefined
-  const properties = asRecord(asRecord(params.requestedSchema)?.properties)
-  if (!properties) return undefined
+  const schema = asRecord(params.requestedSchema)
+  const properties = asRecord(schema?.properties)
+  if (!schema || schema.type !== "object" || !properties) return
+  if (!supported(schema, "properties", "required", "additionalProperties", "$schema")) return
+  if ("additionalProperties" in schema && typeof schema.additionalProperties !== "boolean") return
+  const required = schema.required === undefined ? [] : schema.required
+  if (!Array.isArray(required) || required.some(k => typeof k !== "string" || !Object.hasOwn(properties, k))) return
 
-  const fields = new Map<number, { choice?: Record<string, any>; other?: Record<string, any> }>()
-  for (const [key, value] of Object.entries(properties)) {
-    const match = QUESTION_KEY.exec(key)
-    const field = asRecord(value)
-    // Ignore unrelated metadata fields instead of declining the whole form.
-    if (!match || !field) continue
-    const entry = fields.get(Number(match[1])) ?? {}
-    entry[match[2] ? "other" : "choice"] = field
-    fields.set(Number(match[1]), entry)
-  }
-  // agy serializes `q10` before `q2`; restore numeric order.
+  // A standalone qN_other is a free-text question. Pair by spelling, not number.
+  const keys = Object.keys(properties).filter(k => !k.endsWith("_other") || !Object.hasOwn(properties, k.slice(0, -6)))
+  const order = (key: string) => QUESTION_KEY.exec(key.replace(/_other$/, ""))?.[1]
+  keys.sort((a, b) => {
+    const x = order(a), y = order(b)
+    if (!x || !y) return x ? -1 : y ? 1 : 0
+    const difference = BigInt(x) - BigInt(y)
+    return difference < 0n ? -1 : difference > 0n ? 1 : a < b ? -1 : a > b ? 1 : 0
+  })
   const plans: QuestionPlan[] = []
-  for (const [n, { choice, other }] of [...fields].sort(([a], [b]) => a - b)) {
-    const plan = planQuestion(n, choice, other)
+  for (const key of keys) {
+    const field = asRecord(properties[key])
+    const paired = Object.hasOwn(properties, `${key}_other`)
+    const other = paired ? asRecord(properties[`${key}_other`]) : undefined
+    if (!key.trim() || !field || (paired && (!other || Object.hasOwn(properties, `${key}_other_other`)))) return
+    const plan = planQuestion(key, field, required, other)
     if (!plan) return undefined
     plans.push(plan)
   }
   if (plans.length === 0) return undefined
 
   return {
-    questions: plans.map((plan, index) => ({
-      header: plans.length > 1 ? `Question ${index + 1}` : "Question",
-      question: plan.question,
-      options: plan.choices.map((c) => ({ label: c.label, description: "" })),
-      ...(plan.multiple ? { multiple: true } : {}),
-    })),
+    questions: plans.map((plan, index) => {
+      const question: OpenCodeQuestion = {
+        header: plans.length > 1 ? `Question ${index + 1}` : "Question",
+        question: plan.question,
+        options: plan.choices.map(({ label, description }) => ({ label, description })),
+        ...(plan.multiple ? { multiple: true } : {}),
+      }
+      questionMeta.set(question, { textAllowed: Boolean(plan.textKey) })
+      return question
+    }),
     respond: (answers) => {
-      const content: AcpElicitationContent = {}
-      let answered = false
-      plans.forEach((plan, index) => {
+      if (answers.length > plans.length) return
+      const content: AcpElicitationContent = Object.create(null)
+      for (const [index, plan] of plans.entries()) {
+        const answer = answers[index] ?? []
+        if (!Array.isArray(answer) || (!plan.multiple && answer.length > 1)) return
         const values: string[] = []
         const typed: string[] = []
-        for (const entry of answers[index] ?? []) {
+        for (const entry of answer) {
+          if (typeof entry !== "string") return
           const choice = plan.choices.find((c) => c.label === entry)
           if (choice) values.push(choice.value)
-          else if (entry.trim()) typed.push(entry)
+          else if (plan.textKey && entry.trim()) typed.push(entry)
+          else return
         }
+        // One `_other` string cannot represent several distinct typed answers.
+        if (typed.length > 1) return
         if (plan.choiceKey && values.length > 0) {
-          content[plan.choiceKey] = plan.multiple ? values : values[0]
-          answered = true
+          content[plan.choiceKey] = plan.boolean ? values[0] === "Yes" : plan.multiple ? values : values[0]
         }
-        if (plan.textKey && typed.length > 0) {
-          content[plan.textKey] = typed.join(", ")
-          answered = true
+        if (plan.textKey && typed.length === 1) {
+          content[plan.textKey] = typed[0]
         }
-      })
-      // Nothing answered (dismissed or empty form): cancel, don't accept {}.
-      return answered ? content : undefined
+      }
+      if (!Object.keys(content).length || required.some(key => !Object.hasOwn(content, key))) return
+      return content
     },
   }
 }
@@ -148,32 +213,22 @@ const ANSWER_PREFIX = "User has answered your questions: "
 const ANSWER_SUFFIX = ". You can now continue with the user's answers in mind."
 const UNANSWERED = "Unanswered"
 
-function dequote(value: string): string {
-  return value.replace(/\\"/g, '"').replace(/^"/, "").replace(/"$/, "")
-}
-
 /**
- * Matches the `"<question>"="` head of one answer. Falls back to matching the
- * dequoted label when the question text itself contains quotes.
+ * Matches the `"<question>"="` head, including titles with escaped quotes.
  */
 function matchHead(body: string, position: number, question: string): number | undefined {
   const strict = `"${question}"="`
   if (body.startsWith(strict, position)) return position + strict.length
-  const marker = body.indexOf('="', position)
-  if (marker < 0) return undefined
-  if (dequote(body.slice(position, marker + 1)) !== question) return undefined
-  return marker + 2
+  const escaped = `"${question.replaceAll('"', '\\"')}"="`
+  if (body.startsWith(escaped, position)) return position + escaped.length
 }
 
 /** Finds the `", "<next question>"="` separator, tolerating quotes in titles. */
-function findSeparator(body: string, from: number, nextQuestion: string): number | undefined {
-  const exact = body.indexOf(`", "${nextQuestion}"="`, from)
-  if (exact >= 0) return exact
+function findSeparator(body: string, from: number, nextQuestion: string, limit: number): number | undefined {
   let at = body.indexOf('", "', from)
-  while (at >= 0) {
-    const marker = body.indexOf('="', at + 3)
-    if (marker < 0) return undefined
-    if (dequote(body.slice(at + 3, marker + 1)) === nextQuestion) return at
+  while (at >= 0 && at < limit) {
+    const head = matchHead(body, at + 3, nextQuestion)
+    if (head !== undefined && head <= limit) return at
     at = body.indexOf('", "', at + 1)
   }
   return undefined
@@ -182,64 +237,44 @@ function findSeparator(body: string, from: number, nextQuestion: string): number
 /**
  * Parses the model-facing text of OpenCode's `question` tool:
  * `User has answered your questions: "Q1"="a, b", "Q2"="c". You can now ...`.
- * Uses the known questions and option labels to split the joined answers.
- * Returns `undefined` per question when that question's answers cannot be read.
+ * Uses known question boundaries; never reconstructs a joined multi-select.
+ * Returns `undefined` for the whole response on malformed or ambiguous input.
+ * One answer row is returned only when the known schema admits exactly one.
  */
 export function parseQuestionToolAnswers(
   text: string,
   questions: readonly OpenCodeQuestion[],
-): Array<string[] | undefined> | undefined {
+): string[][] | undefined {
   if (!text.startsWith(ANSWER_PREFIX) || !text.endsWith(ANSWER_SUFFIX)) return undefined
   const body = text.slice(ANSWER_PREFIX.length, text.length - ANSWER_SUFFIX.length)
-  const answers: Array<string[] | undefined> = []
+  if (!body.endsWith('"') || !questions.length) return
+  const answers: string[][] = []
   let position = 0
   for (let i = 0; i < questions.length; i++) {
     const head = matchHead(body, position, questions[i].question)
-    if (head === undefined) return undefined
-    position = head
-    let raw: string
-    if (i + 1 < questions.length) {
-      const end = findSeparator(body, position, questions[i + 1].question)
-      if (end === undefined) return undefined
-      raw = body.slice(position, end)
-      position = end + 3
-    } else {
-      if (!body.endsWith('"') || body.length - 1 < position) return undefined
-      raw = body.slice(position, body.length - 1)
-    }
-    answers.push(splitAnswer(raw, questions[i]))
+    if (head === undefined || head >= body.length) return
+    const next = questions[i + 1]
+    const end = next ? findSeparator(body, head, next.question, body.length - 1) : body.length - 1
+    if (end === undefined) return
+    // The last differing split in any alternative framing must fit before
+    // this same end marker. Later repeats beyond it cannot complete that suffix.
+    if (i && findSeparator(body, position - 2, questions[i].question, end) !== undefined) return
+    const answer = splitAnswer(body.slice(head, end), questions[i])
+    if (!answer) return
+    answers.push(answer)
+    position = end + 3
   }
   return answers
 }
 
-function splitAnswer(raw: string, question: OpenCodeQuestion): string[] {
-  const labels = new Set(question.options.map((o) => o.label))
-  if (labels.has(raw)) return [raw]
-  if (raw === UNANSWERED || !raw) return []
-  if (!question.multiple) return [raw]
-
-  // OpenCode joins multiple answers with ", ". Rebuild known labels greedily
-  // (labels may contain ", " themselves) and keep the rest as typed text.
-  const tokens = raw.split(", ")
-  const result: string[] = []
-  let typed: string[] = []
-  for (let i = 0; i < tokens.length; ) {
-    let matched = 0
-    for (let j = tokens.length; j > i; j--) {
-      if (labels.has(tokens.slice(i, j).join(", "))) {
-        matched = j - i
-        break
-      }
-    }
-    if (matched === 0) {
-      typed.push(tokens[i++])
-      continue
-    }
-    if (typed.length > 0) result.push(typed.join(", "))
-    typed = []
-    result.push(tokens.slice(i, i + matched).join(", "))
-    i += matched
-  }
-  if (typed.length > 0) result.push(typed.join(", "))
-  return result
+function splitAnswer(raw: string, question: OpenCodeQuestion): string[] | undefined {
+  // Core enables custom input even for listed-only schemas. A typed literal
+  // can look exactly like a skipped question or a joined selection. With at
+  // most one custom entry, any split must start or end with an option.
+  if (!raw || raw === UNANSWERED) return
+  if (question.multiple && raw.includes(", ") && question.options.some(({ label }) =>
+    raw.startsWith(`${label}, `) || raw.endsWith(`, ${label}`))) return
+  if (question.options.some(({ label }) => label === raw)) return [raw]
+  const textAllowed = questionMeta.get(question)?.textAllowed ?? true
+  return textAllowed && raw.trim() ? [raw] : undefined
 }

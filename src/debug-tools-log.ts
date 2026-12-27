@@ -46,13 +46,18 @@ export function redactDebugValue(value: unknown): unknown {
   return value
 }
 
-/** Append one redacted tool-shape diagnostic line when ANTIGRAVITY_ACP_DEBUG_TOOLS=1. */
+/**
+ * Append one diagnostic line when ANTIGRAVITY_ACP_DEBUG_TOOLS=1. The sole
+ * producer logs fixed `harness_denial` reason codes with `rawInput: null`;
+ * redaction stays as defense in depth for any future caller.
+ */
 export function logNativeTool(name: string, kind: string | undefined, rawInput: unknown, mappedTo: string): void {
   if (process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS !== "1") return
   const key = JSON.stringify([name, kind])
   if (seenNativeToolPairs.has(key)) return
   seenNativeToolPairs.add(key)
   try {
+    // Records fixed reason codes only: no command/file snippets, folder path or session ID.
     const redacted = redactDebugValue({ name, kind: kind ?? null, rawInput, mappedTo })
     const entry = JSON.stringify(redacted)
     const file = process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE || join(tmpdir(), "antigravity-acp-toolcalls.jsonl")
@@ -68,7 +73,7 @@ export function logNativeTool(name: string, kind: string | undefined, rawInput: 
       if (stat.isFile() && ownedByUs && stat.nlink === 1) {
         if (!warnedDebugLog) {
           warnedDebugLog = true
-          console.warn(`antigravity-acp: tool debug log enabled -> ${file}; it may contain command and file snippets`)
+          console.warn(`antigravity-acp: tool debug log enabled -> ${file}; it records fixed harness denial reason codes only`)
         }
         appendFileSync(fd, `${entry}\n`)
       }

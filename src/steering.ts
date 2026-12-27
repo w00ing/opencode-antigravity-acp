@@ -38,16 +38,16 @@ export type HarnessContext = {
 type ToolStep = {
   readonly rows: readonly { readonly role: "tool" | "assistant"; readonly results: readonly string[] }[]
   readonly errorIds: readonly string[]
+  readonly abortedIds: readonly string[]
 }
 
 interface Request {
   number: number
   frame?: Frame
+  recoveryFrame?: Frame
   revisions?: Map<string, string>
   projected: Map<string, boolean>
   candidates: Set<string>
-  pending: Set<string>
-  steered: boolean
   started: boolean
   refused?: boolean
   setup?: symbol
@@ -61,37 +61,24 @@ interface Request {
 interface Session {
   current?: Request
   deferred?: Set<string>
-  output?: { lost: boolean }
   sent: Set<string>
   revisions?: Map<string, string>
   refused: Set<string>
-  carry: Set<string>
-}
-
-interface Inbox {
-  seq: number
-  items: Map<string, "queue" | "steer" | "closed">
-}
-
-interface Admission {
-  readonly sessionID: string
-  readonly inboxID: string
-  readonly item?: { readonly type: string; readonly delivery: string }
-  readonly delivery?: string
 }
 
 type Delivery = {
   request: number
   skillError?: string
   frame?: Frame
+  recoveryFrame?: Frame
   stale: boolean
-  steered: boolean
   unverified: boolean
   ids: string[]
   users: LanguageModelV3Prompt
   inputs: LanguageModelV3Prompt
   history: LanguageModelV3Prompt
   toolErrorIds?: ReadonlySet<string>
+  toolAbortedIds?: ReadonlySet<string>
   toolMedia?: ReadonlyMap<string, ToolAttachment[]>
   toolMediaPositions?: ReadonlyMap<string, number[]>
   harnessContext?: HarnessContext | null
@@ -206,7 +193,7 @@ function loweredToolStep(prompt: LanguageModelV3Prompt) {
   return rows.length ? rows : undefined
 }
 
-function verifiedToolStep(step: ToolStep | undefined, prompt: LanguageModelV3Prompt): ReadonlySet<string> | undefined {
+function verifiedToolStep(step: ToolStep | undefined, prompt: LanguageModelV3Prompt) {
   if (!step?.rows.length) return
   const actual = loweredToolStep(prompt)
   if (!actual || actual.length !== step.rows.length) return
@@ -215,14 +202,14 @@ function verifiedToolStep(step: ToolStep | undefined, prompt: LanguageModelV3Pro
     if (!expected || row.role !== expected.role || row.results.length !== expected.results.length) return
     for (const [j, id] of row.results.entries()) if (id !== expected.results[j]) return
   }
-  return new Set(step.errorIds)
+  return { toolErrorIds: new Set(step.errorIds), toolAbortedIds: new Set(step.abortedIds) }
 }
 
 // Delivery keys only. OpenCode, not the bridge, decides what a row means.
 const resultDigest = (text: string) => createHash("sha256").update(text, "utf16le").digest("hex")
 
-// Reconstruct only the fields the thin prompt and text-only handoff consume.
-// In particular, neither stored metadata nor a tool's files are forwarded.
+// Keep only the projected text and files of this input. Tool attachments
+// are matched separately to the exact call that produced them.
 function userMessage(row: Extract<Message, { role: "user" }>) {
   const content: typeof row.content = []
   for (const part of row.content) {
@@ -258,7 +245,7 @@ function assistantHistory(row: Extract<Message, { role: "assistant" }>): Message
 }
 
 /** Match the SDK's ID-less rows against this request's projection, never against text for deduplication. */
-function match(slots: Slot[], prompt: LanguageModelV3Prompt, sent: Set<string>) {
+function match(slots: Slot[], prompt: LanguageModelV3Prompt, session: Session) {
   const users: LanguageModelV3Prompt = []
   const inputs: LanguageModelV3Prompt = []
   const history: LanguageModelV3Prompt = []
@@ -277,12 +264,13 @@ function match(slots: Slot[], prompt: LanguageModelV3Prompt, sent: Set<string>) 
     if (slot.role === "user" && row.role === "user") {
       if (row.content.length !== slot.parts || ("id" in row && row.id !== slot.id)) return
       if (slots[i - 1]?.role === "tool" && !slot.resemblesMedia && mediaEnvelope(row.content)) return
-      if (slot.instruction && slot.live && !sent.has(slot.id)) {
+      const live = slot.live && !session.sent.has(slot.id) && !session.refused.has(slot.id)
+      if (slot.instruction && live) {
         for (const part of row.content) if (part.type === "text") skillError ??= instructionTransportError(part.text)
       }
       const user = userMessage(row)
-      if (!slot.live) history.push(user)
-      else if (!sent.has(slot.id)) {
+      if (!live) history.push(user)
+      else {
         if (!user.content.length) return
         ids.push(slot.id)
         inputs.push(user)
@@ -342,15 +330,12 @@ function match(slots: Slot[], prompt: LanguageModelV3Prompt, sent: Set<string>) 
 export class Steering {
   private next = 0
   private readonly sessions = new Map<string, Session>()
-  private readonly inboxes = new Map<string, Inbox>()
 
   /** Called synchronously on entry to the primary context hook. */
   begin(sessionID: string, messages: SessionRequestMessage[]) {
-    const session: Session = this.sessions.get(sessionID) ?? { sent: new Set(), refused: new Set(), carry: new Set() }
+    const session: Session = this.sessions.get(sessionID) ?? { sent: new Set(), refused: new Set() }
     const old = session.current
-    if (old?.ids && (old.steered || (!old.started && old.pending.size))) {
-      for (const id of old.ids) if (!session.sent.has(id) && !session.refused.has(id)) session.carry.add(id)
-    } else if (old?.started && !old.setup) {
+    if (old?.started && !old.setup) {
       // A local terminal response may have returned before setup was needed.
       refuseUnsent(session, old.ids ?? [])
     }
@@ -364,25 +349,19 @@ export class Steering {
       const foreign = "sessionID" in m && m.sessionID !== sessionID
       projected.set(m.id, !foreign && !projected.has(m.id))
       if (!projected.get(m.id)) candidates.delete(m.id)
-      else if (i > boundary || session.carry.has(m.id) || session.deferred?.has(m.id)) candidates.add(m.id)
+      else if (i > boundary || session.deferred?.has(m.id)) candidates.add(m.id)
     }
     session.current = {
       number: ++this.next,
-      projected, candidates, pending: new Set(), steered: false, started: false, userIds: [], slots: [],
+      projected, candidates, started: false, userIds: [], slots: [],
     }
     this.sessions.set(sessionID, session)
     return { request: session.current.number, verify: candidates.size > 0 || messages.some(m => m.role === "tool" || m.role === "system" || (m.role === "user" && m.id === undefined)) }
   }
 
   leave(sessionID: string, messages: readonly SessionRequestMessage[]) {
-    const inbox = this.inboxes.get(sessionID)
-    if (inbox) {
-      for (const [id, state] of inbox.items) if (state === "closed") inbox.items.delete(id)
-      if (!inbox.items.size) this.inboxes.delete(sessionID)
-    }
     const session = this.sessions.get(sessionID)
     if (!session) return
-    session.output = undefined
     this.invalidate(sessionID)
     for (const m of messages) if (m.role === "user" && validID(m.id)) session.sent.add(m.id)
   }
@@ -415,9 +394,13 @@ export class Steering {
     const ids: string[] = []
     // Older SDKs can expose only delivery IDs. Never infer a rewind from
     // that partial view. Core 2.6.7 supplies the durable text and checkpoints.
-    const projection = raw?.some(r => ((r.type === "user" || r.type === "synthetic" || r.type === "skill") && typeof r.text === "string") ||
+    const authoritative = raw?.some(r => ((r.type === "user" || r.type === "synthetic" || r.type === "skill") && typeof r.text === "string") ||
       r.type === "shell" || r.type === "location-switched" ||
-      (r.type === "compaction" && r.status === "completed")) ? new Projection() : undefined
+      (r.type === "compaction" && r.status === "completed"))
+    // Even without durable text, retain the visible tool evidence for a
+    // forced rebuild. This fallback must not authorize ordinary prefix reuse.
+    const projection = authoritative || messages.some(m => m.role === "tool" || (m.role === "assistant" &&
+      m.content.some(p => p.type === "tool-call" || p.type === "tool-result"))) ? new Projection() : undefined
     let automatic: string | undefined
     let checkpoint = ""
     let kept = 0
@@ -435,7 +418,7 @@ export class Steering {
         const id = `projected:${key}:${occurrence}`
         projection?.input(id, system ? "System" : "User", text,
           content.flatMap(part => part.type === "media" ? [{ ...part.media, filename: part.filename }] : []), content)
-        const live = !session.refused.has(id) && (position > boundary || session.carry.has(id) || !!session.deferred?.has(id))
+        const live = !session.refused.has(id) && (position > boundary || !!session.deferred?.has(id))
         if (live && session.sent.has(id)) continue
         if (live) ids.push(id)
         owner.slots.push({ role: "user", id, live, parts: content.length, resemblesMedia: mediaEnvelope(content),
@@ -468,7 +451,7 @@ export class Steering {
           m.content.flatMap(part => part.type === "text" ? [part.text] : []).join(""),
           m.content.flatMap(part => part.type === "media" ? [{ ...part.media, filename: part.filename }] : []), m.content)
         const after = source?.type === "synthetic" ? lastAssistant : rawBoundary
-        const live = !session.refused.has(id) && (session.carry.has(id) || !!session.deferred?.has(id) ||
+        const live = !session.refused.has(id) && (!!session.deferred?.has(id) ||
           (owner.candidates.has(id) && (index === undefined || index > after)))
         // One ID can be edited in place, including attachments and skills.
         if (live) {
@@ -511,10 +494,12 @@ export class Steering {
       messages.push({ role: "user", id: automatic, content: [{ type: "text", text: checkpoint }] })
       ids.push(automatic)
     }
-    owner.frame = projection?.frame(ids, !!automatic && ids.includes(automatic))
+    if (authoritative) owner.frame = projection?.frame(ids, !!automatic && ids.includes(automatic))
+    else owner.recoveryFrame = projection?.frame(ids, false)
     const step = currentToolStep(messages)
     const rows: ToolStep["rows"][number][] = []
     const toolErrors = new Set<string>()
+    const toolAborts = new Set<string>()
     for (let i = step.start; i < step.end; i++) {
       const m = messages[i]
       if (m?.role !== "tool" && m?.role !== "assistant") continue
@@ -524,10 +509,11 @@ export class Steering {
       for (const part of m.content) {
         if (part?.type === "tool-result" && part.result?.type === "error" && validID(part.id)) {
           toolErrors.add(part.id)
+          if (part.providerMetadata?.[ACP_PROVIDER_ID]?.toolAborted === true) toolAborts.add(part.id)
         }
       }
     }
-    owner.toolStep = rows.length ? { rows, errorIds: [...toolErrors] } : undefined
+    owner.toolStep = rows.length ? { rows, errorIds: [...toolErrors], abortedIds: [...toolAborts] } : undefined
     // This assistant control is appended by Core after the latest real
     // input. It must not obscure the preceding tool step or mint a human.
     if (tail?.type === "text" && (ids.length || rows.length)) {
@@ -540,9 +526,18 @@ export class Steering {
     }
     if (Array.isArray(raw)) owner.ids = ids
     else refuseUnsent(session, owner.candidates)
-    session.carry.clear()
     owner.candidates.clear()
     return [...owner.userIds] // Only humans are disclosed in the mutable provider options.
+  }
+
+  /** This only selects readers to serialize, never authorizes dispatch.
+   * Match the actual SDK projection after the previous step finishes. */
+  pendingHuman(sessionID: string, options: LanguageModelV3CallOptions): boolean {
+    const session = this.sessions.get(sessionID)
+    const owner = session?.current
+    return !!session && !!owner && !owner.started && !owner.refused &&
+      owner.number === options.providerOptions?.[ACP_PROVIDER_ID]?.acpRequest &&
+      owner.userIds.some(id => !session.sent.has(id) && !session.refused.has(id))
   }
 
   delivery(sessionID: string, options: LanguageModelV3CallOptions): Delivery | undefined {
@@ -554,22 +549,21 @@ export class Steering {
     const session = this.sessions.get(sessionID)
     const owner = session?.current
     const rejected: Delivery = {
-      request, stale: !!request && request !== owner?.number, steered: false, unverified: true,
+      request, stale: !!request && request !== owner?.number, unverified: true,
       ids: [], users: [], inputs: [], history: [],
     }
     const ids = meta?.acpDeliveredUserIds
     if (!session || owner?.number !== request) return rejected
-    if (owner.refused) return { ...rejected, stale: true }
+    if (owner.refused || owner.started) return { ...rejected, stale: true }
     const valid = owner.ids && Array.isArray(ids) && Array.isArray(options.prompt) &&
       owner.userIds.length === ids.length && owner.userIds.every((id, i) => id === ids[i])
-    const verified = valid && match(owner.slots, options.prompt, session.sent)
+    const verified = valid && match(owner.slots, options.prompt, session)
     if (!verified) {
       // Independently classify the current tool step even if an unrelated
       // SDK user/media envelope failed full delivery verification.
-      const toolErrorIds = verifiedToolStep(owner.toolStep, options.prompt)
-      // An invalid duplicate must not invalidate a legitimate running setup.
-      if (!owner.started) this.invalidate(sessionID)
-      if (!toolErrorIds) return rejected
+      const flags = verifiedToolStep(owner.toolStep, options.prompt)
+      this.invalidate(sessionID)
+      if (!flags) return rejected
       const toolMedia = new Map<string, ToolAttachment[]>()
       for (let i = owner.slots.findLastIndex(s => s.role !== "user"); i >= 0; i--) {
         const slot = owner.slots[i]
@@ -578,24 +572,34 @@ export class Steering {
       }
       return {
         ...rejected,
-        toolErrorIds,
+        ...flags,
         toolMedia,
         ...(owner.harnessContext === null ||
           (owner.ids?.length === 0 && owner.harnessContext !== undefined)
           ? { harnessContext: owner.harnessContext } : {}),
       }
     }
-    // Commit this decision even for a tool-only continuation: the bridge
-    // releases its matching results before yielding to the next admission.
-    if (!owner.started && owner.pending.size) owner.steered = true
     owner.started = true
-    const frame = owner.frame
-    if (!owner.ids?.length) owner.frame = undefined
+    const { frame, recoveryFrame, harnessContext, toolStep } = owner
+    const projection = frame ?? recoveryFrame
+    if (projection && owner.ids?.length !== verified.ids.length) {
+      // Another setup dispatched a projected input while this request
+      // waited. It is now history, not an input to dispatch a second time.
+      const current = new Set(verified.ids)
+      projection.past = projection.groups.filter(g => !g.inputID || !current.has(g.inputID))
+    }
+    owner.ids = verified.ids
+    owner.frame = owner.recoveryFrame = undefined
+    owner.harnessContext = undefined
+    owner.toolStep = undefined
+    owner.projected.clear()
+    if (owner.userIds.length || !owner.ids?.length) owner.slots = []
     return {
-      request, stale: false, steered: owner.steered, unverified: false, ...verified,
-      frame,
-      toolErrorIds: new Set(owner.toolStep?.errorIds ?? []),
-      ...(owner.harnessContext !== undefined ? { harnessContext: owner.harnessContext } : {}),
+      request, stale: false, unverified: false, ...verified,
+      frame, recoveryFrame,
+      toolErrorIds: new Set(toolStep?.errorIds ?? []),
+      toolAbortedIds: new Set(toolStep?.abortedIds ?? []),
+      ...(harnessContext !== undefined ? { harnessContext } : {}),
     }
   }
 
@@ -603,18 +607,24 @@ export class Steering {
   setup(sessionID: string, request: number): () => void {
     const session = this.sessions.get(sessionID)
     const owner = session?.current
-    if (!session || owner?.number !== request || !owner.started || owner.steered) return () => {}
+    if (!session || owner?.number !== request || !owner.started) return () => {}
     const token = Symbol()
     owner.setup = token
     return () => {
-      if (this.sessions.get(sessionID)?.current !== owner || owner.setup !== token) return
+      if (this.sessions.get(sessionID) !== session || owner.setup !== token) return
       owner.setup = undefined
-      if (!owner.steered && owner.ids?.some((id) => !session.sent.has(id))) this.invalidate(sessionID)
+      if (session.current !== owner) {
+        refuseUnsent(session, owner.ids ?? [])
+        for (const [id, hash] of owner.revisions ?? []) {
+          if (session.sent.has(id)) (session.revisions ??= new Map()).set(id, hash)
+        }
+        return
+      }
+      if (owner.ids?.some((id) => !session.sent.has(id))) this.invalidate(sessionID)
     }
   }
 
-  /** Fence duplicate SDK calls and future projections, but keep observing
-   * admissions for the older reader that this request reattached. */
+  /** Fence duplicate SDK calls and future projections of a refused request. */
   refuseUnsent(sessionID: string, request: number): void {
     const session = this.sessions.get(sessionID)
     const owner = session?.current
@@ -654,99 +664,14 @@ export class Steering {
       session.sent.add(id)
       session.deferred?.delete(id)
       session.refused.delete(id)
-      session.carry.delete(id)
     }
   }
 
-  /** A queue may predate the first model call. Keep only IDs and
-   * sequence watermarks, never the event or its untrusted payload. */
-  observe(type: string, data: Admission, seq: number, active: boolean, accept: (sid: string) => void) {
-    const { sessionID, inboxID } = data
-    if (!validID(sessionID) || !validID(inboxID)) return
-    const inbox: Inbox = this.inboxes.get(sessionID) ?? { seq: -1, items: new Map() }
-    if (!Number.isSafeInteger(seq) || seq <= inbox.seq) return
-    inbox.seq = seq
-    this.inboxes.set(sessionID, inbox)
-    const previous = inbox.items.get(inboxID)
-    const session = this.sessions.get(sessionID)
-    const owner = session?.current
-    let delivery: string | undefined
-    if (type === "session.inbox.enqueued") {
-      if (previous || data.item?.type !== "user") return
-      delivery = data.item.delivery
-    } else if (type === "session.inbox.delivery.changed") {
-      if (!previous || previous === "closed" || previous === data.delivery) return
-      delivery = data.delivery
-    } else {
-      if (owner || active) inbox.items.set(inboxID, "closed")
-      else {
-        inbox.items.delete(inboxID)
-        if (!inbox.items.size) this.inboxes.delete(sessionID)
-      }
-      // Delivery retires the inbox authorization, not an accepted steer.
-      if (type === "session.inbox.cancelled") owner?.pending.delete(inboxID)
-      return
-    }
-    if (delivery !== "queue" && delivery !== "steer") return
-    inbox.items.set(inboxID, delivery)
-    if (delivery === "queue") {
-      owner?.pending.delete(inboxID)
-      return
-    }
-    if (!owner || !session || owner.steered || owner.projected.has(inboxID) ||
-        session.sent.has(inboxID) || session.refused.has(inboxID) ||
-        (!active && owner.ids?.every((id) => session.sent.has(id)))) return
-    if (!owner.started) {
-      // This context does not own a reader yet. Keep the admission revocable
-      // until delivery rather than acting on a previous, possibly detached turn.
-      owner.pending.add(inboxID)
-      return
-    }
-    if (owner.setup) {
-      // A setup already in progress may dispatch before the next macrotask.
-      owner.steered = true
-      accept(sessionID)
-      return
-    }
-    // A local refusal can also leave an older reader active. Yield that
-    // reader if needed, but never carry the refused request along with it.
-    if (owner.ids) refuseUnsent(session, owner.ids)
-    if (!active) return
-    owner.pending.add(inboxID)
-    if (owner.pending.size === 1) {
-      // Coalesce same-turn withdrawals/reclassification for this reader only.
-      setImmediate(() => {
-        if (this.sessions.get(sessionID)?.current !== owner || owner.steered || !owner.pending.size) return
-        owner.steered = true
-        accept(sessionID)
-      })
-    }
-  }
-
-  /** Capture only the lifecycle's loss bit. Reset, leave and clear detach
-   * the cell, so a late timeout cannot signal a replacement session. */
-  parkOutput(sessionID: string): () => void {
-    const session = this.sessions.get(sessionID)
-    if (!session) return () => {}
-    const output = session.output ??= { lost: false }
-    return () => { output.lost = true }
-  }
-
-  takeOutputLoss(sessionID: string): boolean {
-    const output = this.sessions.get(sessionID)?.output
-    if (!output?.lost) return false
-    output.lost = false
-    return true
-  }
-
-  /** An intentional reset retries the same setup unless it already yielded. */
+  /** Only a setup that already owns a request may retry after a reset. */
   reset(sessionID: string): void {
     const session = this.sessions.get(sessionID)
     if (!session) return
-    session.output = undefined
-    const owner = session.current
-    if (owner?.setup && !owner.steered) session.carry.clear()
-    else this.invalidate(sessionID)
+    if (!session.current?.setup) this.invalidate(sessionID)
   }
 
   /** Abort ends ownership, not the durable session's delivery ledger. */
@@ -756,18 +681,11 @@ export class Steering {
     const owner = session.current
     if (expectedRequest !== undefined && owner?.number !== expectedRequest) return
     if (owner) refuseUnsent(session, owner.ids ?? owner.candidates)
-    refuseUnsent(session, session.carry)
     session.current = undefined
-    session.carry.clear()
   }
 
   clear(sessionID?: string): void {
-    if (sessionID === undefined) {
-      this.sessions.clear()
-      this.inboxes.clear()
-    } else {
-      this.sessions.delete(sessionID)
-      this.inboxes.delete(sessionID)
-    }
+    if (sessionID === undefined) this.sessions.clear()
+    else this.sessions.delete(sessionID)
   }
 }

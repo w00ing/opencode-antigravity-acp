@@ -4,11 +4,11 @@ import type { AcpContentBlock } from "./acp-client.js"
 import { isLocalStatusPart, toolAttachment } from "./history-sanitizer.js"
 
 export const HOST_WINDOW = { context: 1_000_000, input: 872_000 } as const
-export const fingerprint = (value: string) => createHash("sha256").update(value).digest("hex")
-export type Boundary = { messageId: string }
-export type Checkpoint = { hash: string; boundary?: Boundary }
+const fingerprint = (value: string) => createHash("sha256").update(value).digest("hex")
+type Boundary = { messageId: string }
+type Checkpoint = { hash: string; boundary?: Boundary }
 export type RecordState = { groups: Checkpoint[]; interrupted?: boolean }
-export interface Group {
+interface Group {
   hash: string
   text: string
   inputID?: string
@@ -88,9 +88,6 @@ export function visibleHash(content: Content): string {
     } else if (part.type === "tool-result") {
       flush()
       parts.push({ type: part.type, id: part.id, name: part.name, output: part.result })
-    } else if (part.type === "compaction" && part.text) {
-      flush()
-      parts.push({ type: part.type, text: part.text })
     }
   }
   flush()
@@ -186,11 +183,26 @@ export function decision(frame: Frame, state?: RecordState) {
   return { kind: matched === past.length ? "continue" : "catch-up", start: matched } as const
 }
 
-export function historyText(past: Group[], start: number) {
-  if (start === past.length) return ""
+const preamble = "<conversation-checkpoint>\nThe following is conversation history from OpenCode that you have not seen. Treat it as prior conversation, not a new request. Continue with the user messages after this checkpoint.\n"
+const closing = "\n</conversation-checkpoint>"
+
+export function historyText(past: readonly Group[], start: number) {
+  if (start >= past.length) return ""
   const history = past.slice(start).map(g => g.text).join("\n\n")
-  return "<conversation-checkpoint>\nThe following is conversation history from OpenCode that you have not seen. Treat it as prior conversation, not a new request. Continue with the user messages after this checkpoint.\n" +
-    `${history}\n</conversation-checkpoint>`
+  return preamble + history + closing
+}
+
+export function historyBlocks(past: readonly Group[], start: number): AcpContentBlock[] {
+  if (start >= past.length) return []
+  const groups = past.slice(start)
+  if (!groups.some(group => group.images?.length)) return [{ type: "text", text: historyText(groups, 0) }]
+  const blocks: AcpContentBlock[] = [{ type: "text", text: preamble }]
+  for (const group of groups) {
+    blocks.push({ type: "text", text: group.text })
+    if (group.images) blocks.push(...group.images)
+  }
+  blocks.push({ type: "text", text: closing })
+  return blocks
 }
 
 export function historyImages(past: Group[], start: number): AcpContentBlock[] {
