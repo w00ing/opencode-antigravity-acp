@@ -17,6 +17,7 @@ import { AcpSessionConfig } from "./acp-config.js"
 import { ACP_PROVIDER_ID, auxiliaryBlocks, auxiliaryMessages, auxiliarySystem, type AuxiliaryKind } from "./history-sanitizer.js"
 import { instructionTransportError } from "./harness-persona.js"
 import { leaseAuxiliaryWorkspace } from "./harness-profile.js"
+import type { NotifyAttemptTracker, NotifyForkFallbackReason } from "./notify-diag.js"
 
 export interface AuxiliaryForkPlan {
   readonly sourceSessionId: string
@@ -30,8 +31,15 @@ export interface AuxiliaryForkPlan {
   }>
 }
 
-class ForkFallback extends Error {}
+class ForkFallback extends Error {
+  constructor(message?: string, readonly reason?: NotifyForkFallbackReason) { super(message) }
+}
 type Workspace = ReturnType<typeof leaseAuxiliaryWorkspace>
+
+// Diagnostics must not change worker selection, stream output or cleanup.
+function safeTrack(track: () => void): void {
+  try { track() } catch {}
+}
 
 // A failed side request must neither retry a whole agent loop nor leave
 // partial output that OpenCode could mistake for a completed summary.
@@ -94,7 +102,9 @@ export class AuxiliaryRequests {
     variant: string | undefined,
     options: LanguageModelV3CallOptions,
     forkPlan?: AuxiliaryForkPlan,
+    tracker?: NotifyAttemptTracker,
   ) {
+    safeTrack(() => tracker?.recordStart())
     let cancel: (() => void) | undefined
     return new ReadableStream<LanguageModelV3StreamPart>({
       start: controller => {
@@ -120,29 +130,45 @@ export class AuxiliaryRequests {
             controller.close()
           }
         }
-        const stop = () => finish(failure("Antigravity auxiliary worker stopped."))
-        const onAbort = () => finish(signal.reason ?? new DOMException("Aborted", "AbortError"))
+        const stop = () => {
+          finish(failure("Antigravity auxiliary worker stopped."))
+          safeTrack(() => tracker?.finishFailure(undefined, 422, "worker_stopped"))
+        }
+        const onAbort = () => {
+          const reason = signal.reason
+          finish(reason ?? new DOMException("Aborted", "AbortError"))
+          safeTrack(() => tracker?.finishAborted(reason))
+        }
         if (this.disposed) return stop()
         if (signal.aborted) return onAbort()
         this.active.add(stop)
         signal.addEventListener("abort", onAbort, { once: true })
-        cancel = () => finish()
+        cancel = () => {
+          finish()
+          safeTrack(() => tracker?.finishConsumerCancelled())
+        }
         const check = () => {
           signal.throwIfAborted()
           if (done || this.disposed) throw new Error("Auxiliary worker stopped")
         }
+        const preflightError = (message: string, reason: "preflight_error" | "invalid_auxiliary" = "preflight_error") => {
+          finish(failure(message))
+          safeTrack(() => tracker?.finishFailure(undefined, 422, reason))
+        }
         const run = async () => {
+          safeTrack(() => tracker?.setStage("preflight"))
           if (options.providerOptions?.[ACP_PROVIDER_ID]?.acpAuxiliaryInvalid === true) {
-            return finish(failure("Could not verify the OpenCode side request's role or instructions."))
+            return preflightError("Could not verify the OpenCode side request's role or instructions.", "invalid_auxiliary")
           }
           const auxiliaryContext = auxiliarySystem(options.prompt)
           const invalidContext = instructionTransportError(auxiliaryContext)
-          if (invalidContext) return finish(failure(invalidContext))
+          if (invalidContext) return preflightError(invalidContext)
           const fallbackPrompt = auxiliaryBlocks(kind, options.prompt)
-          if (!fallbackPrompt.length) return finish(failure(`Antigravity ${kind} requires a request.`))
+          if (!fallbackPrompt.length) return preflightError(`Antigravity ${kind} requires a request.`)
           check()
           if (forkPlan) {
             let dispatched = false
+            safeTrack(() => tracker?.noteForkAttemptStart())
             try {
               return await attempt(forkPlan.prompt, auxiliaryContext, forkPlan, () => { dispatched = true })
             } catch (err) {
@@ -151,6 +177,7 @@ export class AuxiliaryRequests {
               if (done || signal.aborted || this.disposed) throw err
               const classified = this.requestFailure(err, "", 422)
               if (classified.statusCode === 403 || classified.statusCode === 429) throw err
+              safeTrack(() => tracker?.noteForkFallback(err instanceof ForkFallback && err.reason ? err.reason : "fork_setup_failed"))
             }
           }
           return attempt(fallbackPrompt, auxiliaryContext)
@@ -168,7 +195,15 @@ export class AuxiliaryRequests {
           let prompting = false
           let invalid = false
           let answer = ""
+          let activityTracker = tracker
+          const invalidate = (reason: "invalid_tool_activity" | "invalid_config_change") => {
+            invalid = true
+            safeTrack(() => activityTracker?.noteInvalidActivity(reason))
+          }
+          const invalidTool = () => invalidate("invalid_tool_activity")
           cleanup = cancelFork => {
+            // Late callbacks from a retired fork must not taint replay.
+            activityTracker = undefined
             try { relay?.release() } catch {}
             relay = undefined
             if (proc) {
@@ -187,25 +222,32 @@ export class AuxiliaryRequests {
             if (proc?.isClosed) throw new Error("Auxiliary worker stopped")
           }
           if (plan) {
-            relay = await plan.acquireRelay(() => { invalid = true })
+            safeTrack(() => tracker?.setStage("fork_relay"))
+            relay = await plan.acquireRelay(invalidTool)
             if (done) {
               relay.release()
               return
             }
             check()
-          } else workspace = leaseAuxiliaryWorkspace()
+          } else {
+            safeTrack(() => tracker?.setStage("replay_workspace"))
+            workspace = leaseAuxiliaryWorkspace()
+          }
           const cwd = plan?.cwd ?? workspace!.directory
+          safeTrack(() => tracker?.setStage(plan ? "fork_spawn" : "replay_spawn"))
           proc = this.createProc({
             cwd, dangerouslySkipPermissions: false,
             ...(plan ? { harness: true, harnessContext: plan.harnessContext } : { auxiliary: true, auxiliaryContext }),
-            onPermissionRequest: async () => { invalid = true; return { outcome: "cancelled" } },
-            onElicitation: async () => { invalid = true; return { action: "decline" } },
+            onPermissionRequest: async () => { invalidTool(); return { outcome: "cancelled" } },
+            onElicitation: async () => { invalidTool(); return { action: "decline" } },
             onUpdate: (id, update) => {
               if (done || id !== sessionId) return
               const type = update.sessionUpdate
-              if (type === "tool_call" || type === "tool_call_update") invalid = true
+              if (type === "tool_call" || type === "tool_call_update") invalidTool()
               if (type === "config_option_update" && config) {
-                try { if (config.update(update.configOptions) && prompting) invalid = true } catch { invalid = true }
+                try {
+                  if (config.update(update.configOptions) && prompting) invalidate("invalid_config_change")
+                } catch { invalidate("invalid_config_change") }
               }
               if (!accepting || invalid || type !== "agent_message_chunk") return
               const part = update.content
@@ -214,26 +256,34 @@ export class AuxiliaryRequests {
           })
           // A synchronous abort during spawn fires before proc is assigned.
           if (done) return proc.killImmediate()
+          safeTrack(() => tracker?.setStage(plan ? "fork_init" : "replay_init"))
           await proc.initialize()
           checkWorker()
+          safeTrack(() => tracker?.setStage(plan ? "fork_auth" : "replay_auth"))
           await proc.authenticate()
           checkWorker()
-          if (plan && (!proc.supportsFork || proc.supportsHttpMcp === false)) throw new ForkFallback()
+          if (plan && (!proc.supportsFork || proc.supportsHttpMcp === false)) {
+            throw new ForkFallback(undefined, "fork_setup_unsupported")
+          }
+          safeTrack(() => tracker?.setStage(plan ? "fork_session" : "replay_session"))
           const setup: { sessionId: string } | undefined = plan
             ? await proc.forkSession(plan.sourceSessionId, cwd, relay!.servers, plan.forkPoint, signal)
             : await proc.newSession({ cwd, mcpServers: [] })
           checkWorker()
-          if (!setup?.sessionId) throw new ForkFallback()
+          if (!setup?.sessionId) throw new ForkFallback(undefined, "fork_setup_unsupported")
           sessionId = setup.sessionId
+          safeTrack(() => tracker?.setStage(plan ? "fork_model" : "replay_model"))
           config = new AcpSessionConfig(setup)
           const catalog = buildModelCatalog(setup)
           const effort = variant && variant !== "default" ? variant : undefined
           await config.applyModel(proc, sessionId, resolveAcpModelTarget(catalog, model, effort), checkWorker)
           checkWorker()
-          if (invalid) throw new ForkFallback("Invalid auxiliary setup")
+          if (invalid) throw new ForkFallback("Invalid auxiliary setup", "fork_setup_invalid")
           const messages = auxiliaryMessages(prompt)
-          if (!messages.length) return finish(failure(`Antigravity ${kind} requires a request.`))
+          if (!messages.length) return preflightError(`Antigravity ${kind} requires a request.`)
           onDispatch?.()
+          safeTrack(() => tracker?.notePromptStart(plan ? "fork" : "replay", messages.length))
+          safeTrack(() => tracker?.setStage(plan ? "fork_prompt" : "replay_prompt"))
           let result: AcpPromptResult | undefined
           prompting = true
           for (const [i, message] of messages.entries()) {
@@ -246,9 +296,12 @@ export class AuxiliaryRequests {
             if (invalid || result.stopReason !== "end_turn") break
           }
           prompting = false
-          if (!result) return finish(failure(`Antigravity ${kind} requires a request.`))
-          if (invalid || result.stopReason !== "end_turn" || !answer.trim()) {
-            return finish(failure(`Antigravity ${kind} did not return a complete text answer.`))
+          if (!result) return preflightError(`Antigravity ${kind} requires a request.`)
+          const { stopReason } = result
+          const answerEmpty = !answer.trim()
+          if (invalid || stopReason !== "end_turn" || answerEmpty) {
+            finish(failure(`Antigravity ${kind} did not return a complete text answer.`))
+            return safeTrack(() => tracker?.finishIncomplete(stopReason, answerEmpty))
           }
           const usage = this.usage(result.usage)
           finish(undefined, true)
@@ -258,13 +311,24 @@ export class AuxiliaryRequests {
           controller.enqueue({ type: "text-end", id })
           controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage })
           controller.close()
+          safeTrack(() => tracker?.finishSuccess(answer))
         }
         void run().catch(err => {
           if (done) return
-          const code = (err as { acpCode?: number })?.acpCode
-          const fallback = typeof code === "number" ? `agy rejected the ${kind} request (ACP ${code}).` :
-            `Antigravity ${kind} could not complete.`
-          finish(this.requestFailure(err, fallback, 422))
+          const fallback = `Antigravity ${kind} could not complete.`
+          let classified: APICallError
+          try {
+            const code = (err as { acpCode?: number })?.acpCode
+            const message = typeof code === "number" ? `agy rejected the ${kind} request (ACP ${code}).` : fallback
+            classified = this.requestFailure(err, message, 422)
+          } catch {
+            // A rejection can itself have throwing accessors.
+            classified = failure(fallback)
+          }
+          const aborted = signal.aborted // finish also aborts the worker on ordinary failures.
+          finish(classified)
+          if (aborted) safeTrack(() => tracker?.finishAborted(signal.reason))
+          else safeTrack(() => tracker?.finishFailure(err, classified.statusCode))
         })
       },
       cancel: () => cancel?.(),

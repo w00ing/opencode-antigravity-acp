@@ -36,6 +36,11 @@ import {
 } from "./acp-client.js"
 import { AcpSessionConfig, findConfigOption } from "./acp-config.js"
 import { AuxiliaryRequests, type AuxiliaryForkPlan } from "./auxiliary.js"
+import {
+  createNotifyAttemptTracker, detectMobileNotificationPrompt, isNotifyDiagEnabled,
+  type NotifyDiagOptions, type NotifyForkFallbackReason,
+} from "./notify-diag.js"
+import { createSteerBatchTracker, isSteerDiagEnabled, type SteerItemTracker } from "./steer-diag.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
@@ -279,6 +284,8 @@ interface ActiveTurn {
     fail?(stop: () => void): void
   }
   hasFollowUp?: boolean
+  /** Only an accepted stop transfers from the RPC callbacks to the turn. */
+  steerDiagItem?: SteerItemTracker
   readonly modelID: string
   dispatchedAt?: number
   cancelled?: boolean
@@ -829,6 +836,7 @@ export class SessionBridgeManager {
   private discoverModelsFn: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
   private readonly auxiliary = new AuxiliaryRequests(options => this.createProcFn(options), buildUsage, requestFailure)
+  private readonly notifyDiagOptions?: NotifyDiagOptions
   private readonly sideRelays = new Map<string, {
     readonly owner: object
     readonly tools: readonly McpToolDescriptor[]
@@ -851,9 +859,11 @@ export class SessionBridgeManager {
       readonly discoverModels?: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
+      readonly notifyDiag?: NotifyDiagOptions
     },
   ) {
     this.onStateChanged = onStateChanged
+    this.notifyDiagOptions = options?.notifyDiag
     this.onCatalogChanged = options?.onCatalogChanged
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
@@ -1560,6 +1570,16 @@ export class SessionBridgeManager {
     try { ctrl?.close() } catch {}
   }
 
+  private finishSteerDiag(turn: ActiveTurn, ok = false, stopReason?: string): void {
+    const item = turn.steerDiagItem
+    turn.steerDiagItem = undefined
+    try {
+      if (item && !item.finished) item.noteFinalized({ ok, stopReason, hadPromptError: Boolean(turn.promptError) })
+    } catch {
+      // Never block turn cleanup on diagnostics.
+    }
+  }
+
   /** Clean replacement or host completion, never an inbox notification. */
   private async yieldActiveTurn(sessionID: string, mcpReason: string, rawFinish: string): Promise<void> {
     const s = this.sessions.get(sessionID)
@@ -1581,6 +1601,7 @@ export class SessionBridgeManager {
     // Relinquish ownership before cancellation can settle the old prompt.
     turn.cancelled = true
     s.activeTurn = undefined
+    this.finishSteerDiag(turn)
     this.cancelTurn(s, turn)
     this.notifyChanged(sessionID)
   }
@@ -1607,6 +1628,7 @@ export class SessionBridgeManager {
     if (turn.controller) this.finishControllerWithError(turn, new DOMException(reason, "AbortError"))
     turn.cancelled = true
     s.activeTurn = undefined
+    this.finishSteerDiag(turn)
     this.cancelTurn(s, turn)
     this.notifyChanged(sessionID)
   }
@@ -1652,6 +1674,7 @@ export class SessionBridgeManager {
     turn.history = undefined
     turn.bufferedParts.length = 0
     s.activeTurn = undefined
+    this.finishSteerDiag(turn)
     this.maybeTrackIdle(s.sessionID)
     this.notifyChanged(s.sessionID)
   }
@@ -1680,6 +1703,7 @@ export class SessionBridgeManager {
         turn.bufferedParts.length = 0
         turn.history = undefined
         s.activeTurn = undefined
+        this.finishSteerDiag(turn)
       }
     }
     const procs = new Set(this.activeProcs)
@@ -3171,14 +3195,20 @@ export class SessionBridgeManager {
     stop()
   }
 
-  private trackReply(s: BridgeSession, owner: PromptOwner, reply: Promise<AcpPromptResult>, followUp = false): void {
+  private trackReply(
+    s: BridgeSession, owner: PromptOwner, reply: Promise<AcpPromptResult>, followUp = false, steerDiag?: SteerItemTracker,
+  ): void {
     owner.pending++
     const dispatch = ++owner.dispatched
     const { turn } = owner
     void reply.then(
       async (result) => {
-        if (!validStop(result?.stopReason)) {
+        const stopReason = result?.stopReason
+        if (!validStop(stopReason)) {
+          const turnActive = s.settlingOwner === owner && !this.disposed && !s.resetLock &&
+            s.startGeneration === owner.generation && s.activeTurn === turn
           this.promptFailed(s, owner, undefined, followUp)
+          steerDiag?.noteReplyInvalidStop(stopReason, turnActive)
           return this.settlePrompt(s, owner)
         }
         if (!followUp && !turn.abortedOnApiError && result.stopReason !== "cancelled") {
@@ -3191,14 +3221,24 @@ export class SessionBridgeManager {
         if (s.settlingOwner === owner && s.activeTurn === turn && dispatch === owner.dispatched) {
           if (followUp && result.stopReason === "cancelled") {
             this.promptFailed(s, owner, "cancelled", true)
+            steerDiag?.noteFinalReplyCancelled()
           } else {
             turn.promptResult = result
+            turn.steerDiagItem = steerDiag
+            steerDiag?.noteReplyAccepted(stopReason)
           }
+        } else if (steerDiag) {
+          if (dispatch !== owner.dispatched) steerDiag.noteReplySuperseded(stopReason)
+          else steerDiag.noteLateCallback()
         }
         this.settlePrompt(s, owner)
       },
       (error) => {
+        const settlingActive = s.settlingOwner === owner && !this.disposed && !s.resetLock &&
+          s.startGeneration === owner.generation
+        const turnActive = settlingActive && s.activeTurn === turn
         this.promptFailed(s, owner, error, followUp)
+        steerDiag?.noteReplyRejected(error, { turnActive, settlingActive })
         this.settlePrompt(s, owner)
       },
     )
@@ -3287,17 +3327,48 @@ export class SessionBridgeManager {
       // steer. Only new, verified inputs below can install a handoff gate.
       if (!delivery || !delivery.inputs.length) return release()
 
+      const trackBatch = (freshOwner: boolean) => {
+        try {
+          if (turn.primary && isSteerDiagEnabled(this.notifyDiagOptions?.env)) {
+            return createSteerBatchTracker({
+              sessionID: s.sessionID, freshOwner, hadHeldStep: Boolean(turn.heldStep),
+              items: delivery.inputs.map((input, i) => {
+                const cls = delivery.inputClassifications.get(delivery.ids[i])
+                const origin = cls?.origin ?? delivery.inputOrigins[i] ?? "unknown"
+                const human = cls?.human ?? (origin === "user")
+                const hasAttachment = Array.isArray(input.content) && input.content.some(p => p.type === "file")
+                return { origin, human, hasAttachment }
+              }),
+            }, this.notifyDiagOptions)
+          }
+        } catch {
+          // Diagnostic metadata must never prevent delivery.
+        }
+      }
       // A local refusal is not a failed transport write. Keep the real tool
       // results flowing to their owner, but never replay refused inputs.
       const configured = () => configurationReady(s, target) &&
         s.lastDispatchedModel === turn.modelID && turn.modelID === target.baseModelId
-      const refusal = delivery.skillError ?? (proc.supportsImages === false && hasImage(delivery.inputs)
-        ? "This agent does not support image attachments. Remove the image before resending."
-        : !configured() ? "The model or mode configuration changed. Check your selection and resend."
-        : this.liveTurn(s, true) !== turn ? TRANSPORT_LOST : undefined)
-      if (refusal) return reject(`Your follow-up was not sent. ${refusal}`)
+      const skillError = delivery.skillError
+      const refusal = skillError != null ? { reason: "preflight_skill_error" as const, message: skillError }
+        : proc.supportsImages === false && hasImage(delivery.inputs) ? {
+          reason: "preflight_image_unsupported" as const,
+          message: "This agent does not support image attachments. Remove the image before resending.",
+        } : !configured() ? {
+          reason: "preflight_config_changed" as const,
+          message: "The model or mode configuration changed. Check your selection and resend.",
+        } : this.liveTurn(s, true) !== turn ? { reason: "preflight_transport_lost" as const, message: TRANSPORT_LOST } : undefined
+      if (refusal?.message) {
+        const batch = trackBatch(!s.settlingOwner)
+        if (batch) for (const i of delivery.inputs.keys()) {
+          batch.item(i).finishNotDispatched("preflight_refusal", refusal.reason)
+        }
+        return reject(`Your follow-up was not sent. ${refusal.message}`)
+      }
       // A new dispatch supersedes any previous stop, even on the same owner.
       // A new owner also starts its own timing and usage samples.
+      turn.steerDiagItem?.noteSupersededByNewDispatch()
+      turn.steerDiagItem = undefined
       turn.promptResult = undefined
       const freshOwner = !s.settlingOwner
       if (freshOwner) {
@@ -3311,12 +3382,23 @@ export class SessionBridgeManager {
       const owner = s.settlingOwner ?? this.beginPrompt(s, turn)
       turn.promptSettled = false
       turn.hasFollowUp = true
-      const writes: Promise<void>[] = []
+      const steerBatch = trackBatch(freshOwner)
+      const writeEntries: {
+        write: Promise<void>; missingReceipt: boolean; syncThrow: boolean; tracker?: SteerItemTracker
+      }[] = []
       for (const [i, input] of delivery.inputs.entries()) {
-        if (!current()) break
+        if (!current()) {
+          if (steerBatch) for (let j = i; j < delivery.inputs.length; j++) {
+            steerBatch.item(j).finishNotDispatched("mid_batch_aborted", "turn_inactive")
+          }
+          break
+        }
         // The first input passed preflight above. A synchronous update during
         // a write can invalidate the rest; fence only the still-unsent IDs.
         if (i && (!configured())) {
+          if (steerBatch) for (let j = i; j < delivery.inputs.length; j++) {
+            steerBatch.item(j).finishNotDispatched("mid_batch_config_changed", "preflight_config_changed")
+          }
           reject("Antigravity ACP configuration changed. Remaining follow-ups were not sent. Please resend them.")
           break
         }
@@ -3324,34 +3406,47 @@ export class SessionBridgeManager {
         let reply: Promise<AcpPromptResult>
         let write: Promise<void> | undefined
         const blocks = buildThinAcpPromptBlocks([input])
+        const itemTracker = steerBatch?.item(i)
+        itemTracker?.recordDispatch()
+        let syncThrow = false
         try {
           reply = proc.prompt(acpSessionId, blocks, {
             onWrite: (written: Promise<void>) => { write = written },
           })
         } catch (err) {
+          syncThrow = true
           reply = Promise.reject(err)
         }
-        this.trackReply(s, owner, reply, true)
-        writes.push(write ?? Promise.reject(new Error("Steer write not confirmed")))
+        if (write === undefined) itemTracker?.markMissingWriteReceipt(syncThrow)
+        this.trackReply(s, owner, reply, true, itemTracker)
+        writeEntries.push({
+          write: write ?? Promise.reject(new Error("Steer write not confirmed")),
+          missingReceipt: write === undefined, syncThrow, tracker: itemTracker,
+        })
       }
       // Flush every follow-up before releasing MCP. A peer may queue prompts
       // behind the waiting tool, so replies gate settlement, not this result.
-      let remaining = writes.length
+      let remaining = writeEntries.length
       owner.pending += remaining
       const held = turn.heldStep
       let deferredFailure: (() => void) | undefined
       if (held) held.fail = stop => { deferredFailure = stop }
-      for (const write of writes) {
+      for (const { write, missingReceipt, syncThrow, tracker } of writeEntries) {
         void write.then(
           () => {
+            tracker?.noteWriteConfirmed()
             if (--remaining === 0 && turn.heldStep === held) {
               if (!deferredFailure) release()
               else if (current()) deferredFailure() // failTurn returns the completed result before stopping.
             }
             this.settlePrompt(s, owner)
           },
-          () => {
-            if (current()) {
+          (writeErr) => {
+            const active = current()
+            // A reply can beat its write. Preserve the more specific failure
+            // before failTurn closes any accepted stop.
+            try { tracker?.noteWriteFailed({ missingReceipt, syncThrow, err: writeErr, turnActive: active }) } catch {}
+            if (active) {
               this.failTurn(s, turn, apiFailure(502, STEER_UNCONFIRMED))
               this.cancelTurn(s, turn)
             }
@@ -3366,6 +3461,7 @@ export class SessionBridgeManager {
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
     const stopReason = turn.promptResult?.stopReason
     if (!validStop(stopReason) || turn.promptError) {
+      this.finishSteerDiag(turn, false, stopReason)
       return this.failTurn(s, turn, apiFailure(502, turn.hasFollowUp ? STEER_UNCONFIRMED : INCOMPLETE))
     }
     const detached = !turn.controller && turn.dispatchedCallIds.size ? new Set(turn.dispatchedCallIds) : undefined
@@ -3392,6 +3488,7 @@ export class SessionBridgeManager {
       usage: primaryUsage(s, turn),
       providerMetadata: { [ACP_PROVIDER_ID]: local ? { localStatus: true } : { acp: true } },
     })
+    this.finishSteerDiag(turn, true, stopReason)
 
     if (detached) this.recordDetachedStop(s, detached, turn.bufferedParts)
     turn.bufferedParts.length = 0
@@ -3467,39 +3564,41 @@ export class SessionBridgeManager {
     kind: AuxiliaryKind,
     sessionID: string | undefined,
     options: LanguageModelV3CallOptions,
-  ): AuxiliaryForkPlan | undefined {
-    if (this.disposed) return
-    if (kind !== "generate" && kind !== "compaction") return
-    if (!nonBlank(sessionID)) return
-    if (options.providerOptions?.[ACP_PROVIDER_ID]?.acpAuxiliaryInvalid === true) return
+  ): { readonly plan?: AuxiliaryForkPlan; readonly fallbackReason: NotifyForkFallbackReason } {
+    const fallback = (fallbackReason: NotifyForkFallbackReason) => ({ fallbackReason })
+    if (this.disposed) return fallback("disposed")
+    if (kind !== "generate" && kind !== "compaction") return fallback("none")
+    if (!nonBlank(sessionID)) return fallback("missing_session_id")
+    if (options.providerOptions?.[ACP_PROVIDER_ID]?.acpAuxiliaryInvalid === true) return fallback("invalid_auxiliary")
     const s = this.sessions.get(sessionID)
-    if (!s) return
-    if (!s.proc || s.proc.isClosed || !this.activeProcs.has(s.proc) || !nonBlank(s.acpSessionId)) return
-    if (s.proc.supportsFork !== true || s.proc.supportsHttpMcp === false) return
+    if (!s) return fallback("no_session")
+    if (!s.proc || s.proc.isClosed || !this.activeProcs.has(s.proc) || !nonBlank(s.acpSessionId)) return fallback("proc_unavailable")
+    if (s.proc.supportsFork !== true) return fallback("fork_unsupported")
+    if (s.proc.supportsHttpMcp === false) return fallback("http_mcp_unsupported")
     if (s.activeTurn || s.stopSetup || s.foregroundCount || s.startLock || s.startProc || s.resetLock ||
-        s.settlingPrompt || s.settlingOwner || s.pendingModelChange || s.verifyReset) return
-    if (s.pendingFreshHandoff || s.deferredSessionId || s.forceFreshStart) return
-    if (!s.sync || s.sync.interrupted || !s.sync.groups.length) return
-    if (!s.guidance || s.guidance.partial) return
-    if (!s.contextSnapshot) return
+        s.settlingPrompt || s.settlingOwner || s.pendingModelChange || s.verifyReset) return fallback("session_busy")
+    if (s.pendingFreshHandoff || s.deferredSessionId || s.forceFreshStart) return fallback("pending_handoff")
+    if (!s.sync || s.sync.interrupted || !s.sync.groups.length) return fallback("sync_unavailable")
+    if (!s.guidance || s.guidance.partial) return fallback("guidance_unavailable")
+    if (!s.contextSnapshot) return fallback("context_unavailable")
     let expectedProfile: string
     try {
       expectedProfile = harnessProfileId(s.contextSnapshot.systemText)
     } catch {
-      return
+      return fallback("profile_mismatch")
     }
-    if (s.profile !== expectedProfile) return
+    if (s.profile !== expectedProfile) return fallback("profile_mismatch")
     const auxiliaryContext = auxiliarySystem(options.prompt)
-    if (instructionTransportError(auxiliaryContext)) return
-    if (digest(auxiliaryContext) !== s.guidance.baseline) return
+    if (instructionTransportError(auxiliaryContext)) return fallback("context_invalid")
+    if (digest(auxiliaryContext) !== s.guidance.baseline) return fallback("context_mismatch")
 
     const token = options.providerOptions?.[ACP_PROVIDER_ID]?.acpAuxFork
     const staged = typeof token === "number" ? this.auxForkStages.get(token) : undefined
     let match: AuxiliaryForkMatch | undefined
     let suffixRows: LanguageModelV3Prompt | undefined
     if (staged) {
-      if (staged.kind !== kind) return
-      if (staged.agent !== s.guidance.agent) return
+      if (staged.kind !== kind) return fallback("stage_mismatch")
+      if (staged.agent !== s.guidance.agent) return fallback("stage_mismatch")
       const nonSystemRows = options.prompt.filter(r => r.role !== "system" && !isLocalStatusMessage(r))
       let prefixRows = 0
       while (prefixRows < staged.rowFingerprints.length && prefixRows < nonSystemRows.length &&
@@ -3508,13 +3607,13 @@ export class SessionBridgeManager {
       }
       if (kind === "generate") {
         if (prefixRows !== staged.rowFingerprints.length || nonSystemRows.length !== prefixRows + 1 ||
-            nonSystemRows[prefixRows].role !== "user") return
+            nonSystemRows[prefixRows].role !== "user") return fallback("stage_mismatch")
         suffixRows = [nonSystemRows[prefixRows]]
         match = matchAuxiliaryHistory(staged.groups, s.sync)
       } else {
-        if (!prefixRows || nonSystemRows.length <= prefixRows) return
+        if (!prefixRows || nonSystemRows.length <= prefixRows) return fallback("stage_mismatch")
         const tail = nonSystemRows.slice(prefixRows)
-        if (!tail.every(r => r.role === "user")) return
+        if (!tail.every(r => r.role === "user")) return fallback("stage_mismatch")
         if (prefixRows === staged.rowFingerprints.length) {
           match = matchAuxiliaryHistory(staged.groups, s.sync)
         } else if (staged.rowFingerprints.length === staged.groups.length) {
@@ -3523,22 +3622,22 @@ export class SessionBridgeManager {
           const hasWrappedUser = (rows: LanguageModelV3Prompt) => rows.some(row =>
             row.role === "user" && row.content.some(p => p.type === "text" && p.text.startsWith("<user>\n")),
           )
-          if (tail.length > 2 || hasWrappedUser(tail)) return
+          if (tail.length > 2 || hasWrappedUser(tail)) return fallback("stage_mismatch")
           match = matchAuxiliaryHistory(staged.groups.slice(0, prefixRows), s.sync)
-        } else return
+        } else return fallback("stage_mismatch")
         suffixRows = tail
       }
     } else {
-      if (typeof token === "number") return
-      if (s.guidance.agent !== agentIdentity("")) return
+      if (typeof token === "number") return fallback("stage_mismatch")
+      if (s.guidance.agent !== agentIdentity("")) return fallback("stage_mismatch")
       const direct = auxiliaryPromptHistoryMatch(kind, options.prompt, s.sync)
-      if (!direct) return
+      if (!direct) return fallback("history_mismatch")
       match = direct.match
       suffixRows = direct.suffix
     }
-    if (!match || !suffixRows?.length) return
+    if (!match || !suffixRows?.length) return fallback("history_mismatch")
     const suffixBlocks = auxiliaryRequestBlocks(suffixRows)
-    if (!suffixBlocks.length) return
+    if (!suffixBlocks.length) return fallback("suffix_empty")
     const prompt = match.catchUp.length
       ? [...match.catchUp, { type: "text" as const, text: "\n\n" }, ...suffixBlocks]
       : suffixBlocks
@@ -3552,7 +3651,7 @@ export class SessionBridgeManager {
       ? s.relayOwner.provision.catalog.descriptors
       : s.contextSnapshot.mcpDescriptors
     const frozenTools = Object.freeze([...tools])
-    return {
+    const plan: AuxiliaryForkPlan = {
       sourceSessionId,
       cwd,
       harnessContext,
@@ -3579,6 +3678,25 @@ export class SessionBridgeManager {
         }
       },
     }
+    return { plan, fallbackReason: "none" }
+  }
+
+  private notifyTracker(
+    options: LanguageModelV3CallOptions,
+    plannedMode: "fork" | "replay",
+    fallbackReason: NotifyForkFallbackReason,
+  ) {
+    try {
+      const detected = detectMobileNotificationPrompt(options.prompt)
+      if (!detected || !isNotifyDiagEnabled(this.notifyDiagOptions?.env)) return
+      const sid = options.headers?.["x-opencode-session-id"]
+      return createNotifyAttemptTracker({
+        detected, sessionID: typeof sid === "string" ? sid : undefined,
+        plannedMode, fallbackReason, promptRows: options.prompt.length,
+      }, this.notifyDiagOptions)
+    } catch {
+      return undefined
+    }
   }
 
   createLanguageModel(modelID: string): LanguageModelV3 {
@@ -3593,6 +3711,15 @@ export class SessionBridgeManager {
       },
       async doStream(options: LanguageModelV3CallOptions) {
         const preparingAt = performance.now()
+        if (options.abortSignal?.aborted && options.headers?.["x-opencode-request-kind"] === "generate") {
+          try {
+            const tracker = bridge.notifyTracker(options, "replay", "none")
+            tracker?.recordStart()
+            tracker?.finishAborted(options.abortSignal.reason)
+          } catch {
+            // Preserve the caller's original abort reason.
+          }
+        }
         options.abortSignal?.throwIfAborted()
         const hdrs = options.headers ?? {}
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
@@ -3600,8 +3727,11 @@ export class SessionBridgeManager {
         // Side requests must never attach to the interactive session.
         if (kind === "title" || kind === "generate" || kind === "compaction") {
           const sid = typeof hdrs["x-opencode-session-id"] === "string" ? hdrs["x-opencode-session-id"] : undefined
-          const forkPlan = bridge.resolveAuxiliaryFork(kind, sid, options)
-          return { stream: bridge.auxiliary.stream(kind, modelID, variant, options, forkPlan) }
+          const fork = bridge.resolveAuxiliaryFork(kind, sid, options)
+          const tracker = kind === "generate"
+            ? bridge.notifyTracker(options, fork.plan ? "fork" : "replay", fork.fallbackReason)
+            : undefined
+          return { stream: bridge.auxiliary.stream(kind, modelID, variant, options, fork.plan, tracker) }
         }
         const disposedResponse = () => ({ stream: bridge.createImmediateStopStream("plugin_disposed") })
         if (bridge.disposed) return disposedResponse()
@@ -3690,6 +3820,7 @@ export class SessionBridgeManager {
           recovering = true
           const previous = existingTurn
           existingTurn = s.activeTurn = undefined
+          bridge.finishSteerDiag(previous)
           previous.cancelled = true
           if (missing || changedAgent || changedGuidance) {
             s.relayOwner = undefined

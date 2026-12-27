@@ -35,6 +35,7 @@
   ],
   "scripts": {
     "build": "tsc --noEmit",
+    "notify-diag": "bun src/notify-diag-cli.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },

@@ -13,6 +13,26 @@ import {
   type ToolAttachment,
 } from "./history-sanitizer.js"
 
+export const STEER_INPUT_ORIGINS = [
+  "user",
+  "system",
+  "synthetic",
+  "skill",
+  "checkpoint",
+  "terminal_step",
+  "location",
+  "shell",
+  "other",
+  "unknown",
+] as const
+
+export type SteerInputOrigin = typeof STEER_INPUT_ORIGINS[number]
+
+export interface SteerInputClassification {
+  readonly origin: SteerInputOrigin
+  readonly human: boolean
+}
+
 type RawMessage = {
   readonly id: string
   readonly type: string
@@ -24,7 +44,7 @@ type RawMessage = {
 type Message = LanguageModelV3Prompt[number]
 type ToolMedia = { result: number; size: number; files: { position: number; digest: string }[] }
 type Slot =
-  | { role: "user"; id: string; live: boolean; parts: number; resemblesMedia: boolean; nonHuman?: boolean; instruction?: boolean }
+  | { role: "user"; id: string; origin: SteerInputOrigin; live: boolean; parts: number; resemblesMedia: boolean; nonHuman?: boolean; instruction?: boolean }
   | { role: "assistant"; results: readonly string[] }
   | { role: "tool"; media: ToolMedia[]; results: readonly string[] }
 
@@ -76,12 +96,30 @@ type Delivery = {
   ids: string[]
   users: LanguageModelV3Prompt
   inputs: LanguageModelV3Prompt
+  inputOrigins: SteerInputOrigin[]
+  inputClassifications: ReadonlyMap<string, SteerInputClassification>
   history: LanguageModelV3Prompt
   toolErrorIds?: ReadonlySet<string>
   toolAbortedIds?: ReadonlySet<string>
   toolMedia?: ReadonlyMap<string, ToolAttachment[]>
   toolMediaPositions?: ReadonlyMap<string, number[]>
   harnessContext?: HarnessContext | null
+}
+
+function sourceOrigin(source: RawMessage | undefined): SteerInputOrigin {
+  if (!source) return "unknown"
+  switch (source.type) {
+    case "user":
+    case "system":
+    case "synthetic":
+    case "skill":
+    case "shell":
+      return source.type
+    case "location-switched":
+      return "location"
+    default:
+      return "other"
+  }
 }
 
 function validID(id: unknown): id is string {
@@ -248,6 +286,8 @@ function assistantHistory(row: Extract<Message, { role: "assistant" }>): Message
 function match(slots: Slot[], prompt: LanguageModelV3Prompt, session: Session) {
   const users: LanguageModelV3Prompt = []
   const inputs: LanguageModelV3Prompt = []
+  const inputOrigins: SteerInputOrigin[] = []
+  const inputClassifications = new Map<string, SteerInputClassification>()
   const history: LanguageModelV3Prompt = []
   const ids: string[] = []
   let cursor = 0
@@ -274,6 +314,8 @@ function match(slots: Slot[], prompt: LanguageModelV3Prompt, session: Session) {
         if (!user.content.length) return
         ids.push(slot.id)
         inputs.push(user)
+        inputOrigins.push(slot.origin)
+        inputClassifications.set(slot.id, { origin: slot.origin, human: !slot.nonHuman })
         if (!slot.nonHuman) users.push(user)
       }
     } else if (row.role === "assistant") {
@@ -324,7 +366,9 @@ function match(slots: Slot[], prompt: LanguageModelV3Prompt, session: Session) {
           (human?.role !== "user" || !mediaEnvelope(human.content))) return
     }
   }
-  if (cursor === prompt.length) return { ids, users, inputs, history, toolMedia, toolMediaPositions, ...(skillError && { skillError }) }
+  if (cursor === prompt.length) return {
+    ids, users, inputs, inputOrigins, inputClassifications, history, toolMedia, toolMediaPositions, ...(skillError && { skillError }),
+  }
 }
 
 export class Steering {
@@ -422,7 +466,7 @@ export class Steering {
         if (live && session.sent.has(id)) continue
         if (live) ids.push(id)
         owner.slots.push({ role: "user", id, live, parts: content.length, resemblesMedia: mediaEnvelope(content),
-          nonHuman: true, instruction: system })
+          origin: system ? "system" : "other", nonHuman: true, instruction: system })
         messages[kept++] = { role: "user", content }
         continue
       }
@@ -466,7 +510,7 @@ export class Steering {
           if (human) owner.userIds.push(id)
         }
         owner.slots.push({ role: "user", id, live, parts: m.content.length, resemblesMedia: mediaEnvelope(m.content),
-          nonHuman: !human, instruction: source?.type === "skill" })
+          origin: sourceOrigin(source), nonHuman: !human, instruction: source?.type === "skill" })
       } else if (m.role === "tool") {
         projection?.response(m)
         const media: ToolMedia[] = []
@@ -490,7 +534,7 @@ export class Steering {
     // control, a failed summary or a user-written lookalike into a turn.
     if (automatic && !ids.length && projection?.groups.at(-1)?.checkpoint) {
       projection.groups.at(-1)!.inputID = automatic
-      owner.slots.push({ role: "user", id: automatic, live: true, parts: 1, resemblesMedia: false, nonHuman: true })
+      owner.slots.push({ role: "user", id: automatic, origin: "checkpoint", live: true, parts: 1, resemblesMedia: false, nonHuman: true })
       messages.push({ role: "user", id: automatic, content: [{ type: "text", text: checkpoint }] })
       ids.push(automatic)
     }
@@ -520,7 +564,7 @@ export class Steering {
       const id = `terminal:${resultDigest(JSON.stringify([ids, rows, tail.text]))}`
       if (!session.sent.has(id)) {
         ids.push(id)
-        owner.slots.push({ role: "user", id, live: true, parts: 1, resemblesMedia: false, nonHuman: true })
+        owner.slots.push({ role: "user", id, origin: "terminal_step", live: true, parts: 1, resemblesMedia: false, nonHuman: true })
         messages.push({ role: "user", id, content: [tail] })
       }
     }
@@ -550,7 +594,7 @@ export class Steering {
     const owner = session?.current
     const rejected: Delivery = {
       request, stale: !!request && request !== owner?.number, unverified: true,
-      ids: [], users: [], inputs: [], history: [],
+      ids: [], users: [], inputs: [], inputOrigins: [], inputClassifications: new Map(), history: [],
     }
     const ids = meta?.acpDeliveredUserIds
     if (!session || owner?.number !== request) return rejected

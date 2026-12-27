@@ -223,6 +223,45 @@ Set `ANTIGRAVITY_ACP_TIMING=1` before loading the plugin process (off by default
 
 These timings are local elapsed measurements around ACP I/O; they exclude UI rendering time and local validation that rejects a call before it is sent (for example, a failed authentication precondition). Output is fixed phase labels and integer milliseconds only: no identifiers, paths, content, or error details.
 
+## Mobile notification diagnostics (opt-in)
+
+**Off by default.** One local flag or environment setting enables two separate logs: mobile completion notification `generate` requests and mid-turn follow-up inputs (steering). Ordinary `generate`, `title` and `compaction` requests are excluded. Diagnostics do not change notification behavior or require edits to `opencode.json`.
+
+- **Local flag:** Run `bun run notify-diag -- --enable` from the plugin directory to create an owner-only directory (`0700`) and flag file (`0600`) at `~/.local/state/opencode/antigravity-acp-notify-diag/enabled` or `$XDG_STATE_HOME/opencode/antigravity-acp-notify-diag/enabled`. Run `bun run notify-diag -- --disable` to remove the flag. No restart or settings change is needed.
+- **Process environment:** Set `ANTIGRAVITY_ACP_NOTIFY_DIAG=1` to enable or `ANTIGRAVITY_ACP_NOTIFY_DIAG=0` to force off even with the flag present. To override the directory, set `ANTIGRAVITY_ACP_NOTIFY_DIAG_DIR` for both the plugin and CLI to an absolute path without `..` or symlinks.
+
+### Recent attempts / 최근 알림 진단 요약 보기
+
+```bash
+bun run notify-diag                # 최근 20건 요약 보기
+bun run notify-diag -- --steer     # 진행 중인 턴의 후속 입력만 보기
+bun run notify-diag -- --all       # 알림과 후속 입력 모두 보기
+bun run notify-diag -- --limit 50  # 최근 50건 보기 (최대 200건)
+bun run notify-diag -- --json      # JSON 형식 요약 (로컬 경로와 원문 제외)
+bun run notify-diag -- --status    # 현재 활성화 상태 확인
+bun run notify-diag -- --enable    # 진단 켜기 (플래그 생성)
+bun run notify-diag -- --disable   # 진단 끄기 (플래그 삭제)
+```
+
+**Steering:** `origin=user` alone counts as `human`; other origins are host-generated or unknown. Compare `writeState` with `replyState`: `write_confirmed` ≠ `completed`. Transport acceptance does not confirm completion. `superseded_cancelled` is an earlier request replaced by a newer one, not a failure. For failures, check `failureStage` and the allowlisted `peerRpcCode` when available. `--limit` and `--json` work with both views.
+
+| Fields | How to read them | 확인할 내용 |
+| :--- | :--- | :--- |
+| `mode`, `fallbackReason` | Native `fork` or full history `replay`, and why replay was used. | 세션을 분기했는지, 대신 전체 기록을 다시 보냈다면 그 이유가 무엇인지 확인합니다. |
+| `elapsedMs`, `forkSetupMs`, `promptMs`, `stage` | Compare total, fork setup and prompt times to locate delays or interruptions. | 전체·분기 준비·프롬프트 처리 시간과 마지막 단계를 보고 어디서 지연되거나 중단됐는지 확인합니다. |
+| `outcome`, `replyFormat`, `failureReason` | Check the attempt result, reply classification and cause of failure separately. | 시도 결과와 응답 형식, 실패 원인을 구분해서 봅니다. |
+
+- `replyFormat`: `valid_notification`, `notify_false`, `invalid_json`, `missing_fields`, `empty_fields`, `no_json_object`.
+- `failureReason` examples / 예시: `quota_429`, `permission_403`, `acp_timeout`, `abort_timeout`, `consumer_cancelled`, `stop_refusal`, `invalid_tool_activity`.
+
+**Generated ≠ delivered.** `outcome=generated` with `replyFormat=valid_notification` means only that Antigravity ACP produced valid notification JSON. It does not confirm downstream encryption, relay HTTP POST or iOS delivery. 유효한 알림 JSON을 생성했다는 뜻일 뿐, 암호화나 릴레이 전송, iOS 수신 성공을 보장하지 않습니다.
+
+**Suspected ≠ verified.** For `outcome=consumer_cancelled` at 28 seconds or more, `inferredReason=suspected_consumer_timeout` is an inference based on the 30-second mobile timeout. Only a directly observed `TimeoutError` abort reason or ACP timeout yields `inferredReason=verified_timeout`. 요청한 쪽에서 28초 이후에 취소했다면 30초 제한에 걸렸을 가능성이 있다는 뜻입니다. 중단 사유가 `TimeoutError`이거나 ACP 시간 초과를 직접 확인한 경우에만 시간 초과로 확정합니다.
+
+**Privacy and storage:** Records contain only UTC timestamps, an 8-hex-character attempt ID, a 12-hex-character SHA-256 session hash for correlation, integer counts and milliseconds, booleans and fixed allowlisted categories and RPC codes. Diagnostics never write or print free text, titles, bodies, prompts, replies, raw session IDs, filesystem paths, headers, secrets, URLs or raw errors. Owner-only storage (`0700` directory, `0600` files) rejects symlinks and hardlinks (`O_NOFOLLOW`, `nlink === 1`). `events.jsonl` and `steer-events.jsonl` rotate independently to `events.1.jsonl` and `steer-events.1.jsonl` (256 KiB per file). Diagnostic I/O errors do not affect generation or steering.
+
+**Downstream observation (design only):** If ACP reports `generated` and `valid_notification` but iOS still shows `"Finished."` or no alert, checking parsing and relay status would require a separate optional local wrapper around the upstream notification plugin. It would proxy `ctx` without duplicating prompt or encryption logic. This wrapper is intentionally not implemented because it would require changing the plugin configuration in `opencode.json`.
+
 ## Development
 
 ```bash
