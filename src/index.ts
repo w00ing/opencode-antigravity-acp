@@ -10,6 +10,7 @@ import {
   needsHostedToolLookup,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
+  type AuxiliaryKind,
 } from "./history-sanitizer.js"
 import { GuidanceError, harnessPersona, systemUpdate } from "./harness-persona.js"
 import { AcpRpc } from "./rpc.js"
@@ -238,9 +239,14 @@ export default Plugin.define({
 
       // Side requests have no live relay. Retain their system text and
       // visible transcript; historical calls are evidence, not dispatches.
-      const auxiliaryInput = (input: SessionRequest | SessionContext, compaction = false) =>
+      const auxiliaryInput = (input: SessionRequest | SessionContext, kind: AuxiliaryKind) =>
         Effect.gen(function* () {
           if (input.model.providerID !== ACP_PROVIDER_ID) return yield* sanitizeOtherProvider(input)
+          const compaction = kind === "compaction"
+          const auxAgent = "agent" in input && typeof input.agent === "string" ? input.agent : undefined
+          const preHistory = kind !== "title"
+            ? bridge.snapshotAuxiliaryHistory(kind, input.messages.filter(m => !auxiliaryLocalStatus(m)).map(visibleAuxiliaryRow))
+            : undefined
           input.options ??= {}
           if ("agent" in input && typeof input.agent === "string") {
             const get = ctx.agent?.get
@@ -299,10 +305,15 @@ export default Plugin.define({
               ? [{ role, id: m.id, content }]
               : [{ role, id: m.id, content: content.filter(p => p.type !== "tool-result") }]
           })
+          if (kind !== "title" && input.options.acpAuxiliaryInvalid !== true) {
+            input.options.acpAuxFork = preHistory
+              ? (bridge.stageAuxiliaryFork(kind, auxAgent, preHistory, input.messages) ?? -1)
+              : -1
+          }
         })
-      yield* ctx.session.hook("compaction", input => auxiliaryInput(input, true))
-      yield* ctx.session.hook("generate", input => auxiliaryInput(input))
-      yield* ctx.session.hook("title", input => auxiliaryInput(input))
+      yield* ctx.session.hook("compaction", input => auxiliaryInput(input, "compaction"))
+      yield* ctx.session.hook("generate", input => auxiliaryInput(input, "generate"))
+      yield* ctx.session.hook("title", input => auxiliaryInput(input, "title"))
 
       // Pass exact sessionID, request kind, and selected variant into LanguageModelV3.doStream via headers
       yield* ctx.session.hook(

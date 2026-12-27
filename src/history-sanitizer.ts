@@ -381,23 +381,41 @@ export function auxiliaryBlocks(kind: AuxiliaryKind, prompt: LanguageModelV3Prom
   return renderAuxiliary(kind, prompt, true)
 }
 
+function auxiliaryRowBlocks(row: Exclude<LanguageModelV3Prompt[number], { role: "system" }>, media: boolean) {
+  const blocks: AcpContentBlock[] = []
+  for (const part of row.content) {
+    if (isLocalStatusPart(part)) continue
+    if (part.type === "text") blocks.push({ type: "text", text: part.text })
+    if (media && part.type === "file") blocks.push(toolAttachment(part.mediaType, part.data, part.filename))
+    if (part.type === "tool-result") {
+      const result = formatToolResultOutput(part.output)
+      if (media && result.blocks) blocks.push(...result.blocks)
+      else blocks.push({ type: "text", text: result.text })
+    }
+  }
+  return blocks
+}
+
+/** Raw user suffix, including any Core reminder, in original order. */
+export function auxiliaryRequestBlocks(rows: LanguageModelV3Prompt): AcpContentBlock[] {
+  const blocks: AcpContentBlock[] = []
+  for (const row of rows) {
+    if (row.role !== "user") return []
+    const content = auxiliaryRowBlocks(row, true)
+    if (!content.some(b => b.type !== "text" || b.text.trim())) return []
+    if (blocks.length) blocks.push({ type: "text", text: "\n\n" })
+    blocks.push(...content)
+  }
+  return blocks
+}
+
 function renderAuxiliary(kind: AuxiliaryKind, prompt: LanguageModelV3Prompt, media: boolean): AcpContentBlock[] {
   const rows = prompt.filter(row => row.role !== "system")
   if (rows.at(-1)?.role !== "user") return []
   const turns: { role: string; blocks: AcpContentBlock[] }[] = []
   for (const row of rows) {
     if (isLocalStatusMessage(row)) continue
-    const blocks: AcpContentBlock[] = []
-    for (const part of row.content) {
-      if (isLocalStatusPart(part)) continue
-      if (part.type === "text") blocks.push({ type: "text", text: part.text })
-      if (media && part.type === "file") blocks.push(toolAttachment(part.mediaType, part.data, part.filename))
-      if (part.type === "tool-result") {
-        const result = formatToolResultOutput(part.output)
-        if (media && result.blocks) blocks.push(...result.blocks)
-        else blocks.push({ type: "text", text: result.text })
-      }
-    }
+    const blocks = auxiliaryRowBlocks(row, media)
     if (!media && blocks.length) {
       const text = blocks.flatMap(b => b.type === "text" ? [b.text] : []).join("\n")
       blocks.length = 0
@@ -475,9 +493,9 @@ function splitText(text: string, budget: number): string[] {
  * each fit `budget`. Order is preserved and the request stays in the last
  * message. Every message but the last carries a note that more follows, so
  * the model neither answers the partial history nor loses the request. */
-export function auxiliaryMessages(blocks: AcpContentBlock[], budget = AUXILIARY_MESSAGE_BYTES): AcpContentBlock[][] {
+export function auxiliaryMessages(blocks: readonly AcpContentBlock[], budget = AUXILIARY_MESSAGE_BYTES): AcpContentBlock[][] {
   const total = blocks.reduce((sum, block) => sum + blockBytes(block), 0)
-  if (total <= budget) return blocks.length ? [blocks] : []
+  if (total <= budget) return blocks.length ? [[...blocks]] : []
   const room = budget - 400
   const chunks: AcpContentBlock[][] = []
   let current: AcpContentBlock[] = []

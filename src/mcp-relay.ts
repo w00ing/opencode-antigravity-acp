@@ -176,6 +176,7 @@ interface McpRelayHandlers {
   // Fresh per provision, even when reusing the same OpenCode session ID.
   readonly sessionOwner?: (sessionID: string) => object | undefined
   readonly turnOwner?: (sessionID: string) => object | undefined
+  readonly onRejectedToolCall?: (sessionID: string, owner: object) => void
   // Claim a validated non-notification tools/call immediately before dispatch.
   readonly claimRequest?: (sessionID: string, owner: object, id: string | number) => boolean
   readonly getTools: (sessionID: string) => McpToolDescriptor[]
@@ -448,6 +449,9 @@ export class McpRelayServer {
       // identities at receipt and dispatch; the root credential never suffices.
       if (method === "tools/call" && (this.handlers.sessionOwner || this.handlers.turnOwner)) {
         if (!owner || !turn || turn !== this.handlers.turnOwner?.(sessionID)) {
+          if (owner) {
+            try { this.handlers.onRejectedToolCall?.(sessionID, owner) } catch {}
+          }
           return this.unauthorized(res)
         }
       }

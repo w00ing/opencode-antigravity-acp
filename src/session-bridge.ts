@@ -8,7 +8,8 @@ import type {
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin/effect"
-import { createHash } from "node:crypto"
+import type { SessionRequestMessage } from "@opencode/plugin/effect/session"
+import { createHash, randomUUID } from "node:crypto"
 import { DateTime, Effect } from "effect"
 import {
   AcpProcess,
@@ -26,6 +27,7 @@ import {
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
   type AcpElicitationResponse,
+  type AcpMcpServerHttp,
   type AcpPermissionOutcome,
   type AcpPermissionRequestParams,
   type AcpProcessOptions,
@@ -33,19 +35,23 @@ import {
   type AcpSessionUpdate,
 } from "./acp-client.js"
 import { AcpSessionConfig, findConfigOption } from "./acp-config.js"
-import { AuxiliaryRequests } from "./auxiliary.js"
+import { AuxiliaryRequests, type AuxiliaryForkPlan } from "./auxiliary.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
+  auxiliaryRequestBlocks,
+  auxiliarySystem,
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
   toolAttachment,
   missingMedia,
   hasUnseenNonAcpAssistantHistory,
   isLocalStatusMessage,
+  sanitizeForAcpModel,
+  type AuxiliaryKind,
 } from "./history-sanitizer.js"
 import { verifyHarnessProfile, harnessProfileId } from "./harness-profile.js"
-import { GuidanceError } from "./harness-persona.js"
+import { GuidanceError, instructionTransportError } from "./harness-persona.js"
 import {
   McpRelayServer,
   mcpSchemaSafe,
@@ -55,8 +61,9 @@ import {
 } from "./mcp-relay.js"
 import { Steering } from "./steering.js"
 import {
+  auxiliaryPromptHistoryMatch, buildAuxiliaryHistory, loweredRowFingerprint, matchAuxiliaryHistory, projectedRowFingerprint,
   decision, historyBlocks, replyCheckpoint, snapshot, validMessageID, restoreRecord,
-  type Frame, type RecordState,
+  type AuxiliaryForkMatch, type AuxiliaryHistoryGroup, type Frame, type RecordState,
 } from "./history-sync.js"
 import {
   elicitationToQuestions,
@@ -181,6 +188,17 @@ interface SessionContextSnapshot {
   readonly mcpSafeToOriginal: Map<string, string>
   readonly mcpDescriptors: McpToolDescriptor[]
   readonly unavailableSchemas?: readonly string[]
+}
+
+interface AuxiliaryHistorySnapshot {
+  readonly groups: readonly AuxiliaryHistoryGroup[]
+}
+
+interface StagedAuxFork {
+  readonly kind: "generate" | "compaction"
+  readonly agent: string
+  readonly groups: readonly AuxiliaryHistoryGroup[]
+  readonly rowFingerprints: readonly string[]
 }
 
 interface SessionPublicState {
@@ -381,6 +399,12 @@ interface BridgeSession {
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const HANDOFF_STORAGE_KEY_PREFIX = "antigravity-acp:handoff:"
 const digest = (text: string) => createHash("sha256").update(text).digest("hex")
+
+// Domain-separated from the legacy rendered-persona profile. Includes
+// the verified template version and digest even for an empty persona.
+function agentIdentity(agent: string): string {
+  return digest(harnessProfileId(JSON.stringify(["agent", agent])))
+}
 
 // Persist only fingerprints, never the persona or host event contents.
 interface GuidanceReceipt {
@@ -805,6 +829,13 @@ export class SessionBridgeManager {
   private discoverModelsFn: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
   private readonly auxiliary = new AuxiliaryRequests(options => this.createProcFn(options), buildUsage, requestFailure)
+  private readonly sideRelays = new Map<string, {
+    readonly owner: object
+    readonly tools: readonly McpToolDescriptor[]
+    readonly onRejectedCall: () => void
+  }>()
+  private readonly auxForkStages = new Map<number, StagedAuxFork>()
+  private auxForkSeq = 0
   private disposed = false
   private activeProcs = new Set<AcpProcess>()
   private intentionallyDisposed = new WeakSet<AcpProcess>()
@@ -831,6 +862,8 @@ export class SessionBridgeManager {
     this.catalog = this.cache.models ?? []
     this.mcpRelay = new McpRelayServer({
       sessionOwner: (sessionID) => {
+        const side = this.sideRelays.get(sessionID)
+        if (side) return this.disposed ? undefined : side.owner
         const s = this.sessions.get(sessionID)
         // Session initialization itself needs tools/list before installation.
         const proc = s?.startProc ?? s?.proc
@@ -838,11 +871,17 @@ export class SessionBridgeManager {
         return s.relayOwner
       },
       turnOwner: (sessionID) => {
+        if (this.sideRelays.has(sessionID)) return undefined
         const s = this.sessions.get(sessionID)
         if (!s?.relayOwner || !this.liveTurn(s)) return
         return s.settlingOwner?.harnessStep
       },
+      onRejectedToolCall: (sessionID, owner) => {
+        const side = this.sideRelays.get(sessionID)
+        if (side && side.owner === owner) side.onRejectedCall()
+      },
       claimRequest: (sessionID, owner, id) => {
+        if (this.sideRelays.has(sessionID)) return false
         const current = this.sessions.get(sessionID)?.relayOwner
         const ids = current?.provision.requestIds
         // Never evict claims while the provision's credential is valid.
@@ -851,16 +890,21 @@ export class SessionBridgeManager {
         return true
       },
       getTools: (sessionID) => {
+        const side = this.sideRelays.get(sessionID)
+        // The relay types this as mutable but only reads and compares catalog identity.
+        if (side) return side.tools as McpToolDescriptor[]
         const p = this.sessions.get(sessionID)?.relayOwner?.provision
         return p ? (p.offered ?? p.catalog).descriptors : []
       },
       catalogChanged: (sessionID) => {
+        if (this.sideRelays.has(sessionID)) return false
         const p = this.sessions.get(sessionID)?.relayOwner?.provision
         if (!p?.offered || p.notified) return false
         p.notified = true
         return true
       },
       toolsListed: (sessionID, owner, tools) => {
+        if (this.sideRelays.has(sessionID)) return
         const s = this.sessions.get(sessionID)
         const p = s?.relayOwner?.provision
         if (!s || !p || s.relayOwner !== owner ||
@@ -883,8 +927,14 @@ export class SessionBridgeManager {
           s.acpToolsSignature = next.signature
         }
       },
-      callTool: (sessionID, toolName, args, signal) =>
-        this.handleIncomingMcpCall(sessionID, toolName, args, signal),
+      callTool: (sessionID, toolName, args, signal) => {
+        const side = this.sideRelays.get(sessionID)
+        if (side) {
+          side.onRejectedCall()
+          return Promise.reject(new Error("Antigravity side requests cannot execute tools."))
+        }
+        return this.handleIncomingMcpCall(sessionID, toolName, args, signal)
+      },
     })
   }
 
@@ -1016,9 +1066,7 @@ export class SessionBridgeManager {
   }
 
   private launchIdentity(s: BridgeSession): string {
-    // Domain-separated from the legacy rendered-persona profile. Includes
-    // the verified template version and digest even for an empty persona.
-    return digest(harnessProfileId(JSON.stringify(["agent", s.contextSnapshot?.agent ?? ""])))
+    return agentIdentity(s.contextSnapshot?.agent ?? "")
   }
 
   // The host may move an existing session. Do not reuse an in-memory
@@ -1611,6 +1659,8 @@ export class SessionBridgeManager {
   async disposeAll(): Promise<void> {
     this.disposed = true
     this.auxiliary.dispose()
+    this.sideRelays.clear()
+    this.auxForkStages.clear()
     this.steering.clear()
     // Close readers before the first await. Initializing processes are
     // already tracked, so dispose them without waiting for RPCs to finish.
@@ -3382,6 +3432,155 @@ export class SessionBridgeManager {
     })
   }
 
+  snapshotAuxiliaryHistory(
+    kind: "generate" | "compaction",
+    messages: readonly SessionRequestMessage[],
+  ): AuxiliaryHistorySnapshot | undefined {
+    const copy = messages.map(m => ({ ...m, content: [...m.content] })) as SessionRequestMessage[]
+    sanitizeForAcpModel(copy)
+    if (kind === "generate" && (copy.length < 2 || copy.at(-1)?.role !== "user")) return
+    const historyRows = kind === "generate" ? copy.slice(0, -1) : copy
+    const groups = buildAuxiliaryHistory(historyRows)
+    return groups.length ? { groups } : undefined
+  }
+
+  stageAuxiliaryFork(
+    kind: "generate" | "compaction",
+    agent: string | undefined,
+    snapshot: AuxiliaryHistorySnapshot,
+    renderedMessages: readonly SessionRequestMessage[],
+  ): number | undefined {
+    if (this.disposed) return
+    if (kind === "generate" && (renderedMessages.length < 2 || renderedMessages.at(-1)?.role !== "user")) return
+    const historyRendered = kind === "generate" ? renderedMessages.slice(0, -1) : renderedMessages
+    if (!historyRendered.length) return
+    const rowFingerprints = historyRendered.map(projectedRowFingerprint)
+    const token = ++this.auxForkSeq
+    // Core reuses the prepared request for a nudged compaction retry. Evict
+    // by insertion order only, never consume a stage on the first doStream.
+    this.auxForkStages.set(token, { kind, agent: agentIdentity(agent ?? ""), groups: snapshot.groups, rowFingerprints })
+    if (this.auxForkStages.size > 64) this.auxForkStages.delete(this.auxForkStages.keys().next().value!)
+    return token
+  }
+
+  private resolveAuxiliaryFork(
+    kind: AuxiliaryKind,
+    sessionID: string | undefined,
+    options: LanguageModelV3CallOptions,
+  ): AuxiliaryForkPlan | undefined {
+    if (this.disposed) return
+    if (kind !== "generate" && kind !== "compaction") return
+    if (!nonBlank(sessionID)) return
+    if (options.providerOptions?.[ACP_PROVIDER_ID]?.acpAuxiliaryInvalid === true) return
+    const s = this.sessions.get(sessionID)
+    if (!s) return
+    if (!s.proc || s.proc.isClosed || !this.activeProcs.has(s.proc) || !nonBlank(s.acpSessionId)) return
+    if (s.proc.supportsFork !== true || s.proc.supportsHttpMcp === false) return
+    if (s.activeTurn || s.stopSetup || s.foregroundCount || s.startLock || s.startProc || s.resetLock ||
+        s.settlingPrompt || s.settlingOwner || s.pendingModelChange || s.verifyReset) return
+    if (s.pendingFreshHandoff || s.deferredSessionId || s.forceFreshStart) return
+    if (!s.sync || s.sync.interrupted || !s.sync.groups.length) return
+    if (!s.guidance || s.guidance.partial) return
+    if (!s.contextSnapshot) return
+    let expectedProfile: string
+    try {
+      expectedProfile = harnessProfileId(s.contextSnapshot.systemText)
+    } catch {
+      return
+    }
+    if (s.profile !== expectedProfile) return
+    const auxiliaryContext = auxiliarySystem(options.prompt)
+    if (instructionTransportError(auxiliaryContext)) return
+    if (digest(auxiliaryContext) !== s.guidance.baseline) return
+
+    const token = options.providerOptions?.[ACP_PROVIDER_ID]?.acpAuxFork
+    const staged = typeof token === "number" ? this.auxForkStages.get(token) : undefined
+    let match: AuxiliaryForkMatch | undefined
+    let suffixRows: LanguageModelV3Prompt | undefined
+    if (staged) {
+      if (staged.kind !== kind) return
+      if (staged.agent !== s.guidance.agent) return
+      const nonSystemRows = options.prompt.filter(r => r.role !== "system" && !isLocalStatusMessage(r))
+      let prefixRows = 0
+      while (prefixRows < staged.rowFingerprints.length && prefixRows < nonSystemRows.length &&
+          loweredRowFingerprint(nonSystemRows[prefixRows]) === staged.rowFingerprints[prefixRows]) {
+        prefixRows++
+      }
+      if (kind === "generate") {
+        if (prefixRows !== staged.rowFingerprints.length || nonSystemRows.length !== prefixRows + 1 ||
+            nonSystemRows[prefixRows].role !== "user") return
+        suffixRows = [nonSystemRows[prefixRows]]
+        match = matchAuxiliaryHistory(staged.groups, s.sync)
+      } else {
+        if (!prefixRows || nonSystemRows.length <= prefixRows) return
+        const tail = nonSystemRows.slice(prefixRows)
+        if (!tail.every(r => r.role === "user")) return
+        if (prefixRows === staged.rowFingerprints.length) {
+          match = matchAuxiliaryHistory(staged.groups, s.sync)
+        } else if (staged.rowFingerprints.length === staged.groups.length) {
+          // Core can trim history with withoutTail. A shorter prefix is
+          // mappable only when rendered rows correspond one-to-one to groups.
+          const hasWrappedUser = (rows: LanguageModelV3Prompt) => rows.some(row =>
+            row.role === "user" && row.content.some(p => p.type === "text" && p.text.startsWith("<user>\n")),
+          )
+          if (tail.length > 2 || hasWrappedUser(tail)) return
+          match = matchAuxiliaryHistory(staged.groups.slice(0, prefixRows), s.sync)
+        } else return
+        suffixRows = tail
+      }
+    } else {
+      if (typeof token === "number") return
+      if (s.guidance.agent !== agentIdentity("")) return
+      const direct = auxiliaryPromptHistoryMatch(kind, options.prompt, s.sync)
+      if (!direct) return
+      match = direct.match
+      suffixRows = direct.suffix
+    }
+    if (!match || !suffixRows?.length) return
+    const suffixBlocks = auxiliaryRequestBlocks(suffixRows)
+    if (!suffixBlocks.length) return
+    const prompt = match.catchUp.length
+      ? [...match.catchUp, { type: "text" as const, text: "\n\n" }, ...suffixBlocks]
+      : suffixBlocks
+
+    // Capture the binding and catalog before the worker starts. Its relay
+    // owns a separate discovery credential and never acquires a turn.
+    const sourceSessionId = s.acpSessionId
+    const cwd = s.cwd
+    const harnessContext = s.contextSnapshot.systemText
+    const tools = s.relayOwner?.provision
+      ? s.relayOwner.provision.catalog.descriptors
+      : s.contextSnapshot.mcpDescriptors
+    const frozenTools = Object.freeze([...tools])
+    return {
+      sourceSessionId,
+      cwd,
+      harnessContext,
+      forkPoint: match.forkPoint,
+      prompt,
+      acquireRelay: async (onRejectedCall) => {
+        if (this.disposed) throw new PluginDisposedError()
+        if (await this.sessionDirectory(s) !== cwd) throw new AcpPreflightError(PROJECT_CHANGED)
+        if (this.disposed) throw new PluginDisposedError()
+        this.preflight(cwd)
+        await this.mcpRelay.start()
+        if (this.disposed) throw new PluginDisposedError()
+        const routeKey = `aux-fork-${randomUUID()}`
+        this.sideRelays.set(routeKey, { owner: {}, tools: frozenTools, onRejectedCall })
+        const servers: readonly AcpMcpServerHttp[] = [{
+          type: "http",
+          name: "oc",
+          url: this.mcpRelay.urlForSession(routeKey),
+          headers: this.mcpRelay.authHeaders(routeKey),
+        }]
+        return {
+          servers,
+          release: () => { this.sideRelays.delete(routeKey) },
+        }
+      },
+    }
+  }
+
   createLanguageModel(modelID: string): LanguageModelV3 {
     const bridge = this
     return {
@@ -3400,7 +3599,9 @@ export class SessionBridgeManager {
         const kind = hdrs["x-opencode-request-kind"]
         // Side requests must never attach to the interactive session.
         if (kind === "title" || kind === "generate" || kind === "compaction") {
-          return { stream: bridge.auxiliary.stream(kind, modelID, variant, options) }
+          const sid = typeof hdrs["x-opencode-session-id"] === "string" ? hdrs["x-opencode-session-id"] : undefined
+          const forkPlan = bridge.resolveAuxiliaryFork(kind, sid, options)
+          return { stream: bridge.auxiliary.stream(kind, modelID, variant, options, forkPlan) }
         }
         const disposedResponse = () => ({ stream: bridge.createImmediateStopStream("plugin_disposed") })
         if (bridge.disposed) return disposedResponse()
