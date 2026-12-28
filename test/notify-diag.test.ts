@@ -65,7 +65,10 @@ test('salted hash and safe state paths', () => {
     expect(d.resolveNotifyDiagDir({ HOME: root, XDG_STATE_HOME: bad })).toBe(join(root, '.local/state/opencode/antigravity-acp-notify-diag'))
   }
 })
-const start: d.NotifyDiagStartEvent = { v: 1, event: 'start', ts: '2026-01-01T00:00:00.000Z', attemptId: 'abc12345', sessionHash: 'none', triggerStatus: 'failed', decideMode: true, plannedMode: 'fork', fallbackReason: 'none', promptRows: 2 }
+const start: d.NotifyDiagStartEvent = {
+  v: 1, event: 'start', ts: '2026-01-01T00:00:00.000Z', attemptId: 'abc12345', sessionHash: 'none',
+  triggerStatus: 'failed', decideMode: true, plannedMode: 'fork', fallbackReason: 'none', stageMismatchReason: 'none', promptRows: 2,
+}
 const write = (event: d.NotifyDiagEvent = start) => d.writeNotifyDiagEvent(event, { env, maxBytes: 1 })
 test('owner-only flag and env precedence', () => {
   expect(d.getNotifyDiagStatus(env)).toEqual({ enabled: false, source: 'default_off', dir, flagFile: flag, logFile: log })
@@ -278,6 +281,93 @@ function runCli(...args: string[]) {
   try { return { code: runNotifyDiagCli(args, env), output: output.join('\n') } } finally { console.log = original }
 }
 const cli = (...args: string[]) => runCli(...args).output
+const mismatch = { detected, plannedMode: 'replay', promptRows: 2, fallbackReason: 'stage_mismatch' } as const
+test('allowlisted stage mismatch categories round-trip and count once per attempt', () => {
+  const reasons = ['none', 'missing_token', 'sentinel', 'evicted_token', 'kind_or_agent', 'row_count', 'final_role', 'row_fingerprint'] as const
+  for (const stageMismatchReason of reasons) {
+    const t = d.createNotifyAttemptTracker({ ...mismatch, stageMismatchReason }, { env })
+    t.recordStart()
+    t.noteForkFallback('stage_mismatch')
+    t.finishSuccess('{"notify":false}')
+  }
+  const { events, skippedMalformedLines } = d.readNotifyDiagEvents({ env })
+  expect(skippedMalformedLines).toBe(0)
+  expect(events.map(e => [e.event, e.stageMismatchReason])).toEqual(reasons.flatMap(r => [['start', r], ['finish', r]]))
+  expect(fs.readFileSync(log, 'utf8').match(/"stageMismatchReason":/g)).toHaveLength(2 * reasons.length)
+  const report = d.buildNotifyDiagReport(events)
+  expect(report.countsByStageMismatchReason).toEqual(Object.fromEntries(reasons.map(r => [r, 1])))
+  const text = d.formatNotifyDiagReport(report, d.getNotifyDiagStatus(env))
+  expect(text).toContain(`스테이지 불일치 사유: ${reasons.map(r => `${r}=1`).join(' ')}`)
+  expect(text).toContain('fallbackReason stageMismatchReason stage outcome')
+  for (const reason of reasons) expect(text).toContain(`stage_mismatch ${reason} completed generated`)
+})
+test('irrelevant, missing, invalid and superseded tracker subreasons become none', () => {
+  for (const input of [mismatch, { ...mismatch, stageMismatchReason: secret as never },
+    { ...mismatch, fallbackReason: 'history_mismatch', stageMismatchReason: 'row_count' } as const]) {
+    const t = d.createNotifyAttemptTracker(input, { env })
+    t.recordStart(); t.finishAborted(null)
+  }
+  expect(events().map(e => e.stageMismatchReason)).toEqual(Array(6).fill('none'))
+  const t = d.createNotifyAttemptTracker({ ...mismatch, stageMismatchReason: 'final_role' }, { env })
+  t.recordStart(); t.noteForkFallback('fork_setup_failed'); t.finishAborted(null)
+  expect(events().slice(-2).map(e => e.stageMismatchReason)).toEqual(['final_role', 'none'])
+  expect(fs.readFileSync(log, 'utf8')).not.toContain(secret)
+})
+test('legacy v1 starts and finishes without a subreason normalize to none', () => {
+  const t = d.createNotifyAttemptTracker({ ...mismatch, stageMismatchReason: 'sentinel' }, { env })
+  t.recordStart(); t.finishAborted(null)
+  const legacy = events().map(({ stageMismatchReason: _, ...event }) => event)
+  expect(legacy).toHaveLength(2)
+  fs.writeFileSync(log, legacy.map(event => JSON.stringify(event)).join('\n') + '\n')
+  const result = d.readNotifyDiagEvents({ env })
+  expect(result.skippedMalformedLines).toBe(0)
+  expect(result.events).toEqual(legacy.map(event => ({ ...event, stageMismatchReason: 'none' })))
+  expect(d.buildNotifyDiagReport(result.events).countsByStageMismatchReason).toEqual({ none: 1 })
+})
+test('invalid own subreasons cannot enter logs, counts or formatted rows', () => {
+  tracker().finishAborted(null)
+  const original = fs.readFileSync(log, 'utf8')
+  const report = d.buildNotifyDiagReport([start])
+  const malformed: string[] = []
+  for (const event of [start, last()]) {
+    for (const stageMismatchReason of [secret, '/Users/private/file', 'ses_private123', undefined, null, 987654321]) {
+      const bad = { ...event, fallbackReason: 'stage_mismatch', stageMismatchReason }
+      expect(write(bad as never)).toBeFalse()
+      expect(d.buildNotifyDiagReport([bad as never])).toMatchObject({ totalAttempts: 0, skippedMalformedLines: 1 })
+      // JSON.stringify omits undefined, which would accidentally create a valid legacy record.
+      malformed.push(stageMismatchReason === undefined
+        ? JSON.stringify(event).replace('"stageMismatchReason":"none"', '"stageMismatchReason":undefined')
+        : JSON.stringify(bad))
+      const tampered = {
+        ...report, recent: [{ ...report.recent[0], stageMismatchReason }],
+        countsByStageMismatchReason: { [String(stageMismatchReason)]: 1 },
+      }
+      const text = d.formatNotifyDiagReport(tampered as never, d.getNotifyDiagStatus(env))
+      expect(text).not.toContain(start.attemptId)
+      expect(text).not.toContain(String(stageMismatchReason))
+    }
+  }
+  expect(fs.readFileSync(log, 'utf8')).toBe(original)
+  fs.appendFileSync(log, malformed.join('\n') + '\n')
+  const result = d.readNotifyDiagEvents({ env })
+  expect(result.skippedMalformedLines).toBe(malformed.length)
+  expect(result.events).toHaveLength(1)
+})
+test('pending is report-only and distinct from a recorded pre-start abort', () => {
+  const t = tracker()
+  t.recordStart()
+  expect(JSON.parse(cli('--json')).report.recent[0]).toMatchObject({ stage: 'pending', outcome: 'started' })
+  expect(cli()).toContain(' pending started ')
+  expect(cli()).not.toContain('pre_start')
+  t.finishAborted(null)
+  expect(JSON.parse(cli('--json')).report.recent[0]).toMatchObject({ stage: 'pre_start', outcome: 'aborted' })
+  expect(cli()).toContain(' pre_start aborted ')
+  const invalid = { ...last(), stage: 'pending' }
+  expect(write(invalid as never)).toBeFalse()
+  fs.appendFileSync(log, JSON.stringify(invalid) + '\n')
+  expect(d.readNotifyDiagEvents({ env }).skippedMalformedLines).toBe(1)
+  for (const term of ['stageMismatchReason', 'stage: pending', 'pre_start']) expect(cli('--help')).toContain(term)
+})
 test('CLI validates limits, prioritizes help and reports status and toggle results as JSON', () => {
   for (const value of ['', '   ', '0', '-1', '1.2', '1e2']) expect(runCli('--limit', value).code).toBe(2)
   for (const help of ['--help', '-h']) expect(runCli('--steer', '--all', help)).toEqual({ code: 0, output: cli('--help') })
@@ -298,7 +388,8 @@ test('pairing, counts over all attempts, newest first, no paths or user text in 
   const report = d.buildNotifyDiagReport(events(), { limit: 0, skippedMalformedLines: 2 })
   expect(report).toMatchObject({ totalAttempts: 2, skippedMalformedLines: 2, countsByOutcome: { generated: 1, started: 1 }, countsByMode: { fork: 2 }, countsByReplyFormat: { notify_false: 1 }, countsByFailureReason: { none: 2 }, countsByInferredReason: { none: 2 }, countsByFallbackReason: { none: 2 } })
   expect(report.recent).toHaveLength(1)
-  expect(report.recent[0].outcome).toBe('started')
+  expect(report.recent[0]).toMatchObject({ outcome: 'started', stage: 'pending', stageMismatchReason: 'none' })
+  expect(report.countsByStageMismatchReason).toEqual({ none: 2 })
   const many = Array.from({ length: 205 }, (_, i) => ({ ...start, attemptId: i.toString(16).padStart(8, '0') }))
   expect(d.buildNotifyDiagReport(many).recent).toHaveLength(20)
   expect(d.buildNotifyDiagReport(many, { limit: 300 }).recent).toHaveLength(200)

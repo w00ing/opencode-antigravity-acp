@@ -38,7 +38,7 @@ import { AcpSessionConfig, findConfigOption } from "./acp-config.js"
 import { AuxiliaryRequests, type AuxiliaryForkPlan } from "./auxiliary.js"
 import {
   createNotifyAttemptTracker, detectMobileNotificationPrompt, isNotifyDiagEnabled,
-  type NotifyDiagOptions, type NotifyForkFallbackReason,
+  type NotifyDiagOptions, type NotifyForkFallbackReason, type NotifyStageMismatchReason,
 } from "./notify-diag.js"
 import { createSteerBatchTracker, isSteerDiagEnabled, type SteerItemTracker } from "./steer-diag.js"
 import { logNativeTool } from "./debug-tools-log.js"
@@ -3564,8 +3564,13 @@ export class SessionBridgeManager {
     kind: AuxiliaryKind,
     sessionID: string | undefined,
     options: LanguageModelV3CallOptions,
-  ): { readonly plan?: AuxiliaryForkPlan; readonly fallbackReason: NotifyForkFallbackReason } {
-    const fallback = (fallbackReason: NotifyForkFallbackReason) => ({ fallbackReason })
+  ): {
+    readonly plan?: AuxiliaryForkPlan
+    readonly fallbackReason: NotifyForkFallbackReason
+    readonly stageMismatchReason: NotifyStageMismatchReason
+  } {
+    const fallback = (fallbackReason: NotifyForkFallbackReason, stageMismatchReason: NotifyStageMismatchReason = "none") =>
+      ({ fallbackReason, stageMismatchReason })
     if (this.disposed) return fallback("disposed")
     if (kind !== "generate" && kind !== "compaction") return fallback("none")
     if (!nonBlank(sessionID)) return fallback("missing_session_id")
@@ -3597,8 +3602,8 @@ export class SessionBridgeManager {
     let match: AuxiliaryForkMatch | undefined
     let suffixRows: LanguageModelV3Prompt | undefined
     if (staged) {
-      if (staged.kind !== kind) return fallback("stage_mismatch")
-      if (staged.agent !== s.guidance.agent) return fallback("stage_mismatch")
+      if (staged.kind !== kind) return fallback("stage_mismatch", "kind_or_agent")
+      if (staged.agent !== s.guidance.agent) return fallback("stage_mismatch", "kind_or_agent")
       const nonSystemRows = options.prompt.filter(r => r.role !== "system" && !isLocalStatusMessage(r))
       let prefixRows = 0
       while (prefixRows < staged.rowFingerprints.length && prefixRows < nonSystemRows.length &&
@@ -3606,30 +3611,33 @@ export class SessionBridgeManager {
         prefixRows++
       }
       if (kind === "generate") {
-        if (prefixRows !== staged.rowFingerprints.length || nonSystemRows.length !== prefixRows + 1 ||
-            nonSystemRows[prefixRows].role !== "user") return fallback("stage_mismatch")
+        if (nonSystemRows.length !== staged.rowFingerprints.length + 1) return fallback("stage_mismatch", "row_count")
+        if (nonSystemRows[staged.rowFingerprints.length].role !== "user") return fallback("stage_mismatch", "final_role")
+        if (prefixRows !== staged.rowFingerprints.length) return fallback("stage_mismatch", "row_fingerprint")
         suffixRows = [nonSystemRows[prefixRows]]
         match = matchAuxiliaryHistory(staged.groups, s.sync)
       } else {
-        if (!prefixRows || nonSystemRows.length <= prefixRows) return fallback("stage_mismatch")
+        if (!prefixRows) return fallback("stage_mismatch", nonSystemRows.length === 0 ? "row_count" : "row_fingerprint")
+        if (nonSystemRows.length <= prefixRows) return fallback("stage_mismatch", "row_count")
         const tail = nonSystemRows.slice(prefixRows)
-        if (!tail.every(r => r.role === "user")) return fallback("stage_mismatch")
         if (prefixRows === staged.rowFingerprints.length) {
+          if (!tail.every(r => r.role === "user")) return fallback("stage_mismatch", "final_role")
           match = matchAuxiliaryHistory(staged.groups, s.sync)
         } else if (staged.rowFingerprints.length === staged.groups.length) {
           // Core can trim history with withoutTail. A shorter prefix is
           // mappable only when rendered rows correspond one-to-one to groups.
-          const hasWrappedUser = (rows: LanguageModelV3Prompt) => rows.some(row =>
+          if (!tail.every(r => r.role === "user")) return fallback("stage_mismatch", "row_fingerprint")
+          const hasWrappedUser = tail.some(row =>
             row.role === "user" && row.content.some(p => p.type === "text" && p.text.startsWith("<user>\n")),
           )
-          if (tail.length > 2 || hasWrappedUser(tail)) return fallback("stage_mismatch")
+          if (tail.length > 2 || hasWrappedUser) return fallback("stage_mismatch", hasWrappedUser ? "row_fingerprint" : "row_count")
           match = matchAuxiliaryHistory(staged.groups.slice(0, prefixRows), s.sync)
-        } else return fallback("stage_mismatch")
+        } else return fallback("stage_mismatch", tail.every(r => r.role === "user") ? "row_count" : "row_fingerprint")
         suffixRows = tail
       }
     } else {
-      if (typeof token === "number") return fallback("stage_mismatch")
-      if (s.guidance.agent !== agentIdentity("")) return fallback("stage_mismatch")
+      if (typeof token === "number") return fallback("stage_mismatch", token === -1 ? "sentinel" : "evicted_token")
+      if (s.guidance.agent !== agentIdentity("")) return fallback("stage_mismatch", "missing_token")
       const direct = auxiliaryPromptHistoryMatch(kind, options.prompt, s.sync)
       if (!direct) return fallback("history_mismatch")
       match = direct.match
@@ -3678,13 +3686,14 @@ export class SessionBridgeManager {
         }
       },
     }
-    return { plan, fallbackReason: "none" }
+    return { plan, fallbackReason: "none", stageMismatchReason: "none" }
   }
 
   private notifyTracker(
     options: LanguageModelV3CallOptions,
     plannedMode: "fork" | "replay",
     fallbackReason: NotifyForkFallbackReason,
+    stageMismatchReason: NotifyStageMismatchReason = "none",
   ) {
     try {
       const detected = detectMobileNotificationPrompt(options.prompt)
@@ -3692,7 +3701,7 @@ export class SessionBridgeManager {
       const sid = options.headers?.["x-opencode-session-id"]
       return createNotifyAttemptTracker({
         detected, sessionID: typeof sid === "string" ? sid : undefined,
-        plannedMode, fallbackReason, promptRows: options.prompt.length,
+        plannedMode, fallbackReason, stageMismatchReason, promptRows: options.prompt.length,
       }, this.notifyDiagOptions)
     } catch {
       return undefined
@@ -3729,7 +3738,7 @@ export class SessionBridgeManager {
           const sid = typeof hdrs["x-opencode-session-id"] === "string" ? hdrs["x-opencode-session-id"] : undefined
           const fork = bridge.resolveAuxiliaryFork(kind, sid, options)
           const tracker = kind === "generate"
-            ? bridge.notifyTracker(options, fork.plan ? "fork" : "replay", fork.fallbackReason)
+            ? bridge.notifyTracker(options, fork.plan ? "fork" : "replay", fork.fallbackReason, fork.stageMismatchReason)
             : undefined
           return { stream: bridge.auxiliary.stream(kind, modelID, variant, options, fork.plan, tracker) }
         }

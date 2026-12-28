@@ -219,6 +219,57 @@ test("auxiliary guards never promote an earlier user turn when the last row is l
   expect(auxiliaryBlocks("compaction", [...rows, { role: "user" as const, content: [text("  ")] }] as any)).toEqual([])
 })
 
+function auxiliaryCheckpoints() {
+  const rows = ["first", "second", "steered"].map(value => ({ role: "assistant" as const, content: [text(value)] }))
+  const p = new Projection()
+  for (const row of rows) p.response(row as any)
+  const state = snapshot(p.frame([], false))
+  state.groups[0].boundary = { messageId: "native-1" }
+  state.groups[1].boundary = { messageId: "native-2" }
+  return { rows, p, state }
+}
+
+test("auxiliary history catches up from the latest settled boundary before a boundaryless reply", () => {
+  const { rows, p, state } = auxiliaryCheckpoints()
+  p.input("new", "User", "unseen")
+  const groups = sync.buildAuxiliaryHistory([...rows, { role: "user", id: "new", content: [text("unseen")] }] as any)
+  expect(sync.matchAuxiliaryHistory(groups, state)).toEqual({
+    forkAt: 2, forkPoint: "native-2", catchUp: sync.historyBlocks(p.groups, 2),
+  })
+})
+
+for (const earlier of [true, false]) {
+  test(`auxiliary history skips a pending tool boundary ${earlier ? "with" : "without"} an earlier settled boundary`, () => {
+    const p = new Projection()
+    const rows = [
+      ...(earlier ? [{ role: "assistant", content: [text("done")] }] : []),
+      { role: "assistant", content: [{ type: "tool-call", id: "c", name: "run", input: {} }] },
+    ]
+    for (const row of rows) p.response(row as any)
+    const state = snapshot(p.frame([], false))
+    if (earlier) state.groups[0].boundary = { messageId: "done" }
+    state.groups.at(-1)!.boundary = { messageId: "pending" }
+    const groups = sync.buildAuxiliaryHistory(rows as any)
+    expect(groups.at(-1)?.settled).toBe(false)
+    expect(sync.matchAuxiliaryHistory(groups, state)).toEqual(earlier
+      ? { forkAt: 1, forkPoint: "done", catchUp: sync.historyBlocks(p.groups, 1) }
+      : undefined)
+  })
+}
+
+test("auxiliary history rejects divergence after a settled boundary", () => {
+  const { rows, state } = auxiliaryCheckpoints()
+  rows[1].content = [text("edited")]
+  expect(sync.matchAuxiliaryHistory(sync.buildAuxiliaryHistory(rows as any), state)).toBeUndefined()
+})
+
+test("auxiliary history rejects interrupted state despite earlier settled boundaries", () => {
+  const { rows, state } = auxiliaryCheckpoints()
+  state.groups[2].boundary = { messageId: "native-3" }
+  state.interrupted = true
+  expect(sync.matchAuxiliaryHistory(sync.buildAuxiliaryHistory(rows as any), state)).toBeUndefined()
+})
+
 test("checkpoint interleaves each group's attachments, respects start and closes after the last file", () => {
   const groups = ["skip", "first", "second"].map((text, i) => ({
     text, hash: text, settled: true, images: [toolAttachment("image/png", String(i))],

@@ -13,6 +13,8 @@ const help = `모바일 알림 진단
 환경 변수 ANTIGRAVITY_ACP_NOTIFY_DIAG=1 (켜기) 또는 0 (끄기)이 파일 설정보다 우선합니다.
 기본 위치: ~/.local/state/opencode/antigravity-acp-notify-diag/
 mode: fork 또는 replay, stage: 마지막 단계, elapsedMs: 총 소요 시간(ms)
+stage: pending은 진행 중이거나 종료 기록이 없는 시도, pre_start는 첫 단계 진입 전에 종료된 시도입니다.
+stageMismatchReason: fallbackReason=stage_mismatch일 때 허용된 세부 사유만 표시합니다. 정보가 없으면 none입니다.
 origin: 입력 출처, human: 사용자 입력 여부, writeState: 전송 상태, replyState: 응답 상태
 failureStage: 실패 단계, peerRpcCode: 허용 목록에 있는 상대 RPC 코드. write_confirmed ≠ completed
 generated/valid_notification: ACP 생성 성공이며 iOS 전달 확인이 아닙니다.

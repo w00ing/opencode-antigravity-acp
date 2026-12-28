@@ -137,12 +137,15 @@ async function listTools(server: AcpMcpServerHttp) {
 type Setup = {
   notifyDiag?: NotifyDiagOptions
   primary?: "busy" | "absent" | "unsupported"
+  agent?: string
+  history?: string
   reply?: string
   forkError?: number
   promptError?: Error
   stopReason?: string
   toolCall?: boolean
-  hold?: boolean
+  hold?: boolean | Promise<void>
+  throwOnCleanup?: boolean
   discover?: boolean
 }
 async function fixture(setup: Setup = {}) {
@@ -169,6 +172,7 @@ async function fixture(setup: Setup = {}) {
     forked = false
     promptSignal?: AbortSignal
     prompts: (readonly AcpContentBlock[])[] = []
+    notified: string[] = []
     servers: readonly AcpMcpServerHttp[] = []
     tools: { name: string }[] = []
     constructor(readonly options: AcpProcessOptions) {
@@ -202,10 +206,12 @@ async function fixture(setup: Setup = {}) {
       if (this.primary) return pending.promise
       this.promptSignal = opts?.signal
       if (setup.discover && this.servers.length) this.tools = await listTools(this.servers[0])
-      if (setup.hold) {
+      if (setup.hold && this.prompts.length === 1) {
         started.resolve()
-        await new Promise<void>(resolve => opts!.signal!.addEventListener("abort", () => resolve(), { once: true }))
-        opts!.signal!.throwIfAborted()
+        if (setup.hold === true) {
+          await new Promise<void>(resolve => opts!.signal!.addEventListener("abort", () => resolve(), { once: true }))
+          opts!.signal!.throwIfAborted()
+        } else await setup.hold // A transport that ignores abort and eventually returns success.
       }
       if (setup.promptError) throw setup.promptError
       const update = this.options.onUpdate!
@@ -214,9 +220,15 @@ async function fixture(setup: Setup = {}) {
       return { stopReason: setup.stopReason ?? "end_turn" }
     }
     async cancel() { pending.resolve({ stopReason: "cancelled" }) }
-    notifyCancel() {}
+    notifyCancel(id: string) {
+      this.notified.push(id)
+      if (setup.throwOnCleanup) throw new Error(thrown)
+    }
     async closeSession() {}
-    async dispose() { this.isClosed = true }
+    async dispose() {
+      if (setup.throwOnCleanup) throw new Error(thrown)
+      this.isClosed = true
+    }
     killImmediate() { this.isClosed = true }
   }
   const bridge = new SessionBridgeManager(ctx as any, cwd, undefined, {
@@ -227,7 +239,7 @@ async function fixture(setup: Setup = {}) {
   Effect.runSync(Scope.addFinalizer(scope, Effect.promise(() => bridge.disposeAll())))
   const lm = bridge.createLanguageModel("model")
   const headers = (kind: string) => ({ "x-opencode-session-id": sid, "x-opencode-request-kind": kind })
-  const user = { role: "user" as const, id: "u", content: [text(history)] }
+  const user = { role: "user" as const, id: "u", content: [text(setup.history ?? history)] }
   const reply = "All checks passed."
   let primaryStream: ReadableStream<Part> | undefined
   async function completePrimary() {
@@ -238,13 +250,12 @@ async function fixture(setup: Setup = {}) {
     await tick()
   }
   if (setup.primary !== "absent") {
-    // Stage a real primary history boundary, then use the agentless SDK path
-    // for side requests. Neither fork selection nor stream handling is mocked.
+    // Stage a real primary history boundary. Neither fork selection nor stream handling is mocked.
     const rows = [structuredClone(user)]
     const { request } = bridge.steering.begin(sid, rows)
     const run = { description: "Run a check", input: { type: "object", properties: {} } }
-    bridge.steering.stageHarnessContext(sid, request, { agent: "", systemText: "", tools: { run } })
-    const ids = bridge.steering.project(sid, request, rows, [{ sessionID: sid, id: user.id, type: "user", text: history }])
+    bridge.steering.stageHarnessContext(sid, request, { agent: setup.agent ?? "", systemText: "", tools: { run } })
+    const ids = bridge.steering.project(sid, request, rows, [{ sessionID: sid, id: user.id, type: "user", text: user.content[0].text }])
     primaryStream = (await lm.doStream({
       headers: headers("primary"), prompt: [user],
       providerOptions: { [ACP_PROVIDER_ID]: { acpRequest: request, acpDeliveredUserIds: ids } },
@@ -252,14 +263,19 @@ async function fixture(setup: Setup = {}) {
     })).stream
     if (setup.primary !== "busy") await completePrimary()
   }
-  async function open(request = notification(), abortSignal?: AbortSignal, kind = "generate") {
+  const rowsFor = (request: string) => [
+    user, { role: "assistant" as const, id: "a", content: [text(reply)] },
+    { role: "user" as const, id: "request", content: [text(request)] },
+  ]
+  async function open(request = notification(), abortSignal?: AbortSignal, kind = "generate", token?: number) {
     return (await lm.doStream({
       headers: headers(kind), abortSignal,
-      prompt: [user, { role: "assistant", content: [text(reply)] }, { role: "user", content: [text(request)] }],
+      prompt: rowsFor(request),
+      providerOptions: token === undefined ? undefined : { [ACP_PROVIDER_ID]: { acpAuxFork: token } },
     })).stream
   }
   const send = async (request?: string, kind?: string) => readAll(await open(request, undefined, kind))
-  return { bridge, open, send, peers, completePrimary, started: started.promise, advance: (ms: number) => { clock += ms } }
+  return { bridge, open, send, peers, rowsFor, completePrimary, started: started.promise, advance: (ms: number) => { clock += ms } }
 }
 
 describe("mobile notification diagnostics through SessionBridgeManager", () => {
@@ -413,6 +429,43 @@ describe("mobile notification diagnostics through SessionBridgeManager", () => {
       })
     }
 
+    for (const stageMismatchReason of [
+      "sentinel", "evicted_token", "missing_token", "kind_or_agent", "row_count", "row_fingerprint", "final_role",
+    ] as const) {
+      test(`stage_mismatch: ${stageMismatchReason}`, async () => {
+        const agent = "AGENT_CANARY_PRIVATE"
+        const f = await fixture({ agent: stageMismatchReason === "missing_token" ? agent : "" })
+        const request = notification("failed", false, promptError)
+        let token: number | undefined
+        if (stageMismatchReason === "sentinel") token = -1
+        else if (stageMismatchReason === "evicted_token") token = 9999
+        else if (stageMismatchReason !== "missing_token") {
+          const rows = structuredClone(f.rowsFor(request))
+          if (stageMismatchReason === "row_count") rows.splice(1, 1)
+          if (stageMismatchReason === "row_fingerprint") rows[0].content[0].text += " STAGED_CANARY_PRIVATE"
+          const snapshot = f.bridge.snapshotAuxiliaryHistory("generate", rows)!
+          token = f.bridge.stageAuxiliaryFork("generate", stageMismatchReason === "kind_or_agent" ? agent : "", snapshot, rows)
+          expect(token).toBeNumber()
+        }
+        const expected = { fallbackReason: "stage_mismatch", stageMismatchReason }
+        if (stageMismatchReason === "final_role") {
+          // A non-user final row cannot pass the notification detector.
+          const prompt = f.rowsFor(request)
+          prompt[2] = { ...prompt[2], role: "assistant" }
+          expect(f.bridge["resolveAuxiliaryFork"]("generate", sid, {
+            prompt, providerOptions: { [ACP_PROVIDER_ID]: { acpAuxFork: token! } },
+          })).toMatchObject(expected)
+          return
+        }
+        success(await readAll(await f.open(request, undefined, "generate", token)))
+        const { start, finish } = pair()
+        const bytes = fs.readFileSync(file)
+        for (const secret of [sid, agent, "CANARY", answer, root]) expect(bytes.includes(secret)).toBe(false)
+        expect(start).toMatchObject({ ...expected, plannedMode: "replay" })
+        expect(finish).toMatchObject({ ...expected, mode: "replay", outcome: "generated" })
+      })
+    }
+
     test("failed fork setup falls back before dispatch, within the same attempt", async () => {
       const f = await fixture({ forkError: -32603 })
       success(await f.send())
@@ -463,6 +516,49 @@ describe("mobile notification diagnostics through SessionBridgeManager", () => {
         controller.abort(reason)
         expect((await result).at(-1)).toMatchObject({ type: "error", error: reason })
         expect(pair().finish).toMatchObject({ outcome: "aborted", failureReason, inferredReason })
+      })
+    }
+
+    for (const [outcome, transport] of [
+      ["aborted", "cooperative"], ["aborted", "ignores abort"], ["consumer_cancelled", "ignores abort"],
+      ["aborted", "throws on cleanup"], ["consumer_cancelled", "throws on cleanup"],
+    ] as const) {
+      test(`multi-chunk replay ${outcome} during chunk 0: ${transport}`, async () => {
+        const release = Promise.withResolvers<void>()
+        const f = await fixture({
+          primary: "absent", history: history + "x".repeat(450_000),
+          hold: transport === "cooperative" ? true : release.promise,
+          throwOnCleanup: transport === "throws on cleanup",
+        })
+        const controller = new AbortController()
+        const stream = await f.open(notification(), controller.signal)
+        await f.started
+        const peer = f.peers[0]
+        let notifiedBeforeRelease: string[]
+        try {
+          if (outcome === "aborted") {
+            controller.abort()
+            const parts = await readAll(stream)
+            expect(parts.map(p => p.type)).toEqual(["stream-start", "error"])
+            expect(parts.at(-1)).toMatchObject({ error: controller.signal.reason })
+          } else {
+            const reader = stream.getReader()
+            await reader.cancel()
+            expect((await reader.read()).done).toBe(true)
+          }
+          await tick()
+          expect(peer.isClosed).toBe(true)
+          notifiedBeforeRelease = [...peer.notified]
+          expect(pair().finish).toMatchObject({ mode: "replay", outcome })
+        } finally {
+          release.resolve()
+        }
+        await tick() // A late successful acknowledgement must not resume replay or finish twice.
+        expect(peer.prompts).toHaveLength(1)
+        const { finish } = pair()
+        expect(finish.chunkCount).toBeGreaterThanOrEqual(3)
+        expect(finish).toMatchObject({ mode: "replay", outcome })
+        expect(notifiedBeforeRelease).toContain(peer.id)
       })
     }
 

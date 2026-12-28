@@ -251,6 +251,8 @@ bun run notify-diag -- --disable   # 진단 끄기 (플래그 삭제)
 | `elapsedMs`, `forkSetupMs`, `promptMs`, `stage` | Compare total, fork setup and prompt times to locate delays or interruptions. | 전체·분기 준비·프롬프트 처리 시간과 마지막 단계를 보고 어디서 지연되거나 중단됐는지 확인합니다. |
 | `outcome`, `replyFormat`, `failureReason` | Check the attempt result, reply classification and cause of failure separately. | 시도 결과와 응답 형식, 실패 원인을 구분해서 봅니다. |
 
+- `stageMismatchReason`: When `fallbackReason=stage_mismatch`, this field records only a category (`missing_token`, `sentinel`, `evicted_token`, `kind_or_agent`, `row_count`, `final_role`, or `row_fingerprint`), never the token, fingerprint, or row contents. `none` means unavailable or not applicable, including older v1 records.
+- `stage=pending` with `outcome=started` means the report found a start but no matching finish. The attempt may still be running. `stage=pre_start` means a finish was recorded before the first execution stage.
 - `replyFormat`: `valid_notification`, `notify_false`, `invalid_json`, `missing_fields`, `empty_fields`, `no_json_object`.
 - `failureReason` examples / 예시: `quota_429`, `permission_403`, `acp_timeout`, `abort_timeout`, `consumer_cancelled`, `stop_refusal`, `invalid_tool_activity`.
 

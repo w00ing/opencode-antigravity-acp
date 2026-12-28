@@ -220,13 +220,20 @@ function matchesCheckpoint(group: AuxiliaryHistoryGroup, expectedHash: string): 
 
 export function matchAuxiliaryHistory(groups: readonly AuxiliaryHistoryGroup[], state?: RecordState): AuxiliaryForkMatch | undefined {
   if (!state || state.interrupted || !state.groups.length || !groups.length) return
-  let matched = 0
+  let matched = 0, forkAt = 0
+  let forkPoint: string | undefined
   while (matched < groups.length && matched < state.groups.length &&
-      matchesCheckpoint(groups[matched], state.groups[matched].hash)) matched++
+      matchesCheckpoint(groups[matched], state.groups[matched].hash)) {
+    const boundary = state.groups[matched].boundary?.messageId
+    if (validMessageID(boundary) && groups[matched].settled) {
+      forkAt = matched + 1
+      forkPoint = boundary
+    }
+    matched++
+  }
   if (!matched || (matched < groups.length && matched < state.groups.length)) return
-  const boundary = state.groups[matched - 1]?.boundary?.messageId
-  if (!validMessageID(boundary) || !groups[matched - 1].settled) return
-  return { forkAt: matched, forkPoint: boundary, catchUp: renderHistory(groups.slice(matched)) }
+  if (!forkPoint || !forkAt) return
+  return { forkAt, forkPoint, catchUp: renderHistory(groups.slice(forkAt)) }
 }
 
 function loweredData(data: unknown) {

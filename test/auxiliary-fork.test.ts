@@ -6,7 +6,7 @@ import os from "node:os"
 import path from "node:path"
 import type { AcpContentBlock, AcpMcpServerHttp, AcpProcessOptions, AcpPromptResult } from "../src/acp-client.js"
 import { ACP_PROVIDER_ID as providerID } from "../src/history-sanitizer.js"
-import { loweredRowFingerprint, projectedRowFingerprint } from "../src/history-sync.js"
+import { Projection, loweredRowFingerprint, projectedRowFingerprint, replyCheckpoint, snapshot } from "../src/history-sync.js"
 import plugin from "../src/index.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 import { CORE_COMPACTION_NUDGE, CORE_COMPACTION_PROMPT } from "./fixtures/core-compaction.js"
@@ -500,6 +500,42 @@ describe("auxiliary fork", () => {
     f.untouched()
   })
 
+  test("generate forks before confirmed system steering and catches up the whole steered turn", async () => {
+    const f = await fixture()
+    const stream = await f.next()
+    const original = f.primary.pending!
+    expect((await rpc(f.relay, "tools/list")).status).toBe(200)
+    const result = rpc(f.relay, "tools/call", { name: "run", arguments: {} })
+    const id = (await readAll(stream)).find(p => p.type === "tool-call")!.toolCallId
+    const extra = [
+      { role: "assistant", content: [{ type: "tool-call", id, name: "run", input: {}, providerMetadata: metadata }] },
+      { role: "tool", content: [{ type: "tool-result", id, name: "run", result: { type: "text", value: "passed" } }] },
+      { role: "system", id: "update", content: [text("Use staging now.")] },
+    ]
+    const resumed = await f.next(extra)
+    expect((await result).result.content).toEqual([text("passed")])
+    expect(f.primary.prompts[2].blocks).toEqual([text("<system-update>\nUse staging now.\n</system-update>")])
+    original.resolve({ stopReason: "end_turn" })
+    const steered = "Staging passed."
+    f.primary.answer(steered, "native-reply-2")
+    success(await readAll(resumed), steered)
+    await tick()
+    const state = f.bindingState()
+    expect(state.sync.interrupted).not.toBe(true)
+    expect(state.sync.groups[1].boundary).toEqual({ messageId: boundary })
+    expect(state.sync.groups.at(-1).hash).toBe(replyCheckpoint(steered).hash)
+    expect(state.sync.groups.at(-1).boundary).toBeUndefined()
+    const rows = [...f.history, user("next", "Continue."), ...extra,
+      { ...assistant, id: "second", content: [{ ...text(steered), providerMetadata: metadata }] }]
+    success(await f.send({ rows }))
+    const blocks = forked(f).prompts[0].blocks
+    expect(blocks.slice(1)).toEqual([text("\n\n"), text(request)])
+    expect(blocks[0]).toMatchObject({ type: "text", text: expect.stringMatching(
+      /^<conversation-checkpoint>[^]*Continue\.[^]*run[^]*passed[^]*Use staging now\.[^]*Staging passed\.[^]*<\/conversation-checkpoint>$/) })
+    expect(JSON.stringify(blocks)).not.toContain(historyText)
+    expect(JSON.stringify(blocks)).not.toContain(reply)
+  })
+
   function splitGenerate(peer: Fixture["procs"][number]) {
     expect(peer.prompts.length).toBeGreaterThan(1)
     const payload = peer.prompts.flatMap(({ id, blocks }, i) => {
@@ -834,12 +870,45 @@ describe("auxiliary fork", () => {
     })
   }
 
+  test("generate replays divergence after an earlier completed boundary", async () => {
+    const f = await fixture()
+    const stream = await f.next()
+    f.primary.answer("continued", "next-boundary")
+    success(await readAll(stream), "continued")
+    await tick()
+    expect(f.bindingState().sync.groups[1].boundary).toEqual({ messageId: boundary })
+    success(await f.send({ rows: [...f.history, user("next", "Edited second question."),
+      { ...assistant, id: "second", content: [{ ...text("continued"), providerMetadata: metadata }] }] }))
+    expect(JSON.stringify(fallback(f).prompts[0].blocks)).toContain("Edited second question.")
+    expect(f.procs).toHaveLength(2)
+  })
+
+  test("generate replays an unsettled tool boundary with no earlier settled boundary", async () => {
+    const f = await fixture()
+    const call = { ...assistant, content: [...assistant.content,
+      { type: "tool-call", id: "c", name: "run", input: {}, providerMetadata: metadata }] }
+    const p = new Projection()
+    p.input("u", "User", historyText)
+    p.response(call as any)
+    expect(p.groups[1].settled).toBe(false)
+    const state = snapshot(p.frame([], false))
+    state.groups[1].boundary = { messageId: boundary }
+    const session = (f.bridge as any).sessions.get(sid)
+    session.sync = state
+    success(await f.send({ rows: [f.history[0], call] }))
+    expect(JSON.stringify(fallback(f).prompts[0].blocks)).toContain("run")
+    expect(f.procs).toHaveLength(2)
+  })
+
   test("interrupted primary cannot fork at an earlier completed boundary", async () => {
     const f = await fixture()
     const stream = await f.next()
     f.primary.answer("unfinished", "partial-boundary", "max_tokens")
     expect((await readAll(stream)).at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "length" } })
     expect(f.bridge.getState(sid)).toMatchObject({ connected: true, busy: false })
+    await tick()
+    expect(f.bindingState().sync.interrupted).toBe(true)
+    expect(f.bindingState().sync.groups[1].boundary).toEqual({ messageId: boundary })
     success(await f.send({ rows: [...f.history, user("next", "Continue."),
       { ...assistant, id: "partial", content: [{ ...text("unfinished"), providerMetadata: metadata }] }] }))
     expect(JSON.stringify(fallback(f).prompts[0].blocks)).toContain("unfinished")

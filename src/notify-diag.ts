@@ -25,11 +25,17 @@ const fallbacks = [
   'guidance_unavailable', 'context_unavailable', 'profile_mismatch', 'context_invalid', 'context_mismatch',
   'stage_mismatch', 'history_mismatch', 'suffix_empty', 'fork_setup_unsupported', 'fork_setup_invalid', 'fork_setup_failed',
 ] as const
+const stageMismatchReasons = [
+  'none', 'missing_token', 'sentinel', 'evicted_token',
+  'kind_or_agent', 'row_count', 'final_role', 'row_fingerprint',
+] as const
 const stages = [
   'pre_start', 'preflight', 'fork_relay', 'fork_spawn', 'fork_init', 'fork_auth', 'fork_session', 'fork_model',
   'fork_prompt', 'replay_workspace', 'replay_spawn', 'replay_init', 'replay_auth', 'replay_session', 'replay_model',
   'replay_prompt', 'completed',
 ] as const
+const reportStages = [...stages, 'pending'] as const
+const reportStageCheck = allowed(reportStages)
 const outcomes = ['started', 'generated', 'failed', 'aborted', 'consumer_cancelled'] as const
 const failures = [
   'none', 'abort_timeout', 'aborted', 'consumer_cancelled', 'acp_timeout', 'quota_429', 'permission_403',
@@ -43,7 +49,9 @@ const statuses = [403, 422, 429, 502, 503] as const
 export type NotifyTriggerStatus = typeof triggers[number]
 export type NotifyExecutionMode = typeof modes[number]
 export type NotifyForkFallbackReason = typeof fallbacks[number]
+export type NotifyStageMismatchReason = typeof stageMismatchReasons[number]
 export type NotifyStage = typeof stages[number]
+export type NotifyReportStage = typeof reportStages[number]
 export type NotifyOutcome = typeof outcomes[number]
 export type NotifyFailureReason = typeof failures[number]
 export type NotifyReplyFormat = typeof formats[number]
@@ -64,6 +72,7 @@ interface AttemptFields {
   readonly triggerStatus: NotifyTriggerStatus
   readonly decideMode: boolean
   readonly fallbackReason: NotifyForkFallbackReason
+  readonly stageMismatchReason?: NotifyStageMismatchReason
 }
 export interface NotifyDiagStartEvent extends AttemptFields {
   readonly event: 'start'
@@ -168,6 +177,7 @@ const commonChecks = {
   v: allowed([NOTIFY_DIAG_SCHEMA_VERSION]),
   ts: isIsoUtc, attemptId: isAttemptId, sessionHash: isSessionHash,
   triggerStatus: allowed(triggers), decideMode: bool, fallbackReason: allowed(fallbacks),
+  stageMismatchReason: allowed(stageMismatchReasons),
 }
 const startChecks = {
   ...commonChecks, event: allowed(['start']), plannedMode: allowed(['fork', 'replay']), promptRows: count,
@@ -183,6 +193,7 @@ const finishChecks = {
 function validated(value: unknown): NotifyDiagEvent | undefined {
   const copy = snapshotRecord(value)
   if (!copy) return
+  if (!Object.hasOwn(copy, 'stageMismatchReason')) copy.stageMismatchReason = 'none'
   const checks = copy.event === 'start' ? startChecks : finishChecks
   if (matches(copy, checks)) return copy as unknown as NotifyDiagEvent
 }
@@ -238,6 +249,7 @@ interface AttemptInput {
   readonly sessionID?: string
   readonly plannedMode: 'fork' | 'replay'
   readonly fallbackReason: NotifyForkFallbackReason
+  readonly stageMismatchReason?: NotifyStageMismatchReason
   readonly promptRows: number
 }
 export function createNotifyAttemptTracker(input: AttemptInput, options: NotifyDiagOptions = {}): NotifyAttemptTracker {
@@ -276,6 +288,9 @@ function createTracker(input: AttemptInput, options: NotifyDiagOptions): NotifyA
   let started = false, finished = false
   let stage: NotifyStage = 'pre_start', mode: NotifyExecutionMode = 'none'
   let fallbackReason = input.fallbackReason
+  let stageMismatchReason: NotifyStageMismatchReason = input.fallbackReason === 'stage_mismatch' &&
+    input.stageMismatchReason !== undefined && stageMismatchReasons.includes(input.stageMismatchReason)
+    ? input.stageMismatchReason : 'none'
   let forkStart: number | undefined, promptStart: number | undefined
   let forkSetupMs: number | null = null
   let chunkCount = 0
@@ -291,7 +306,7 @@ function createTracker(input: AttemptInput, options: NotifyDiagOptions): NotifyA
     const reply = answer !== undefined ? classifyMobileNotificationReply(answer, { title: detected.titleLimit, body: detected.bodyLimit }) : undefined
     writeNotifyDiagEvent({
       ...common, event: 'finish', ts: new Date(now()).toISOString(), mode, forkAttempted: forkStart !== undefined,
-      fallbackReason, stage, outcome, failureReason, httpStatus, elapsedMs, chunkCount,
+      fallbackReason, stageMismatchReason, stage, outcome, failureReason, httpStatus, elapsedMs, chunkCount,
       inferredReason: verified ? 'verified_timeout' : suspected ? 'suspected_consumer_timeout' : 'none',
       forkSetupMs: forkSetupMs ?? (forkStart === undefined ? null : elapsed(end, forkStart)),
       promptMs: promptStart === undefined ? null : elapsed(end, promptStart),
@@ -303,7 +318,7 @@ function createTracker(input: AttemptInput, options: NotifyDiagOptions): NotifyA
     recordStart() {
       if (started || finished) return
       started = true
-      writeNotifyDiagEvent({ ...common, event: 'start', ts: new Date(now()).toISOString(), plannedMode, promptRows, fallbackReason }, options)
+      writeNotifyDiagEvent({ ...common, event: 'start', ts: new Date(now()).toISOString(), plannedMode, promptRows, fallbackReason, stageMismatchReason }, options)
     },
     setStage(next) {
       stage = next
@@ -313,6 +328,7 @@ function createTracker(input: AttemptInput, options: NotifyDiagOptions): NotifyA
     noteForkAttemptStart() { forkStart = clock(); mode = 'fork' },
     noteForkFallback(reason) {
       fallbackReason = reason
+      if (reason !== 'stage_mismatch') stageMismatchReason = 'none'
       if (forkStart !== undefined) forkSetupMs = elapsed(clock(), forkStart)
       mode = 'replay'
       promptStart = invalidReason = undefined
@@ -341,8 +357,9 @@ function summarize(event: NotifyDiagEvent) {
   const finish = event.event === 'finish' ? event : undefined
   return {
     ts, sessionHash, attemptId, triggerStatus, fallbackReason,
+    stageMismatchReason: event.stageMismatchReason ?? 'none',
     mode: event.event === 'start' ? event.plannedMode : event.mode,
-    stage: finish?.stage ?? 'pre_start', outcome: finish?.outcome ?? 'started',
+    stage: (finish?.stage ?? 'pending') as NotifyReportStage, outcome: finish?.outcome ?? 'started',
     replyFormat: finish?.replyFormat ?? 'not_applicable', failureReason: finish?.failureReason ?? 'none',
     inferredReason: finish?.inferredReason ?? 'none', elapsedMs: finish?.elapsedMs ?? null,
     forkSetupMs: finish?.forkSetupMs ?? null, promptMs: finish?.promptMs ?? null, chunkCount: finish?.chunkCount ?? 0,
@@ -361,7 +378,7 @@ export function buildNotifyDiagReport(events: readonly NotifyDiagEvent[], option
     if (event.event === 'finish' || !attempts.has(event.attemptId)) attempts.set(event.attemptId, summarize(event))
   }
   const rows = [...attempts.values()]
-  function counts(key: 'outcome' | 'mode' | 'replyFormat' | 'failureReason' | 'fallbackReason' | 'inferredReason') {
+  function counts(key: 'outcome' | 'mode' | 'replyFormat' | 'failureReason' | 'fallbackReason' | 'stageMismatchReason' | 'inferredReason') {
     const result: Record<string, number> = {}
     for (const row of rows) result[row[key]] = Object.hasOwn(result, row[key]) ? result[row[key]] + 1 : 1
     return result
@@ -370,6 +387,7 @@ export function buildNotifyDiagReport(events: readonly NotifyDiagEvent[], option
     totalAttempts: rows.length, skippedMalformedLines,
     countsByOutcome: counts('outcome'), countsByMode: counts('mode'), countsByReplyFormat: counts('replyFormat'),
     countsByFailureReason: counts('failureReason'), countsByFallbackReason: counts('fallbackReason'), countsByInferredReason: counts('inferredReason'),
+    countsByStageMismatchReason: counts('stageMismatchReason'),
     recent: rows.reverse().slice(0, bounded(opts?.limit as number, 200, 20)),
   }
 }
@@ -379,7 +397,8 @@ export function formatNotifyDiagReport(input: ReturnType<typeof buildNotifyDiagR
   const rows = arrayValues(report.recent, 200).map(snapshotRecord).filter((r): r is Record<string, unknown> => !!r &&
     commonChecks.ts(r.ts) && commonChecks.sessionHash(r.sessionHash) && commonChecks.attemptId(r.attemptId) &&
     commonChecks.triggerStatus(r.triggerStatus) && commonChecks.fallbackReason(r.fallbackReason) &&
-    finishChecks.mode(r.mode) && finishChecks.stage(r.stage) && finishChecks.outcome(r.outcome) &&
+    commonChecks.stageMismatchReason(r.stageMismatchReason) &&
+    finishChecks.mode(r.mode) && reportStageCheck(r.stage) && finishChecks.outcome(r.outcome) &&
     finishChecks.replyFormat(r.replyFormat) && finishChecks.failureReason(r.failureReason) &&
     finishChecks.inferredReason(r.inferredReason) && duration(r.elapsedMs) && duration(r.forkSetupMs) &&
     duration(r.promptMs) && count(r.chunkCount))
@@ -388,10 +407,11 @@ export function formatNotifyDiagReport(input: ReturnType<typeof buildNotifyDiagR
     `전체 시도: ${countOrZero(report.totalAttempts)}  건너뛴 줄: ${countOrZero(report.skippedMalformedLines)}`,
     `결과: ${counts(report.countsByOutcome, outcomes)}`, `모드: ${counts(report.countsByMode, modes)}`,
     `응답 형식: ${counts(report.countsByReplyFormat, formats)}`, `대체 실행 사유: ${counts(report.countsByFallbackReason, fallbacks)}`,
+    `스테이지 불일치 사유: ${counts(report.countsByStageMismatchReason, stageMismatchReasons)}`,
     `실패 사유: ${counts(report.countsByFailureReason, failures)}`, `추정 사유: ${counts(report.countsByInferredReason, inferred)}`,
     '최근 시도 (최신순)',
-    'ts sessionHash attemptId triggerStatus mode fallbackReason stage outcome replyFormat failureReason inferredReason elapsedMs forkSetupMs promptMs chunks',
-    ...rows.map(r => [r.ts, r.sessionHash, r.attemptId, r.triggerStatus, r.mode, r.fallbackReason, r.stage, r.outcome,
+    'ts sessionHash attemptId triggerStatus mode fallbackReason stageMismatchReason stage outcome replyFormat failureReason inferredReason elapsedMs forkSetupMs promptMs chunks',
+    ...rows.map(r => [r.ts, r.sessionHash, r.attemptId, r.triggerStatus, r.mode, r.fallbackReason, r.stageMismatchReason, r.stage, r.outcome,
       r.replyFormat, r.failureReason, r.inferredReason, r.elapsedMs ?? '-', r.forkSetupMs ?? '-', r.promptMs ?? '-', r.chunkCount].join(' ')),
     'generated/valid_notification은 ACP 생성 결과이며 iOS 실제 푸시 전달(delivery)을 의미하지 않습니다. Generation does not confirm delivery.',
     'consumer_cancelled + suspected_consumer_timeout은 30초 마감 부근 취소 추정이며 확정 타임아웃이 아닙니다. Cancellation near 30s is not a verified timeout.',

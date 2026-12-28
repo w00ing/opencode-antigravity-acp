@@ -41,6 +41,24 @@ function safeTrack(track: () => void): void {
   try { track() } catch {}
 }
 
+// Some peers ignore the signal. Race each chunk separately so a stalled
+// prompt cannot keep the replay running or retain listeners from earlier chunks.
+async function waitForPrompt(pending: Promise<AcpPromptResult>, signal: AbortSignal) {
+  let onAbort!: () => void
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason)
+    // The peer may have triggered a synchronous abort during prompt().
+    if (signal.aborted) onAbort()
+    else signal.addEventListener("abort", onAbort, { once: true })
+  })
+  try {
+    // The race observes pending's rejection even if abort wins first.
+    return await Promise.race([aborted, pending])
+  } finally {
+    signal.removeEventListener("abort", onAbort)
+  }
+}
+
 // A failed side request must neither retry a whole agent loop nor leave
 // partial output that OpenCode could mistake for a completed summary.
 function failure(message: string) {
@@ -70,27 +88,31 @@ export class AuxiliaryRequests {
 
   private retireProc(p: AcpProcess, sid?: string, closeFirst = false, ws?: Workspace) {
     const release = () => {
-      try { ws?.release(); ws = undefined } catch {}
+      const current = ws
+      ws = undefined
+      try { current?.release() } catch {}
     }
+    let forced = false
     const force = () => {
+      if (forced) return
+      forced = true
       try { p.killImmediate() } catch {}
       release()
     }
     if (this.disposed) return force()
-    this.retiring.add(force)
     void (async () => {
       try {
+        this.retiring.add(force)
         if (closeFirst && sid && !p.isClosed) {
           try { await p.closeSession(sid) } catch {}
         }
         // Initiate shutdown synchronously for isolated workers. Only the
         // process exit wait belongs in the background.
-        const disposing = Promise.resolve(p.dispose())
-        await disposing
+        await p.dispose()
       } catch {
         force()
       } finally {
-        this.retiring.delete(force)
+        try { this.retiring.delete(force) } catch {}
         release()
       }
     })()
@@ -104,56 +126,55 @@ export class AuxiliaryRequests {
     forkPlan?: AuxiliaryForkPlan,
     tracker?: NotifyAttemptTracker,
   ) {
-    safeTrack(() => tracker?.recordStart())
     let cancel: (() => void) | undefined
     return new ReadableStream<LanguageModelV3StreamPart>({
       start: controller => {
         controller.enqueue({ type: "stream-start", warnings: [] })
         const abort = new AbortController()
         const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, abort.signal]) : abort.signal
-        let cleanup: ((cancelFork: boolean) => void) | undefined
-        const retire = (cancelFork: boolean) => {
+        safeTrack(() => tracker?.recordStart())
+        let cleanup: ((cancelWork: boolean) => void) | undefined
+        const retire = (cancelWork: boolean) => {
           const current = cleanup
           cleanup = undefined
-          current?.(cancelFork)
+          current?.(cancelWork)
         }
         let done = false
-        const finish = (cause?: unknown, success = false) => {
-          if (done) return
+        const finish = (cause?: unknown, success = false, onFinish?: () => void): boolean => {
+          if (done) return false
           done = true
-          signal.removeEventListener("abort", onAbort)
+          try { signal.removeEventListener("abort", onAbort) } catch {}
           this.active.delete(stop)
-          retire(!success)
-          abort.abort()
+          try { abort.abort() } catch {}
+          try { retire(!success) } catch {}
           if (cause !== undefined) {
-            controller.enqueue({ type: "error", error: cause })
-            controller.close()
+            try { controller.enqueue({ type: "error", error: cause }) } catch {}
+            try { controller.close() } catch {}
           }
+          if (onFinish) safeTrack(onFinish)
+          return true
         }
         const stop = () => {
-          finish(failure("Antigravity auxiliary worker stopped."))
-          safeTrack(() => tracker?.finishFailure(undefined, 422, "worker_stopped"))
+          finish(failure("Antigravity auxiliary worker stopped."), false,
+            () => tracker?.finishFailure(undefined, 422, "worker_stopped"))
         }
         const onAbort = () => {
           const reason = signal.reason
-          finish(reason ?? new DOMException("Aborted", "AbortError"))
-          safeTrack(() => tracker?.finishAborted(reason))
+          finish(reason ?? new DOMException("Aborted", "AbortError"), false, () => tracker?.finishAborted(reason))
         }
         if (this.disposed) return stop()
         if (signal.aborted) return onAbort()
         this.active.add(stop)
         signal.addEventListener("abort", onAbort, { once: true })
         cancel = () => {
-          finish()
-          safeTrack(() => tracker?.finishConsumerCancelled())
+          finish(undefined, false, () => tracker?.finishConsumerCancelled())
         }
         const check = () => {
           signal.throwIfAborted()
           if (done || this.disposed) throw new Error("Auxiliary worker stopped")
         }
         const preflightError = (message: string, reason: "preflight_error" | "invalid_auxiliary" = "preflight_error") => {
-          finish(failure(message))
-          safeTrack(() => tracker?.finishFailure(undefined, 422, reason))
+          finish(failure(message), false, () => tracker?.finishFailure(undefined, 422, reason))
         }
         const run = async () => {
           safeTrack(() => tracker?.setStage("preflight"))
@@ -201,21 +222,31 @@ export class AuxiliaryRequests {
             safeTrack(() => activityTracker?.noteInvalidActivity(reason))
           }
           const invalidTool = () => invalidate("invalid_tool_activity")
-          cleanup = cancelFork => {
+          cleanup = cancelWork => {
             // Late callbacks from a retired fork must not taint replay.
             activityTracker = undefined
             try { relay?.release() } catch {}
             relay = undefined
             if (proc) {
-              if (plan && cancelFork && sessionId && !proc.isClosed) {
-                try { proc.notifyCancel(sessionId) } catch {}
-              }
-              this.retireProc(proc, plan ? sessionId : undefined, !!plan, workspace)
+              const currentProc = proc
               proc = undefined
+              const currentWs = workspace
+              workspace = undefined
+              try {
+                if (cancelWork && sessionId && !currentProc.isClosed) currentProc.notifyCancel(sessionId)
+              } catch {}
+              // Only a clean fork or pre-dispatch fallback can wait for
+              // session/close. Cancellation must start disposal immediately.
+              try {
+                this.retireProc(currentProc, plan && !cancelWork ? sessionId : undefined, !!plan && !cancelWork, currentWs)
+              } catch {
+                try { currentProc.killImmediate() } catch {}
+                try { currentWs?.release() } catch {}
+              }
             } else {
               try { workspace?.release() } catch {}
+              workspace = undefined
             }
-            workspace = undefined
           }
           const checkWorker = () => {
             check()
@@ -286,32 +317,45 @@ export class AuxiliaryRequests {
           safeTrack(() => tracker?.setStage(plan ? "fork_prompt" : "replay_prompt"))
           let result: AcpPromptResult | undefined
           prompting = true
-          for (const [i, message] of messages.entries()) {
-            // Only the message carrying the request is answered; earlier
-            // parts of an oversized replay are acknowledged and discarded.
-            accepting = i === messages.length - 1
-            result = await proc.prompt(sessionId, message, { signal })
-            accepting = false
-            checkWorker()
-            if (invalid || result.stopReason !== "end_turn") break
+          try {
+            for (const [i, message] of messages.entries()) {
+              checkWorker()
+              // Only the message carrying the request is answered; earlier
+              // parts of an oversized replay are acknowledged and discarded.
+              accepting = i === messages.length - 1
+              try {
+                result = await waitForPrompt(proc.prompt(sessionId, message, { signal }), signal)
+              } finally {
+                accepting = false
+              }
+              checkWorker()
+              if (invalid || result.stopReason !== "end_turn") break
+            }
+          } finally {
+            prompting = false
           }
-          prompting = false
           if (!result) return preflightError(`Antigravity ${kind} requires a request.`)
           const { stopReason } = result
           const answerEmpty = !answer.trim()
           if (invalid || stopReason !== "end_turn" || answerEmpty) {
-            finish(failure(`Antigravity ${kind} did not return a complete text answer.`))
-            return safeTrack(() => tracker?.finishIncomplete(stopReason, answerEmpty))
+            finish(failure(`Antigravity ${kind} did not return a complete text answer.`), false,
+              () => tracker?.finishIncomplete(stopReason, answerEmpty))
+            return
           }
           const usage = this.usage(result.usage)
-          finish(undefined, true)
-          const id = "auxiliary"
-          controller.enqueue({ type: "text-start", id })
-          controller.enqueue({ type: "text-delta", id, delta: answer })
-          controller.enqueue({ type: "text-end", id })
-          controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage })
-          controller.close()
-          safeTrack(() => tracker?.finishSuccess(answer))
+          if (!finish(undefined, true)) return
+          try {
+            const id = "auxiliary"
+            controller.enqueue({ type: "text-start", id })
+            controller.enqueue({ type: "text-delta", id, delta: answer })
+            controller.enqueue({ type: "text-end", id })
+            controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage })
+            controller.close()
+          } catch {
+            // The consumer may already have closed the stream.
+          } finally {
+            safeTrack(() => tracker?.finishSuccess(answer))
+          }
         }
         void run().catch(err => {
           if (done) return
@@ -326,9 +370,10 @@ export class AuxiliaryRequests {
             classified = failure(fallback)
           }
           const aborted = signal.aborted // finish also aborts the worker on ordinary failures.
-          finish(classified)
-          if (aborted) safeTrack(() => tracker?.finishAborted(signal.reason))
-          else safeTrack(() => tracker?.finishFailure(err, classified.statusCode))
+          finish(classified, false, () => {
+            if (aborted) tracker?.finishAborted(signal.reason)
+            else tracker?.finishFailure(err, classified.statusCode)
+          })
         })
       },
       cancel: () => cancel?.(),
