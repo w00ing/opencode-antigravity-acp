@@ -985,6 +985,126 @@ test("host history: one model step counts the measured window, not every repeate
     expect(measured + 12 >= 22_010).toBe(true)
   }))
 
+test.each(["only the last sample", "a sample sum one token short"])("usage: bound repeated prefixes across a tool continuation with %s", mode =>
+  withWorker(async f => {
+    const { wire, stream, oc } = await startWorkerTurn(f)
+    await oc.list()
+    const previous = mode === "only the last sample" ? [] : [156_000, 162_000, 167_000, 173_000, 178_000, 181_000, 185_816]
+    for (const used of previous) wire.update({ sessionUpdate: "usage_update", used, size: 1_048_576 })
+    const pending = oc.call("execute")
+    const call = await dispatch(stream, pending)
+    const tail = await f.open([{ role: "tool", content: [{
+      type: "tool-result", toolName: call.toolName, toolCallId: call.toolCallId, output: { type: "text", value: "DONE" },
+    }] }], { tools: [] })
+    expect(await pending).toMatchObject({ content: [{ text: "DONE" }] })
+    wire.update({ sessionUpdate: "usage_update", used: 192_508, size: 1_048_576 })
+    wire.replyPrompt(0, { stopReason: "end_turn", usage: {
+      inputTokens: 17_197, cachedReadTokens: 1_376_604, outputTokens: 1_524, totalTokens: 1_395_325,
+    } })
+    expect((await readAll(tail)).at(-1)).toMatchObject({ type: "finish", usage: {
+      inputTokens: { total: 190_984, noCache: 190_984, cacheRead: 0, cacheWrite: 0 },
+      outputTokens: { total: 1_524 },
+      raw: { acpContextSize: 1_048_576, acpContextUsed: 192_508, acpAggregateInput: 1_393_801,
+        acpAggregateCacheRead: 1_376_604, acpAggregateCacheWrite: 0 },
+    } })
+    expect(wire.prompts).toHaveLength(1)
+  }))
+
+test.each([192_508, 192_509])("usage: cumulative output of %i cannot erase the prompt anchor or restore aggregate input", outputTokens =>
+  withWorker(async f => {
+    const { wire, stream } = await startWorkerTurn(f)
+    wire.update({ sessionUpdate: "usage_update", used: 192_508, size: 1_048_576 })
+    wire.replyPrompt(0, { stopReason: "end_turn", usage: {
+      inputTokens: 17_197, cachedReadTokens: 1_376_604, outputTokens, totalTokens: 1_393_801 + outputTokens,
+    } })
+    expect((await readAll(stream)).at(-1)).toMatchObject({ usage: {
+      inputTokens: { total: 192_508, noCache: 192_508, cacheRead: 0, cacheWrite: 0 },
+      outputTokens: { total: outputTokens },
+      raw: { acpContextUsed: 192_508, acpAggregateInput: 1_393_801 },
+    } })
+  }))
+
+test("usage: a derived aggregate can exceed a size-less sample even when the cache split does not reconcile", () =>
+  withWorker(async f => {
+    const { wire, stream } = await startWorkerTurn(f)
+    wire.update({ sessionUpdate: "usage_update", used: 500 })
+    wire.replyPrompt(0, { stopReason: "end_turn", usage: {
+      input_tokens: 70, cached_read_tokens: 827, cached_write_tokens: 101, output_tokens: 10, thought_tokens: 3, total_tokens: 1011,
+    } })
+    expect((await readAll(stream)).at(-1)).toMatchObject({ usage: {
+      inputTokens: { total: 490, noCache: 490, cacheRead: 0, cacheWrite: 0 },
+      outputTokens: { total: 10, text: 7, reasoning: 3 },
+      raw: { acpContextUsed: 500, acpAggregateInput: 1001, acpAggregateCacheRead: 827, acpAggregateCacheWrite: 101 },
+    } })
+  }))
+
+test("usage: bound inflated input even without a reported total or output", () =>
+  withWorker(async f => {
+    const { wire, stream } = await startWorkerTurn(f)
+    wire.update({ sessionUpdate: "usage_update", used: 500 })
+    wire.replyPrompt(0, { stopReason: "end_turn", usage: { inputTokens: 1000, cachedReadTokens: 900 } })
+    expect((await readAll(stream)).at(-1)).toMatchObject({ usage: {
+      inputTokens: { total: 500, noCache: 500, cacheRead: 0, cacheWrite: 0 },
+      raw: { acpContextUsed: 500, acpAggregateInput: 1000, acpAggregateCacheRead: 900 },
+    } })
+  }))
+
+test.each([
+  ["total", { outputTokens: 1_524 }, 190_984],
+  ["output", { totalTokens: 1_395_325 }, 192_508],
+  ["total and output", {}, 192_508],
+] satisfies [string, AcpPromptResult["usage"], number][])("usage: bound separate uncached input and cumulative reads without %s", (_, fields, total) =>
+  withWorker(async f => {
+    const { wire, stream } = await startWorkerTurn(f)
+    wire.update({ sessionUpdate: "usage_update", used: 192_508 })
+    wire.replyPrompt(0, { stopReason: "end_turn", usage: {
+      inputTokens: 17_197, cachedReadTokens: 1_376_604, ...fields,
+    } })
+    expect((await readAll(stream)).at(-1)).toMatchObject({ usage: {
+      inputTokens: { total, noCache: total, cacheRead: 0, cacheWrite: 0 },
+      raw: { acpContextUsed: 192_508, acpAggregateInput: 1_393_801, acpAggregateCacheRead: 1_376_604 },
+    } })
+  }))
+
+test("usage: cumulative cache reads and writes alone exceed the window even with zero output", () =>
+  withWorker(async f => {
+    const { wire, stream } = await startWorkerTurn(f)
+    wire.update({ sessionUpdate: "usage_update", used: 500 })
+    wire.replyPrompt(0, { stopReason: "end_turn", usage: { cachedReadTokens: 300, cachedWriteTokens: 250, outputTokens: 0 } })
+    expect((await readAll(stream)).at(-1)).toMatchObject({ usage: {
+      inputTokens: { total: 500, noCache: 500, cacheRead: 0, cacheWrite: 0 },
+      outputTokens: { total: 0, text: 0 },
+      raw: { acpContextUsed: 500, acpAggregateInput: 550, acpAggregateCacheRead: 300, acpAggregateCacheWrite: 250 },
+    } })
+  }))
+
+test("usage: ignore negative and non-finite counts and fall back to the measured window", () =>
+  withWorker(async f => {
+    const { wire, stream } = await startWorkerTurn(f)
+    wire.update({ sessionUpdate: "usage_update", used: 500 })
+    // Send an overflowing JSON number directly: JSON.stringify(Infinity) would send null.
+    const usage = '{"inputTokens":-1,"cachedReadTokens":1e400,"cachedWriteTokens":-2,"outputTokens":-3,"thoughtTokens":1e400,"totalTokens":1e400}'
+    wire.child.stdout.push(`{"jsonrpc":"2.0","id":${wire.prompts[0].id},"result":{"stopReason":"end_turn","usage":${usage}}}\n`)
+    const last = (await readAll(stream)).at(-1)
+    if (last?.type !== "finish") throw new Error("Missing finish")
+    expect(last.usage.inputTokens).toEqual({ total: 500, noCache: 500, cacheRead: undefined, cacheWrite: undefined })
+    expect(last.usage.outputTokens).toEqual({ total: undefined, reasoning: undefined, text: undefined })
+    expect(last.usage.raw).toBeUndefined()
+  }))
+
+test.each([undefined, 1000, 1200])("usage: keep single-call input buckets intact with last reading %s", used =>
+  withWorker(async f => {
+    const { wire, stream } = await startWorkerTurn(f)
+    if (used !== undefined) wire.update({ sessionUpdate: "usage_update", used, size: 4096 })
+    wire.replyPrompt(0, { stopReason: "end_turn", usage: {
+      inputTokens: 600, cachedReadTokens: 300, cachedWriteTokens: 100, outputTokens: 200, totalTokens: 1200,
+    } })
+    const last = (await readAll(stream)).at(-1)
+    if (last?.type !== "finish") throw new Error("Missing finish")
+    expect(last.usage.inputTokens).toEqual({ total: 1000, noCache: 600, cacheRead: 300, cacheWrite: 100 })
+    expect(last.usage.raw?.acpAggregateInput).toBeUndefined()
+  }))
+
 test("usage: agy reports uncached input separately when its total also includes cache reads", () =>
   withWorker(async f => {
     const { wire, stream } = await startWorkerTurn(f)

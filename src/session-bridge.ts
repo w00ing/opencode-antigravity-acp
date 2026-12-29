@@ -266,8 +266,6 @@ interface HarnessTurn {
 
 interface ActiveTurn {
   history?: { state: RecordState; output: string; messageId?: string; settled: boolean; wasInterrupted?: boolean }
-  usageSamples?: number
-  usageSum?: number
   readonly harness: HarnessTurn
   usageMetadata?: LanguageModelV3Usage["raw"]
   readonly proc: AcpProcess
@@ -585,23 +583,7 @@ function withEfforts(model: AcpDiscoveredModel, levels: readonly string[]): AcpD
 }
 
 function primaryUsage(s: BridgeSession, turn: ActiveTurn): LanguageModelV3Usage {
-  const raw = turn.promptResult?.usage
-  const usage = buildUsage(raw, s.lastContextUsed, turn.usageMetadata)
-  const last = s.lastContextUsed
-  // agy totals every internal call in session/prompt, including repeated
-  // cached prefixes. When the updates reconcile exactly, account for the
-  // reply once inside the observed window. There is no per-call cache split.
-  if ((turn.usageSamples ?? 0) < 2 || !last || !raw?.totalTokens || raw.totalTokens !== turn.usageSum ||
-      !raw.outputTokens || raw.outputTokens >= last || raw.totalTokens <= last) return usage
-  const total = last - raw.outputTokens
-  return {
-    ...usage,
-    raw: { ...usage.raw, acpContextUsed: last, acpAggregateInput: raw.totalTokens - raw.outputTokens,
-      acpAggregateCacheRead: raw.cachedReadTokens ?? 0, acpAggregateCacheWrite: raw.cachedWriteTokens ?? 0 },
-    // Core records the non-overlapping buckets, not `total`. Attribute
-    // the unsplit active input once; only raw contains paid aggregate data.
-    inputTokens: { total, noCache: total, cacheRead: 0, cacheWrite: 0 },
-  }
+  return buildUsage(turn.promptResult?.usage, s.lastContextUsed, turn.usageMetadata)
 }
 
 function buildUsage(
@@ -611,27 +593,55 @@ function buildUsage(
 ): LanguageModelV3Usage {
   const r = raw as (NonNullable<AcpPromptResult["usage"]> & Record<string, unknown>) | undefined
   const asNum = (v: unknown): number | undefined =>
-    typeof v === "number" && Number.isFinite(v) ? v : undefined
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined
   const rawInput = asNum(r?.inputTokens) ?? asNum(r?.input_tokens)
   const rawOutput = asNum(r?.outputTokens) ?? asNum(r?.output_tokens)
   const rawTotal = asNum(r?.totalTokens) ?? asNum(r?.total_tokens)
   const rawCacheRead = asNum(r?.cachedReadTokens) ?? asNum(r?.cached_read_tokens)
   const rawCacheWrite = asNum(r?.cachedWriteTokens) ?? asNum(r?.cached_write_tokens)
+  const rawCacheSum = (rawCacheRead ?? 0) + (rawCacheWrite ?? 0)
   const reasoning = asNum(r?.thoughtTokens) ?? asNum(r?.thought_tokens)
   const derivedInputFromTotal =
     rawTotal !== undefined && rawOutput !== undefined
       ? Math.max(0, rawTotal - rawOutput)
       : undefined
-  const fallbackContext =
+  const last =
     typeof activeContextUsed === "number" &&
     Number.isFinite(activeContextUsed) &&
     activeContextUsed > 0
       ? activeContextUsed
       : undefined
-  // agy can report uncached input and cache reads separately. Count them
-  // together only if the reported total confirms that interpretation.
-  const inputTotal = rawInput !== undefined && derivedInputFromTotal === rawInput + (rawCacheRead ?? 0) + (rawCacheWrite ?? 0)
-    ? derivedInputFromTotal : rawInput ?? derivedInputFromTotal ?? fallbackContext
+  // For a single call, count cache separately only when the total confirms it.
+  const inputTotal = rawInput !== undefined && derivedInputFromTotal === rawInput + rawCacheSum
+    ? derivedInputFromTotal : rawInput ?? derivedInputFromTotal ?? last
+  const outputTokens = {
+    total: rawOutput,
+    text: rawOutput !== undefined ? Math.max(0, rawOutput - (reasoning ?? 0)) : undefined,
+    reasoning,
+  }
+
+  // agy sums repeated prefixes across internal calls. When the cache alone
+  // exceeds reported input it must be separate, even without total or output.
+  const minObservedInput =
+    rawInput !== undefined && rawCacheSum > rawInput
+      ? rawInput + rawCacheSum
+      : Math.max(inputTotal ?? 0, rawCacheSum)
+  // Updates may be incomplete. Compare input to the last measured window,
+  // not the sum of samples or a total that includes the reply.
+  const aggregateInput = Math.max(minObservedInput, derivedInputFromTotal ?? 0)
+  if (last !== undefined && aggregateInput > last) {
+    // The window includes the reply. Subtract it once only if it fits;
+    // cumulative output must not erase Core's positive prompt anchor.
+    const total = rawOutput !== undefined && rawOutput > 0 && rawOutput < last ? last - rawOutput : last
+    return {
+      raw: { ...metadata, acpContextUsed: last, acpAggregateInput: aggregateInput,
+        acpAggregateCacheRead: rawCacheRead ?? 0, acpAggregateCacheWrite: rawCacheWrite ?? 0 },
+      // Core sums the buckets, and ACP supplies no per-call cache split.
+      inputTokens: { total, noCache: total, cacheRead: 0, cacheWrite: 0 },
+      outputTokens,
+    }
+  }
+
   const cacheRead =
     rawCacheRead !== undefined && inputTotal !== undefined
       ? Math.min(rawCacheRead, inputTotal)
@@ -640,13 +650,10 @@ function buildUsage(
     rawCacheWrite !== undefined && inputTotal !== undefined
       ? Math.min(rawCacheWrite, Math.max(0, inputTotal - (cacheRead ?? 0)))
       : rawCacheWrite
-  const outputTotal = rawOutput
   const noCache =
     inputTotal !== undefined
       ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
       : undefined
-  const text =
-    outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined
   return {
     ...(metadata ? { raw: metadata } : {}),
     inputTokens: {
@@ -655,11 +662,7 @@ function buildUsage(
       cacheRead,
       cacheWrite,
     },
-    outputTokens: {
-      total: outputTotal,
-      text,
-      reasoning,
-    },
+    outputTokens,
   }
 }
 
@@ -3005,10 +3008,6 @@ export class SessionBridgeManager {
       }
       const current = this.liveTurn(s)
       if (current) {
-        if (measurement && measurement.contextUsed > 0) {
-          current.usageSamples = (current.usageSamples ?? 0) + 1
-          current.usageSum = (current.usageSum ?? 0) + measurement.contextUsed
-        }
         const { cost } = update
         const metadata: NonNullable<LanguageModelV3Usage["raw"]> = current.usageMetadata ?? {}
         if (typeof size === "number" && Number.isSafeInteger(size) && size > 0) {
@@ -3366,15 +3365,13 @@ export class SessionBridgeManager {
         return reject(`Your follow-up was not sent. ${refusal.message}`)
       }
       // A new dispatch supersedes any previous stop, even on the same owner.
-      // A new owner also starts its own timing and usage samples.
+      // Only a new owner resets timing, context usage and metadata.
       turn.steerDiagItem?.noteSupersededByNewDispatch()
       turn.steerDiagItem = undefined
       turn.promptResult = undefined
       const freshOwner = !s.settlingOwner
       if (freshOwner) {
         turn.usageMetadata = undefined
-        turn.usageSamples = 0
-        turn.usageSum = 0
         s.lastContextUsed = undefined
         turn.dispatchedAt = performance.now()
         s.firstUpdateMs = undefined
