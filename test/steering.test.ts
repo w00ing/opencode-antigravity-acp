@@ -2101,6 +2101,52 @@ test.each(["legacy string", "profile pair", "atomic persona"])(
   }))
 
 describe("parked primary recovery", () => {
+  test.each(["pending", "accepted"])("second tool abort: a %s background reply determines whether the prefix is safe", outcome =>
+    withPluginFixture(async f => {
+      const step = await detached(f, initial, { type: "text", value: "first result" }, undefined, durable([initial]))
+      const { proc } = step
+      const rows: Projected[] = [...step.messages, { role: "system", content: [text("PARKED_GUIDANCE")] }]
+      const resumed = await f.lm.doStream(await f.context(rows, durable(rows)))
+      expect(await within(step.relay, 500, "first result")).toMatchObject({ isError: false })
+      expect(proc.promptCalls).toHaveLength(2)
+      const second = proc.wire.execute("second")
+      const parts = await within(readAll(resumed.stream), 500, "second tool boundary")
+      const call = parts.find(p => p.type === "tool-call")!
+      const tool = { id: call.toolCallId, name: call.toolName }
+      rows.push(
+        { role: "assistant", content: [{
+          type: "tool-call", ...tool, input: JSON.parse(String(call.input)), providerMetadata: call.providerMetadata,
+        }] },
+        { role: "tool", content: [{
+          type: "tool-result", ...tool, result: { type: "error", value: { error: { type: "aborted" } } },
+        }] },
+        another,
+      )
+      if (outcome === "accepted") {
+        proc.promptCalls[1].resolve({ stopReason: "end_turn" })
+        await tick()
+      }
+      const opening = Promise.resolve(f.lm.doStream(await f.context(rows, durable(rows))))
+      expect(await within(second, 500, "aborted result")).toMatchObject({ isError: true })
+      expect(proc.cancelCalls).toEqual([proc.promptCalls[0].sessionId])
+      expect(step.session.activeTurn).toBeUndefined()
+      proc.promptCalls[0].resolve({ stopReason: "cancelled" })
+      if (outcome === "pending") {
+        await tick()
+        expect(proc.promptCalls).toHaveLength(2)
+        proc.promptCalls[1].reject(Object.assign(new Error("rejected after abort"), { acpCode: -32603 }))
+      }
+      const next = await within(opening, 1500, "aborted recovery")
+      const current = f.procs.at(-1)!
+      const blocks = current.promptCalls.at(-1)!.blocks
+      expect(current === proc).toBe(outcome === "accepted")
+      expect(JSON.stringify(blocks)).toContain("aborted")
+      expect(JSON.stringify(blocks).match(/PARKED_GUIDANCE/g) ?? []).toHaveLength(outcome === "pending" ? 1 : 0)
+      expect(blocks.at(-1)).toEqual(text("same"))
+      ack(current)
+      expectStop(await readAll(next.stream))
+    }))
+
   test.each(["aborted", "failure", "text"])("%s tool result survives lossy host lowering", mode =>
     withPluginFixture(async f => {
       const value = { error: { type: mode === "failure" ? "failure" : "aborted" } }
@@ -2357,6 +2403,91 @@ describe("primary replay fences", () => {
 })
 
 describe("overlapping primary replies", () => {
+  test("an ID-only background rejection interrupts the prior clean checkpoint in memory and storage", () =>
+    withPluginFixture(async f => {
+      const warm = [human("warm")]
+      const first = await f.lm.doStream(await f.context(warm, durable(warm)))
+      ack(f.procs[0])
+      expectStop(await readAll(first.stream))
+      const { session, turn, proc, messages, relay } = await detached(f)
+      const key = `antigravity-acp:session:${f.sid}`
+      const before = structuredClone(session.sync)
+      expect(before.groups.length).toBeGreaterThan(0)
+      expect(before.interrupted).not.toBe(true)
+      expect(turn.history).toBeUndefined()
+      expect(f.store.get(key)).toMatchObject({ sync: before })
+      const response = await f.primary([...messages, { role: "system", content: [text("NEW_GUIDANCE")] }])
+      expect(await within(relay, 500, "tool result")).toMatchObject({ isError: false })
+      proc.promptCalls[2].reject(Object.assign(new Error("internal"), { acpCode: -32603 }))
+      await tick()
+      const expected = { ...before, interrupted: true }
+      expect(session.sync).toEqual(expected)
+      expect(f.store.get(key)).toMatchObject({ sync: expected })
+      proc.promptCalls[1].resolve({ stopReason: "end_turn" })
+      expectStop(await readAll(response.stream))
+      await tick()
+      expect(session.sync).toEqual(expected)
+      expect(f.store.get(key)).toMatchObject({ sync: expected })
+    }))
+
+  test.each(["system", "synthetic"])("a rejected parked %s update preserves the real turn and remains history, not a retry", origin =>
+    withPluginFixture(async f => {
+      const system = origin === "system"
+      const error = "Media exceeds 20971520 byte ingestion limit"
+      const step = await detached(f, initial, system ? { type: "error", value: error } : undefined, undefined, durable([initial]))
+      const { proc, session, turn } = step
+      const child = notice("msg_child")
+      const update = system ? { role: "system", content: [text("NEW_GUIDANCE")] } : child.row
+      const rows: Projected[] = [...step.messages, update]
+      const context = (extra: Projected[] = []) => f.context([...rows, ...extra],
+        [...durable(step.messages), ...(system ? [] : [child.raw]), ...durable(extra)])
+      const opts = await context()
+      const reading = collectParts((await f.lm.doStream(opts)).stream)
+      expect(await within(step.relay, 500, "host result")).toEqual(system
+        ? { content: [text(error)], isError: true }
+        : { content: [text("real result"), shortImage], isError: false })
+      expect(proc.promptCalls).toHaveLength(2)
+      expect(proc.promptCalls[1].blocks).toEqual(system
+        ? [text("<system-update>\nNEW_GUIDANCE\n</system-update>")] : child.row.content)
+      const stop = { stopReason: "end_turn", usage: { inputTokens: 25, outputTokens: 7 } }
+      if (!system) {
+        proc.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
+        proc.promptCalls[0].resolve(stop)
+        await tick()
+      }
+      proc.promptCalls[1].reject(Object.assign(new Error("PRIVATE_PEER_ERROR"), { acpCode: -32603 }))
+      await tick()
+      expect(proc.cancelCalls).toEqual([])
+      expect(proc.notifyCancelCalls).toEqual([])
+      if (system) {
+        expect(session.activeTurn).toBe(turn)
+        expect(reading.parts.some(p => p.type === "finish" || p.type === "error")).toBe(false)
+        proc.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
+        proc.promptCalls[0].resolve(stop)
+      }
+      const parts = await within(reading.finished, 500, "original prompt settlement")
+      expectStop(parts)
+      expect(parts.at(-1)).toMatchObject({
+        finishReason: { raw: "end_turn" }, usage: { inputTokens: { total: 25 }, outputTokens: { total: 7 } },
+      })
+      expect(parts.some(p => p.type === "text-delta" && p.delta === "previous answer")).toBe(true)
+      expect(hasStatus(parts, /could not confirm.*background update/i)).toBe(true)
+      expect(JSON.stringify(parts)).not.toContain("PRIVATE_PEER_ERROR")
+      expect(session.sync.interrupted).toBe(true)
+      expect((await readAll((await f.lm.doStream(opts)).stream)).at(-1)).toMatchObject({ finishReason: { raw: "stale_request" } })
+      expect(proc.promptCalls).toHaveLength(2)
+      const next = await f.lm.doStream(await context([persistedAnswer, another]))
+      const replacement = f.procs.at(-1)!
+      expect(replacement).not.toBe(proc)
+      expect(replacement.promptCalls).toHaveLength(1)
+      const blocks = replacement.promptCalls[0].blocks
+      expect(blocks.at(-1)).toEqual(text("same"))
+      expect(JSON.stringify(blocks.slice(0, -1))).toMatch(/<conversation-checkpoint>.*(NEW_GUIDANCE|CHILD_RESULT).*previous answer.*<\/conversation-checkpoint>/)
+      expect(JSON.stringify(blocks).match(/NEW_GUIDANCE|CHILD_RESULT/g)).toHaveLength(1)
+      ack(replacement)
+      expectStop(await readAll(next.stream))
+    }))
+
   test.each(["primary rejects", "steer rejects", "steer finishes first"])("Neon #2: same-agent guidance waits for the parked turn to finish: %s", outcome =>
     withPluginFixture(async f => {
       const step = await detached(f, initial, undefined, { system: [text("default"), harnessInstruction("FIRST_BASELINE")] })

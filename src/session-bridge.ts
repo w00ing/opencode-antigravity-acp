@@ -282,8 +282,12 @@ interface ActiveTurn {
     fail?(stop: () => void): void
   }
   hasFollowUp?: boolean
+  /** A rejected update remains OpenCode history, not an acknowledged ACP prefix. */
+  unconfirmedBackground?: boolean
   /** Only an accepted stop transfers from the RPC callbacks to the turn. */
   steerDiagItem?: SteerItemTracker
+  /** A later dispatch alone cannot prove this cancellation was superseded. */
+  provisionalCancellation?: SteerItemTracker
   readonly modelID: string
   dispatchedAt?: number
   cancelled?: boolean
@@ -313,8 +317,22 @@ interface PromptOwner {
   readonly generation: number
   readonly release: () => void
   pending: number
+  pendingBackground: number
   dispatched: number
+  lastValidReply: number
+  /** An ordinary dispatch claims the stop immediately; an overlapping
+   * background update claims it only on a valid reply (including cancellation). */
+  stopCandidate: { dispatch: number; result?: AcpPromptResult }
   cancelTimer?: ReturnType<typeof setTimeout>
+}
+
+interface SteerWrite {
+  readonly write: Promise<void>
+  readonly missingReceipt: boolean
+  readonly syncThrow: boolean
+  readonly tracker?: SteerItemTracker
+  readonly background?: "overlap" | "standalone"
+  confirmed: boolean
 }
 
 interface BridgeSession {
@@ -1575,8 +1593,11 @@ export class SessionBridgeManager {
 
   private finishSteerDiag(turn: ActiveTurn, ok = false, stopReason?: string): void {
     const item = turn.steerDiagItem
+    const cancelled = turn.provisionalCancellation
     turn.steerDiagItem = undefined
+    turn.provisionalCancellation = undefined
     try {
+      cancelled?.noteFinalReplyCancelled()
       if (item && !item.finished) item.noteFinalized({ ok, stopReason, hadPromptError: Boolean(turn.promptError) })
     } catch {
       // Never block turn cleanup on diagnostics.
@@ -2304,7 +2325,8 @@ export class SessionBridgeManager {
     const barrier = new Promise<void>((done) => { resolve = done })
     const { proc, acpSessionId, generation } = turn
     const owner: PromptOwner = {
-      turn, proc, acpSessionId, generation, pending: 0, dispatched: 0,
+      turn, proc, acpSessionId, generation, pending: 0, pendingBackground: 0, dispatched: 0,
+      lastValidReply: 0, stopCandidate: { dispatch: 0 },
       harnessStep: {},
       release() {
         if (owner.cancelTimer) clearTimeout(owner.cancelTimer)
@@ -3129,6 +3151,12 @@ export class SessionBridgeManager {
     this.maybeTrackIdle(s.sessionID)
     if (s.activeTurn !== turn || this.disposed || s.resetLock || s.startGeneration !== owner.generation) return
     turn.promptSettled = true
+    // A rejected background steer has no stop of its own. Only after *all*
+    // writes and replies drain may the previous dispatch own the stop again.
+    // Never reach past a cancelled steer to manufacture a successful answer.
+    const prior = owner.stopCandidate
+    if (turn.unconfirmedBackground && !turn.promptResult && prior.result && prior.dispatch < owner.dispatched &&
+        prior.result.stopReason !== "cancelled") turn.promptResult = prior.result
     if (!s.modeChangeFailed) s.lastError = null
     // A parked reader can reattach just before the old RPC settles. The
     // continuation still owns its project check and any follow-up dispatch.
@@ -3150,7 +3178,7 @@ export class SessionBridgeManager {
     this.notifyChanged(s.sessionID)
   }
 
-  private promptFailed(s: BridgeSession, owner: PromptOwner, err: unknown, followUp = false): void {
+  private promptFailed(s: BridgeSession, owner: PromptOwner, err: unknown, followUp?: SteerWrite): void {
     if (s.settlingOwner !== owner || this.disposed || s.resetLock || s.startGeneration !== owner.generation) return
     const { turn, proc, acpSessionId } = owner
     const active = s.activeTurn === turn
@@ -3180,6 +3208,19 @@ export class SessionBridgeManager {
       if (kind === "quota") this.boundCancellation(s, owner)
       return
     }
+    // -32603 is not proof that the peer never consumed this input. Don't
+    // replay it or cancel an independent live prompt. Keep the rejection in
+    // diagnostics and warn on completion; typed errors above still win.
+    if (followUp?.background === "overlap" && followUp.confirmed &&
+        (err as { acpCode?: unknown } | null)?.acpCode === -32603 && error.message === STEER_UNCONFIRMED) {
+      turn.unconfirmedBackground = true
+      // ID-only projections have no provisional interrupted marker. Fence
+      // the existing binding even if an abort has already detached its turn.
+      if (!turn.history && s.sync && !s.sync.interrupted && s.proc === proc && s.acpSessionId === acpSessionId) {
+        this.saveCheckpoint(s, acpSessionId, { ...s.sync, interrupted: true })
+      }
+      return
+    }
     if (!active) return
     turn.promptError = error
     const stop = () => {
@@ -3195,13 +3236,22 @@ export class SessionBridgeManager {
   }
 
   private trackReply(
-    s: BridgeSession, owner: PromptOwner, reply: Promise<AcpPromptResult>, followUp = false, steerDiag?: SteerItemTracker,
+    s: BridgeSession, owner: PromptOwner, reply: Promise<AcpPromptResult>, followUp?: SteerWrite,
   ): void {
+    const steerDiag = followUp?.tracker
     owner.pending++
     const dispatch = ++owner.dispatched
     const { turn } = owner
+    if (followUp?.background) owner.pendingBackground++
+    const claimStop = (result?: AcpPromptResult) => {
+      turn.steerDiagItem?.noteSupersededByNewDispatch()
+      turn.steerDiagItem = undefined
+      owner.stopCandidate = { dispatch, result }
+    }
+    if (followUp?.background !== "overlap") claimStop()
     void reply.then(
       async (result) => {
+        if (followUp?.background) owner.pendingBackground--
         const stopReason = result?.stopReason
         if (!validStop(stopReason)) {
           const turnActive = s.settlingOwner === owner && !this.disposed && !s.resetLock &&
@@ -3214,18 +3264,29 @@ export class SessionBridgeManager {
           const commit = this.settleDelivery(s, owner)
           if (commit) await commit
         }
-        // Only the last dispatch owns the stop and its (possibly cumulative)
-        // usage. A sole cancellation is a real stop; a cancelled final steer
-        // cannot confirm delivery, even if an earlier request succeeded.
-        if (s.settlingOwner === owner && s.activeTurn === turn && dispatch === owner.dispatched) {
-          if (followUp && result.stopReason === "cancelled") {
-            this.promptFailed(s, owner, "cancelled", true)
+        const active = s.settlingOwner === owner && s.activeTurn === turn
+        // A rejection is not a replacement stop. Only a valid reply from
+        // a later dispatch can supersede a provisional cancellation.
+        if (active && dispatch > owner.lastValidReply) {
+          owner.lastValidReply = dispatch
+          turn.provisionalCancellation?.noteReplySuperseded("cancelled")
+          turn.provisionalCancellation = undefined
+        }
+        // Keep the winning diagnostic open with its candidate. A later
+        // background rejection can leave this reply in charge at settlement.
+        const candidate = active && dispatch >= owner.stopCandidate.dispatch
+        if (candidate) claimStop(result)
+        if (followUp && stopReason === "cancelled") {
+          if (dispatch < owner.lastValidReply) steerDiag?.noteReplySuperseded(stopReason)
+          else if (!active) steerDiag?.noteLateCallback()
+          else if (dispatch === owner.dispatched) {
+            this.promptFailed(s, owner, "cancelled", followUp)
             steerDiag?.noteFinalReplyCancelled()
-          } else {
-            turn.promptResult = result
-            turn.steerDiagItem = steerDiag
-            steerDiag?.noteReplyAccepted(stopReason)
-          }
+          } else turn.provisionalCancellation = steerDiag
+        } else if (candidate) {
+          if (dispatch === owner.dispatched) turn.promptResult = result
+          turn.steerDiagItem = steerDiag
+          steerDiag?.noteReplyAccepted(stopReason)
         } else if (steerDiag) {
           if (dispatch !== owner.dispatched) steerDiag.noteReplySuperseded(stopReason)
           else steerDiag.noteLateCallback()
@@ -3233,6 +3294,7 @@ export class SessionBridgeManager {
         this.settlePrompt(s, owner)
       },
       (error) => {
+        if (followUp?.background) owner.pendingBackground--
         const settlingActive = s.settlingOwner === owner && !this.disposed && !s.resetLock &&
           s.startGeneration === owner.generation
         const turnActive = settlingActive && s.activeTurn === turn
@@ -3364,10 +3426,7 @@ export class SessionBridgeManager {
         }
         return reject(`Your follow-up was not sent. ${refusal.message}`)
       }
-      // A new dispatch supersedes any previous stop, even on the same owner.
       // Only a new owner resets timing, context usage and metadata.
-      turn.steerDiagItem?.noteSupersededByNewDispatch()
-      turn.steerDiagItem = undefined
       turn.promptResult = undefined
       const freshOwner = !s.settlingOwner
       if (freshOwner) {
@@ -3380,9 +3439,7 @@ export class SessionBridgeManager {
       turn.promptSettled = false
       turn.hasFollowUp = true
       const steerBatch = trackBatch(freshOwner)
-      const writeEntries: {
-        write: Promise<void>; missingReceipt: boolean; syncThrow: boolean; tracker?: SteerItemTracker
-      }[] = []
+      const writeEntries: SteerWrite[] = []
       for (const [i, input] of delivery.inputs.entries()) {
         if (!current()) {
           if (steerBatch) for (let j = i; j < delivery.inputs.length; j++) {
@@ -3415,11 +3472,16 @@ export class SessionBridgeManager {
           reply = Promise.reject(err)
         }
         if (write === undefined) itemTracker?.markMissingWriteReceipt(syncThrow)
-        this.trackReply(s, owner, reply, true, itemTracker)
-        writeEntries.push({
+        const cls = delivery.inputClassifications.get(delivery.ids[i])
+        const background = turn.primary && cls?.human === false && (cls.origin === "system" || cls.origin === "synthetic")
+        const entry: SteerWrite = {
           write: write ?? Promise.reject(new Error("Steer write not confirmed")),
           missingReceipt: write === undefined, syncThrow, tracker: itemTracker,
-        })
+          background: !background ? undefined : !freshOwner && turn.heldStep && !syncThrow ? "overlap" : "standalone",
+          confirmed: false,
+        }
+        this.trackReply(s, owner, reply, entry)
+        writeEntries.push(entry)
       }
       // Flush every follow-up before releasing MCP. A peer may queue prompts
       // behind the waiting tool, so replies gate settlement, not this result.
@@ -3428,9 +3490,11 @@ export class SessionBridgeManager {
       const held = turn.heldStep
       let deferredFailure: (() => void) | undefined
       if (held) held.fail = stop => { deferredFailure = stop }
-      for (const { write, missingReceipt, syncThrow, tracker } of writeEntries) {
+      for (const entry of writeEntries) {
+        const { write, missingReceipt, syncThrow, tracker } = entry
         void write.then(
           () => {
+            entry.confirmed = true
             tracker?.noteWriteConfirmed()
             if (--remaining === 0 && turn.heldStep === held) {
               if (!deferredFailure) release()
@@ -3455,6 +3519,13 @@ export class SessionBridgeManager {
     }, delivery?.request)
   }
 
+  private saveCheckpoint(s: BridgeSession, acpSessionId: string, state: RecordState): void {
+    s.sync = state
+    void this.runStorageSet(s, acpSessionId, { handoff: !!s.pendingFreshHandoff }).catch(() => {
+      if (s.sync === state) s.lastError = "Could not save the Antigravity checkpoint. Reopen may require a history rebuild."
+    })
+  }
+
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
     const stopReason = turn.promptResult?.stopReason
     if (!validStop(stopReason) || turn.promptError) {
@@ -3467,18 +3538,18 @@ export class SessionBridgeManager {
     if (turn.history && s.proc === turn.proc && s.acpSessionId === turn.acpSessionId &&
         !s.resetLock && s.startGeneration === turn.generation && !this.disposed) {
       const { state, output, messageId, settled } = turn.history
-      if (stopReason !== "end_turn" || !settled) state.interrupted = true
+      if (stopReason !== "end_turn" || !settled || turn.unconfirmedBackground) state.interrupted = true
       if (output) state.groups.push(replyCheckpoint(output, !state.interrupted && !turn.hasFollowUp ? messageId : undefined))
-      s.sync = state
-      void this.runStorageSet(s, turn.acpSessionId, { handoff: !!s.pendingFreshHandoff }).catch(() => {
-        if (s.sync === state) s.lastError = "Could not save the Antigravity checkpoint. Reopen may require a history rebuild."
-      })
+      this.saveCheckpoint(s, turn.acpSessionId, state)
     }
     const unified: LanguageModelV3FinishReason["unified"] =
       stopReason === "max_tokens" ? "length" : "stop"
 
     const local = turn.primary && !turn.visible
-    if (local) this.emitStatus(turn, "Antigravity ACP finished without a text response.")
+    if (turn.unconfirmedBackground) {
+      const warning = "Antigravity ACP could not confirm delivery of a background update."
+      this.emitStatus(turn, local ? `${warning} No text response was received.` : `\n\n${warning} This answer may not reflect it.`)
+    } else if (local) this.emitStatus(turn, "Antigravity ACP finished without a text response.")
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified, raw: stopReason },
@@ -3844,7 +3915,9 @@ export class SessionBridgeManager {
             const { proc, acpSessionId, generation } = previous
             const prefix = previous.history?.state
             const interrupted = s.sync
-            if (prefix && interrupted?.interrupted) {
+            // The prefix includes dispatched inputs, not just acknowledged
+            // ones. A pending background RPC may still reject after detach.
+            if (prefix && interrupted?.interrupted && !previous.unconfirmedBackground && !s.settlingOwner?.pendingBackground) {
               setupPrefix = () => s.proc === proc && s.acpSessionId === acpSessionId &&
                 s.startGeneration === generation && s.sync === interrupted ? prefix : s.sync
             }

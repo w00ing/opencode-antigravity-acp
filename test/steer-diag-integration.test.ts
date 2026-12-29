@@ -490,6 +490,171 @@ describe("steer item ownership and delivery stages", () => {
 })
 
 describe("delivery uncertainty vs typed upstream failures", () => {
+  const internal = () => Object.assign(new Error(secretError), { acpCode: -32603 })
+
+  test("parked background rejections stay failed in diagnostics without cancelling a successful human steer", async () => {
+    const f = await parked()
+    const { done } = await f.resume(system, follow, synthetic)
+    expect(await f.result).toEqual(toolResult)
+    expect(f.order).toEqual(["prompt:0", "prompt:1", "prompt:2", "prompt:3", "relay"])
+    f.calls[3].reject(internal())
+    f.calls[2].resolve({ stopReason: "max_tokens", usage: { outputTokens: 8 } })
+    f.calls[1].reject(internal())
+    await tick()
+    expect(f.bridge.hasActiveTurn(sid)).toBe(true)
+    f.calls[0].resolve(end)
+    const parts = await done
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "max_tokens" }, usage: { outputTokens: { total: 8 } } })
+    expect(parts.filter(p => p.type === "text-delta" && p.delta.includes("background update"))).toHaveLength(1)
+    expect(f.order).not.toContain("cancel")
+    expect(report().recent.find(item => item.origin === "user")).toMatchObject({
+      outcome: "completed", replyState: "ok", stopReason: "max_tokens", steerUnconfirmed: false,
+    })
+    for (const origin of ["system", "synthetic"]) {
+      expect(report().recent.find(item => item.origin === origin)).toMatchObject({
+        human: false, hadHeldStep: true, freshOwner: false, writeState: "confirmed", replyState: "rejected",
+        outcome: "failed", peerRpcCode: -32603, steerUnconfirmed: true,
+      })
+    }
+    expect(events().filter(e => e.event === "finish")).toHaveLength(3)
+    expect(JSON.stringify([parts, events()])).not.toContain("CANARY")
+  })
+
+  for (const rejected of [true, false]) {
+    test(`a human reply stays provisional until a later system steer ${rejected ? "rejects" : "wins"}`, async () => {
+      const f = await parked()
+      const { done } = await f.resume(follow, system)
+      expect(await f.result).toEqual(toolResult)
+      f.calls[1].resolve(end)
+      await tick()
+      const human = () => report().recent.find(item => item.human)
+      expect(human()).toMatchObject({ outcome: "reply_received", replyState: "ok" })
+      if (rejected) f.calls[2].reject(internal())
+      else f.calls[2].resolve(end)
+      f.calls[0].resolve(end)
+      success(await done)
+      expect(human()).toMatchObject(rejected
+        ? { outcome: "completed", replyState: "ok" }
+        : { outcome: "superseded", replyState: "superseded_ok" })
+      expect(events().filter(e => e.human && e.event === "finish")).toHaveLength(1)
+    })
+  }
+
+  test("a rejected background update cannot hide a cancelled human steer behind an older stop", async () => {
+    const f = await parked()
+    const { done } = await f.resume(follow, system)
+    expect(await f.result).toEqual(toolResult)
+    f.calls[2].reject(internal())
+    f.calls[1].resolve(cancelled)
+    f.calls[0].resolve(end)
+    failure(await done)
+    expect(report().recent.find(item => item.human)).toMatchObject({
+      outcome: "failed", replyState: "cancelled_final", stopReason: "cancelled",
+      failureStage: "final_reply_cancelled", failureReason: "stop_cancelled", steerUnconfirmed: true,
+    })
+    expect(events().filter(e => e.human && e.event === "finish")).toHaveLength(1)
+  })
+
+  for (const rejected of [true, false]) {
+    test(`a cancelled human steer waits for a later system ${rejected ? "rejection" : "valid stop"}`, async () => {
+      const f = await parked()
+      const { done } = await f.resume(follow, system)
+      expect(await f.result).toEqual(toolResult)
+      f.calls[1].resolve(cancelled)
+      f.calls[0].resolve(end)
+      await tick()
+      const finishes = () => events().filter(e => e.human && e.event === "finish")
+      expect(finishes()).toHaveLength(0)
+      if (rejected) f.calls[2].reject(internal())
+      else f.calls[2].resolve(end)
+      const parts = await done
+      if (rejected) failure(parts)
+      else success(parts)
+      expect(finishes()).toHaveLength(1)
+      expect(finishes()[0]).toMatchObject(rejected
+        ? { outcome: "failed", replyState: "cancelled_final", steerUnconfirmed: true }
+        : { outcome: "superseded", replyState: "superseded_cancelled", steerUnconfirmed: false })
+    })
+  }
+
+  test("a rejected background update cannot mask a rejected human steer in the same batch", async () => {
+    const f = await parked()
+    const { done } = await f.resume(system, follow)
+    expect(await f.result).toEqual(toolResult)
+    f.calls[1].reject(internal())
+    f.calls[0].resolve(end)
+    await tick()
+    expect(f.bridge.hasActiveTurn(sid)).toBe(true)
+    f.calls[2].reject(internal())
+    failure(await done)
+    expect(f.order).toEqual(["prompt:0", "prompt:1", "prompt:2", "relay", "cancel"])
+    expect(report().countsByOutcome).toEqual({ failed: 2 })
+  })
+
+  test("a rejected background update cannot hide the original prompt failure", async () => {
+    const f = await parked()
+    const { done } = await f.resume(synthetic)
+    expect(await f.result).toEqual(toolResult)
+    f.calls[1].reject(internal())
+    f.calls[0].reject(internal())
+    failure(await done, /could not complete the turn/)
+  })
+
+  test("a late background rejection cannot cancel the next parked tool or replay on its human continuation", async () => {
+    const f = await parked()
+    const rows = [...f.rows, synthetic]
+    const first = await f.primary(rows)
+    expect(await f.result).toEqual(toolResult)
+    const step = await f.park(first, rows)
+    f.calls[1].reject(internal())
+    await tick()
+    expect(f.bridge.hasActiveTurn(sid)).toBe(true)
+    const last = await f.primary([...step.rows, follow])
+    expect(await step.result).toEqual(toolResult)
+    expect(f.calls.map(c => c.blocks)).toEqual([initial.content, synthetic.content, follow.content])
+    f.calls[2].resolve(end)
+    f.calls[0].resolve(cancelled)
+    const parts = await readAll(last)
+    success(parts)
+    expect(parts.some(p => p.type === "text-delta" && p.delta.includes("background update"))).toBe(true)
+    expect(report().countsByOutcome).toEqual({ completed: 1, failed: 1 })
+    expect(f.order).toEqual(["prompt:0", "prompt:1", "relay", "prompt:2", "relay"])
+  })
+
+  test("background recovery excludes an RPC rejection before its own write receipt", async () => {
+    const f = await parked()
+    const gate = Promise.withResolvers<void>()
+    f.peer.receipts.push(gate.promise)
+    const { done } = await f.resume(system)
+    f.calls[1].reject(internal())
+    failure(await done)
+    expect(await f.result).toEqual(toolResult)
+    gate.resolve()
+    f.calls[0].resolve(cancelled)
+    expect(onlyItem()).toMatchObject({ outcome: "failed", writeState: "pending", replyState: "rejected" })
+  })
+
+  for (const [kind, row, err, code, message] of [
+    ["fresh owner", system, internal(), 502, unconfirmed],
+    ["skill", user("skill", "instruction", "skill"), internal(), 502, unconfirmed],
+    ["invalid params", synthetic, Object.assign(internal(), { acpCode: -32602 }), 502, unconfirmed],
+    ["quota", system, Object.assign(internal(), { acpData: { code: 429 } }), 429, /quota exhausted/],
+    ["denial", synthetic, Object.assign(internal(), { acpData: { status: "PERMISSION_DENIED" } }), 403, /permission denied/],
+  ] as const) {
+    test(`background recovery excludes ${kind}`, async () => {
+      const f = await parked()
+      if (kind === "fresh owner") {
+        f.calls[0].resolve(end)
+        await tick()
+      }
+      const { done } = await f.resume(row)
+      expect(await f.result).toEqual(toolResult)
+      f.calls[1].reject(err)
+      f.calls[0].resolve(end)
+      failure(await done, message, code)
+    })
+  }
+
   test("a failed write owns the failure even when the peer already replied", async () => {
     const f = await parked()
     const gate = Promise.withResolvers<void>()
