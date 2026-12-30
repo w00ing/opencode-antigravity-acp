@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
+import type { LanguageModelV3Prompt, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider"
 import type { SessionRequestMessage } from "@opencode/plugin/effect/session"
 import type { AcpContentBlock } from "./acp-client.js"
 import { systemUpdate } from "./harness-persona.js"
@@ -51,6 +51,28 @@ export function restoreRecord(value: unknown): RecordState {
   return validRecord(value) ? value : { groups: [], interrupted: true }
 }
 
+// Match Core's recent-text labels without clipping historical evidence.
+function callText(name: string, input: unknown) {
+  return `[Assistant tool call]: ${name}(${typeof input === "string" ? input : JSON.stringify(input)})`
+}
+
+type ProjectedResult = Extract<Content[number], { type: "tool-result" }>["result"]
+
+function resultText(name: string, output: ProjectedResult | LanguageModelV3ToolResultOutput) {
+  const error = output.type === "execution-denied" || output.type.startsWith("error")
+  const value = output.type === "execution-denied" ? output.reason ?? "Execution denied"
+    : output.type !== "content" ? output.value
+    : output.value.map(item => {
+      if (item.type === "text") return item.text
+      const mime = (item.type === "file" ? item.mime : ("mediaType" in item && item.mediaType) ||
+        ("url" in item && /^data:([^;,]+)/i.exec(item.url)?.[1]) ||
+        (item.type.startsWith("image-") ? "image/*" : undefined)) || "application/octet-stream"
+      const filename = item.type === "file" ? item.name : item.type === "file-data" ? item.filename : undefined
+      return `[Attached ${mime}${filename ? `: ${filename}` : ""}]`
+    }).join("\n")
+  return `[Tool ${error ? "error" : "result"} (${name})]: ${typeof value === "string" ? value : JSON.stringify(value)}`
+}
+
 // Keep the visible call contract, not native reasoning, provider metadata
 // or embedded media bytes. Attach supported files as actual blocks below.
 export function toolEvidence(row: SessionRequestMessage): string[] {
@@ -58,12 +80,9 @@ export function toolEvidence(row: SessionRequestMessage): string[] {
   const evidence: string[] = []
   for (const part of row.content) {
     if (part.type === "tool-call") {
-      evidence.push(`<tool-call>\n${JSON.stringify({ id: part.id, name: part.name, input: part.input })}\n</tool-call>`)
+      evidence.push(callText(part.name, part.input))
     } else if (part.type === "tool-result") {
-      const result = part.result
-      const output = { type: result.type, value: result.type === "content" ? result.value.map(p =>
-        p.type === "text" ? { type: "text", text: p.text } : { type: "file", mime: p.mime, name: p.name }) : result.value }
-      evidence.push(`<tool-result>\n${JSON.stringify({ id: part.id, name: part.name, output })}\n</tool-result>`)
+      evidence.push(resultText(part.name, part.result))
     }
   }
   return evidence
@@ -336,18 +355,18 @@ function loweredToGroup(row: LoweredRow, pending: Set<string>): AuxiliaryHistory
         pending.add(id)
         const call = { id, name, input: part.input }
         parts.push({ type: part.type, ...call })
-        visible.push(`<tool-call>\n${JSON.stringify(call)}\n</tool-call>`)
+        visible.push(callText(name, part.input))
       } else {
         pending.delete(id)
         const output = part.output
         parts.push({ type: part.type, id, name, output })
+        visible.push(resultText(name, output))
         if (output.type === "content") {
           for (const item of output.value) {
-            if (item.type === "text") visible.push(item.text)
             if (item.type === "image-data" || item.type === "file-data") attach(images, item.mediaType, item.data, id)
             if (item.type === "image-url" || item.type === "file-url") attach(images, item.type === "file-url" ? item.mediaType ?? "" : "", item.url, id, true)
           }
-        } else visible.push(`<tool-result>\n${JSON.stringify({ id, name, output })}\n</tool-result>`)
+        }
       }
     }
   }

@@ -1676,7 +1676,7 @@ test("host history: historical user and tool images stay beside their turns insi
     expect(proc.promptCalls[0].blocks).toEqual([
       text(expect.stringContaining("<conversation-checkpoint>")),
       text("<user>\nsame\n</user>"), text(expect.stringContaining("Attached image:")), expectedImage,
-      text(expect.stringContaining("<tool-call>")), text(expect.stringContaining("second image")),
+      text(expect.stringContaining("[Assistant tool call]: execute(")), text(expect.stringContaining("[Tool result (execute)]: second image")),
       text(expect.stringContaining(tool.id)), shortImage,
       text("<assistant>\nprevious answer\n</assistant>"), text("\n</conversation-checkpoint>"),
       text("compare the two"),
@@ -1914,7 +1914,7 @@ test("host history: compaction retains settled tool evidence as data, not execut
     await Effect.runPromise(f.regs.find(r => r.name === "compaction")!.fn(input))
     expect(input.tools).toEqual({})
     expect(JSON.stringify(input.messages)).toContain("verified fact")
-    expect(JSON.stringify(input.messages)).toMatch(/tool-call.*PRIVATE_ARGS.*tool-result/)
+    expect(JSON.stringify(input.messages)).toMatch(/\[Assistant tool call\]: execute\(.*PRIVATE_ARGS.*\[Tool result \(execute\)\]: verified fact/)
     expect(JSON.stringify(input.messages)).not.toMatch(/PRIVATE_BYTES|PRIVATE_SYSTEM/)
   }))
 
@@ -2244,7 +2244,7 @@ describe("parked primary recovery", () => {
       expect(recovery.sessionId).toBe(proc.promptCalls[0].sessionId)
       // The live worker knows the original prompt, but not the aborted result.
       expect(JSON.stringify(recovery.blocks)).not.toContain("inspect")
-      expect(JSON.stringify(recovery.blocks)).toMatch(/<tool-result>.*aborted/)
+      expect(JSON.stringify(recovery.blocks)).toMatch(/\[Tool error \(execute\)\]: .*aborted/)
       expect(recovery.blocks.at(-1)).toEqual(text("same"))
       expect(session.sync.interrupted).toBe(true)
       expect(f.store.get(key)).toMatchObject({ sync: { interrupted: true } })
@@ -2274,8 +2274,8 @@ describe("parked primary recovery", () => {
       const blocks = fresh.promptCalls[0].blocks
       const evidence = JSON.stringify(blocks)
       expect(evidence).toContain("<conversation-checkpoint>")
-      expect(evidence).toContain("<tool-call>")
-      expect(evidence).toContain(result.content[0].id)
+      expect(evidence).toContain("[Assistant tool call]: execute(")
+      expect(evidence).not.toContain(result.content[0].id)
       expect(evidence).toContain("inspect")
       if (mode === "absent with user") expect(blocks.slice(-2)).toEqual([text("same"), expectedImage])
       fresh.send({ sessionUpdate: "agent_message_chunk", content: text("recovered") })
@@ -4577,7 +4577,7 @@ describe("harness plugin integration", () => {
       else expect(fresh.processOptions.harnessContext).toContain("REVIEWER_AGENT_SYSTEM")
       expect(fresh.promptCalls).toHaveLength(1)
       expect(fresh.promptCalls[0].sessionId).not.toBe(proc.promptCalls[0].sessionId)
-      expect(JSON.stringify(fresh.promptCalls[0].blocks)).toMatch(/<conversation-checkpoint>.*inspect.*<tool-call>.*<tool-result>.*first result/)
+      expect(JSON.stringify(fresh.promptCalls[0].blocks)).toMatch(/<conversation-checkpoint>.*inspect.*\[Assistant tool call\]: execute\(.*\[Tool result \(execute\)\]: first result/)
 
       const result = fresh.wire.execute("second")
       const batch = await within(Promise.race([

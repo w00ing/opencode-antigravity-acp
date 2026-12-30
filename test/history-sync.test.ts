@@ -63,6 +63,41 @@ test("multipart edits rebuild even with identical joined text and attachment lis
   }
 })
 
+test("rebuilt and lowered history use Core tool labels without XML, clipping or inline media bytes", () => {
+  const p = new Projection()
+  const body = "line\n".repeat(10_000) + "END"
+  const data = "QUJDRA=="
+  const tool = { id: "private-id", name: "read" }
+  const input = '{"path":"marker"}'
+  const rows = [
+    { role: "assistant", content: [{ type: "tool-call", ...tool, input }] },
+    { role: "tool", content: [{ type: "tool-result", ...tool, result: { type: "content", value: [
+      text(body), { type: "file", mime: "application/pdf", name: "doc.pdf", uri: `data:application/pdf;base64,${data}` },
+      text("after"),
+    ] } }] },
+  ] as const
+  for (const row of rows) p.response(row)
+  const evidence = rows.flatMap(sync.toolEvidence)
+  expect(evidence).toEqual([`[Assistant tool call]: read(${input})`, `[Tool result (read)]: ${body}\n[Attached application/pdf: doc.pdf]\nafter`])
+
+  const lowered = { toolName: tool.name, toolCallId: tool.id }
+  const fork = sync.auxiliaryPromptHistoryMatch("generate", [
+    { role: "assistant", content: [text("prior")] },
+    { role: "assistant", content: [{ type: "tool-call", ...lowered, input }] },
+    { role: "tool", content: [{ type: "tool-result", ...lowered, output: { type: "content", value: [
+      text(body), { type: "file-data", mediaType: "application/pdf", filename: "doc.pdf", data }, text("after"),
+    ] } }] },
+    { role: "user", content: [text("continue")] },
+  ], { groups: [replyCheckpoint("prior", "boundary")] })
+  const catchUp = fork!.match.catchUp.flatMap(block => block.type === "text" ? [block.text] : []).join("\n")
+  for (const rendered of [historyText(p.groups, 0), evidence.join("\n"), catchUp]) {
+    for (const line of evidence) expect(rendered).toContain(line)
+    expect(rendered).not.toMatch(/<\/?tool-(call|result)>/)
+    expect(rendered).not.toContain(data)
+    expect(rendered).not.toContain(tool.id)
+  }
+})
+
 test("moving a tool across text changes history; model prose stays visible", () => {
   const call = { type: "tool-call", id: "x", name: "read", input: {} }
   const reply = text("Quota exceeded. Permission denied. HTTP 429")

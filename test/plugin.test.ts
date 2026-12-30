@@ -2476,7 +2476,7 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
         const own = { model: { providerID: ACP_PROVIDER_ID }, messages: [acpTurn()], system: ["private"], tools: { bash: {} } }
         await run(own)
         expect(own.messages[0].content[0].text).toBe("LEAD")
-        expect(JSON.stringify(own.messages)).toMatch(/tool-call.*CMD.*tool-result.*OUT/)
+        expect(JSON.stringify(own.messages)).toMatch(/\[Assistant tool call\]: acp_run_command\(.*CMD.*\[Tool result \(acp_run_command\)\]: OUT/)
         expect(own.system).toEqual([])
         expect(own.tools).toEqual({})
       })
