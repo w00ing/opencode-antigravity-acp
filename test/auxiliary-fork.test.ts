@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { APICallError, type LanguageModelV3, type LanguageModelV3Prompt, type LanguageModelV3StreamPart as Part } from "@ai-sdk/provider"
 import { Effect, Exit, Scope, Stream } from "effect"
+import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -16,7 +17,7 @@ const binding = `antigravity-acp:session:${sid}`
 const historyText = "Find the failing integration checks."
 const reply = "Two integration checks failed."
 const request = "Write a notification."
-const boundary = "native-reply-1"
+const boundary = "m1"
 const text = (text: string) => ({ type: "text" as const, text })
 const user = (id: string, value: string) => ({ role: "user", id, content: [text(value)] })
 const metadata = { [providerID]: { acp: true } }
@@ -227,9 +228,9 @@ async function fixture(setup: Setup = {}) {
       }
       return { stopReason: setup.fault === "max_tokens" ? "max_tokens" : "end_turn" }
     }
-    answer(value = reply, messageId = boundary, stopReason = "end_turn") {
+    answer(value = reply, messageId: string | null = boundary, stopReason = "end_turn") {
       this.options.onUpdate!(this.id, { sessionUpdate: "agent_message_chunk", content: text(value),
-        ...(!setup.noBoundary && { messageId }) })
+        ...(!setup.noBoundary && messageId !== null && { messageId }) })
       this.pending!.resolve({ stopReason })
     }
     async cancel(id: string) { this.cancelled.push(id); this.pending?.resolve({ stopReason: "cancelled" }) }
@@ -355,7 +356,8 @@ async function fixture(setup: Setup = {}) {
     expect(primary.isClosed).toBe(false)
     expect(primary.calls).not.toContain("dispose")
   }
-  return { primary, procs, bridge, relay, history, side, untouched, started, release, bindingState: () => store.get(binding),
+  return { primary, procs, bridge, relay, history, open, side, untouched, started, release, bindingState: () => store.get(binding),
+    storage: ctx.storage,
     changeRole: () => { role = "You review releases." },
     moveSession: () => { directory = path.join(home, "moved"); fs.mkdirSync(directory) },
     next: (extra: unknown[] = []) => open("primary", [...history, user("next", "Continue."), ...extra]),
@@ -392,6 +394,207 @@ function fallback(f: Fixture, expected = historyText, last = request) {
   }
   return peer
 }
+
+describe("method A: post-update fork and compaction safety", () => {
+  const digest = (value: string) => createHash("sha256").update(value).digest("hex")
+  const revised = (f: Fixture) => f.primary.options.harnessContext!.replace("You maintain CI.", "You review releases.")
+
+  async function turn(f: Fixture, rows: unknown[], n: number, messageId: string | null = `m${n}`) {
+    const question = user(`u${n}`, `Question ${n}`)
+    const stream = await f.open("primary", [...rows, question])
+    expect(f.primary.isClosed).toBe(false)
+    expect(f.primary.prompts).toHaveLength(n)
+    const value = `Answer ${n}`
+    f.primary.answer(value, messageId)
+    success(await readAll(stream), value)
+    await tick()
+    expect(f.bindingState().sync.groups.at(-1).boundary?.messageId).toBe(messageId ?? undefined)
+    return [...rows, question, { ...assistant, id: `a${n}`, content: [{ ...text(value), providerMetadata: metadata }] }]
+  }
+
+  async function updated(messageId: string | null = "m2") {
+    const f = await fixture()
+    const { profile, guidance: { agent } } = f.bindingState()
+    f.changeRole()
+    const rows = await turn(f, f.history, 2, messageId)
+    expect(f.bindingState().profile).toBe(profile)
+    expect(f.bindingState().sync.groups).toHaveLength(4)
+    expect(f.bindingState().guidance).toEqual({ agent, baseline: digest(revised(f)), at: 4 })
+    return { f, rows }
+  }
+
+  async function replay(f: Fixture, context: string, opts: Side = {}) {
+    success(await f.send(opts))
+    expect(f.procs.flatMap(p => p.forks.map(fork => fork.messageId))).toEqual([])
+    const peer = fallback(f, historyText, opts.kind === "compaction" ? CORE_COMPACTION_PROMPT : request)
+    expect(peer.options.auxiliaryContext).toBe(context)
+  }
+
+  async function native(f: Fixture, rows: unknown[], kind: "generate" | "compaction", messageId: string) {
+    const index = f.procs.length
+    success(await f.send({ kind, rows }))
+    expect(f.procs).toHaveLength(index + 1)
+    const peer = f.procs[index]
+    expect(peer.created).toEqual([])
+    expect(peer.forks).toHaveLength(1)
+    expect(peer.forks[0]).toMatchObject({ source: f.primary.id, cwd, messageId })
+    expect(peer.prompts.map(p => p.blocks)).toEqual([[text(kind === "generate" ? request : CORE_COMPACTION_PROMPT)]])
+  }
+
+  test("pending guidance blocks a fork even when both contexts match the old baseline", async () => {
+    const f = await fixture()
+    const s = (f.bridge as any).sessions.get(sid)
+    s.guidance = { ...s.guidance, pending: digest(revised(f)) }
+    await replay(f, f.primary.options.harnessContext!)
+  })
+
+  test("a baseline matching only the auxiliary context cannot authorize a fork", async () => {
+    const f = await fixture()
+    const s = (f.bridge as any).sessions.get(sid)
+    f.changeRole()
+    s.guidance = { ...s.guidance, baseline: digest(revised(f)) }
+    expect(s.contextSnapshot.systemText).toBe(f.primary.options.harnessContext)
+    await replay(f, revised(f))
+  })
+
+  test("an auxiliary context differing from the confirmed baseline replays its own instructions", async () => {
+    const { f, rows } = await updated()
+    const guidance = "Check lint instead."
+    await replay(f, revised(f).replace("Check tests first.", guidance), { rows, guidance })
+  })
+
+  for (const kind of ["generate", "compaction"] as const) {
+    test(`${kind} forks at the confirmed update boundary m2 without replay`, async () => {
+      const { f, rows } = await updated()
+      await native(f, rows, kind, "m2")
+    })
+  }
+
+  test("withoutTail compaction trimmed to m1 replays with the updated instructions", async () => {
+    const { f, rows } = await updated()
+    await replay(f, revised(f), { kind: "compaction", rows, beforeCorePrompt(prompt) {
+      expect(prompt.splice(-2).map(row => row.role)).toEqual(["user", "assistant"])
+    } })
+  })
+
+  test("an update without a messageId blocks m1 until a safe boundary m3 exists", async () => {
+    const { f, rows } = await updated(null)
+    await replay(f, revised(f), { rows })
+    const third = await turn(f, rows, 3)
+    await native(f, third, "generate", "m3")
+  })
+
+  function primaryCompletion(parts: Part[]) {
+    expect(parts.find(p => p.type === "error")).toBeUndefined()
+    expect(parts.flatMap(p => p.type === "text-delta" ? [p.delta] : []).join("")).toBe("side answer")
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "end_turn" } })
+  }
+
+  test("primary fork at m2 publishes the confirmed guidance after split catch-up", async () => {
+    const { f, rows } = await updated()
+    const { agent } = f.bindingState().guidance
+    await turn(f, rows, 3)
+    const unseen = "Branch history: " + "x".repeat(220_000)
+    const live = "Continue the branch."
+    const stream = await f.open("primary", [
+      ...rows, user("branch", unseen),
+      { ...assistant, id: "branch-answer", content: [{ ...text("Branch answer."), providerMetadata: metadata }] },
+      user("live", live),
+    ])
+    const peer = f.procs.at(-1)!
+    if (peer === f.primary) peer.answer("side answer")
+    primaryCompletion(await readAll(stream))
+    await tick()
+    expect(f.procs.flatMap(p => p.created)).toHaveLength(1)
+    expect(peer.forks).toHaveLength(1)
+    expect(peer.forks[0]).toMatchObject({ source: f.primary.id, cwd, messageId: "m2" })
+    const chunks = peer.prompts.slice(0, -1)
+    expect(chunks.length).toBeGreaterThan(1)
+    const history = chunks.flatMap(({ id, blocks }) => {
+      expect(id).toBe(peer.id)
+      expect(blocks[0]).toMatchObject({ type: "text", text: expect.stringContaining('reply only with "OK"') })
+      return blocks.slice(1).flatMap(b => b.type === "text" ? [b.text] : [])
+    }).join("")
+    expect(history).toContain(unseen)
+    expect(history).toContain("Branch answer.")
+    expect(history).not.toContain(live)
+    expect(peer.prompts.at(-1)).toMatchObject({ id: peer.id, blocks: [text(live)] })
+    expect(f.bindingState().id).toBe(peer.id)
+    expect(f.bindingState().guidance).toEqual({ agent, baseline: digest(revised(f)), at: 4 })
+  })
+
+  test("an aborted fork fence allows a fresh primary when history changes before the fork point", async () => {
+    const { f, rows } = await updated()
+    await turn(f, rows, 3)
+    const before = structuredClone(f.bindingState())
+    const abort = new AbortController()
+    const set = f.storage.set
+    // Let the rewind write land, but withhold its acknowledgement until cancellation.
+    f.storage.set = (key, value) => key !== binding ? set(key, value) : Effect.tap(set(key, value), () =>
+      Effect.promise(() => { f.started.resolve(); return f.release.promise }))
+    const branch = "Branch at the second answer."
+    const opening = f.open("primary", [...rows, user("branch", branch)], { signal: abort.signal })
+    try {
+      await Promise.race([f.started.promise, opening.then(() => { throw new Error("Missing fork fence") })])
+      expect(f.bindingState().id).toBe(f.procs.at(-1)!.id)
+    } finally {
+      abort.abort()
+      f.storage.set = set
+      f.release.resolve()
+    }
+    await expect(opening).rejects.toHaveProperty("name", "AbortError")
+    await tick()
+    const abandoned = f.procs.at(-1)!
+    expect(abandoned.forks).toMatchObject([{ source: f.primary.id, messageId: "m2" }])
+    expect(abandoned.created).toEqual([])
+    expect(abandoned.prompts).toEqual([])
+    expect(f.bindingState()).toEqual(before)
+
+    const edited = "Review the release checks instead."
+    const stream = await f.open("primary", [user("u", edited), assistant, user("live", request)])
+    primaryCompletion(await readAll(stream))
+    await tick()
+    const fresh = f.procs.at(-1)!
+    expect(abandoned.prompts).toEqual([])
+    expect(fresh.created).toHaveLength(1)
+    expect(fresh.options.harnessContext).toBe(revised(f))
+    const blocks = fresh.prompts[0].blocks
+    expect(blocks.at(-1)).toEqual(text(request))
+    const history = JSON.stringify(blocks.slice(0, -1))
+    expect(history).toContain("<conversation-checkpoint>")
+    expect(history).toContain(edited)
+    expect(history).toContain(reply)
+    expect(history).not.toContain(historyText)
+    expect(history).not.toContain(branch)
+    expect(f.bindingState().id).toBe(fresh.id)
+    expect(f.bridge.getState(sid)).toMatchObject({ busy: false, acpSessionId: fresh.id })
+  })
+
+  for (const target of ["m1", "m3"]) {
+    test(`primary rewind to ${target} ${target === "m1" ? "starts fresh with updated instructions" : "forks without replay"}`, async () => {
+      const { f, rows } = await updated()
+      const third = await turn(f, rows, 3)
+      await turn(f, third, 4)
+      const prefix = target === "m1" ? f.history : third
+      const stream = await f.open("primary", [...prefix, user("branch", "Branch here.")])
+      const peer = f.procs.at(-1)!
+      if (peer === f.primary) peer.answer("side answer")
+      primaryCompletion(await readAll(stream))
+      const forks = f.procs.flatMap(p => p.forks)
+      if (target === "m1") {
+        expect(forks.map(fork => fork.messageId)).toEqual([])
+        expect(f.procs.flatMap(p => p.created)).toHaveLength(2)
+        expect(peer.options.harnessContext).toBe(revised(f))
+        expect(JSON.stringify(peer.prompts.at(-1)!.blocks)).toContain(historyText)
+      } else {
+        expect(forks).toHaveLength(1)
+        expect(forks[0]).toMatchObject({ source: f.primary.id, cwd, messageId: "m3" })
+        expect(f.procs.flatMap(p => p.created)).toHaveLength(1)
+        expect(peer.prompts.at(-1)!.blocks).toEqual([text("Branch here.")])
+      }
+    })
+  }
+})
 
 describe("auxiliary fork", () => {
   for (const mime of ["image/png", "application/pdf"]) {

@@ -44,7 +44,7 @@ type RawMessage = {
 type Message = LanguageModelV3Prompt[number]
 type ToolMedia = { result: number; size: number; files: { position: number; digest: string }[] }
 type Slot =
-  | { role: "user"; id: string; origin: SteerInputOrigin; live: boolean; parts: number; resemblesMedia: boolean; nonHuman?: boolean; instruction?: boolean }
+  | { role: "user"; id: string; origin: SteerInputOrigin; live: boolean; parts: number; resemblesMedia: boolean; nonHuman?: boolean; instruction?: boolean; projectedSystemHash?: string }
   | { role: "assistant"; results: readonly string[] }
   | { role: "tool"; media: ToolMedia[]; results: readonly string[] }
 
@@ -98,6 +98,7 @@ type Delivery = {
   inputs: LanguageModelV3Prompt
   inputOrigins: SteerInputOrigin[]
   inputClassifications: ReadonlyMap<string, SteerInputClassification>
+  projectedSystemUpdates?: ReadonlySet<string>
   history: LanguageModelV3Prompt
   toolErrorIds?: ReadonlySet<string>
   toolAbortedIds?: ReadonlySet<string>
@@ -288,6 +289,7 @@ function match(slots: Slot[], prompt: LanguageModelV3Prompt, session: Session) {
   const inputs: LanguageModelV3Prompt = []
   const inputOrigins: SteerInputOrigin[] = []
   const inputClassifications = new Map<string, SteerInputClassification>()
+  let projectedSystemUpdates: Set<string> | undefined
   const history: LanguageModelV3Prompt = []
   const ids: string[] = []
   let cursor = 0
@@ -312,6 +314,13 @@ function match(slots: Slot[], prompt: LanguageModelV3Prompt, session: Session) {
       if (!live) history.push(user)
       else {
         if (!user.content.length) return
+        // Only Core System slots carry this fingerprint. A changed SDK body
+        // still delivers normally, but cannot suppress a guidance update.
+        const part = user.content[0]
+        if (slot.projectedSystemHash && part?.type === "text" &&
+            visibleHash([{ type: "text", text: part.text }]) === slot.projectedSystemHash) {
+          (projectedSystemUpdates ??= new Set()).add(part.text)
+        }
         ids.push(slot.id)
         inputs.push(user)
         inputOrigins.push(slot.origin)
@@ -368,6 +377,7 @@ function match(slots: Slot[], prompt: LanguageModelV3Prompt, session: Session) {
   }
   if (cursor === prompt.length) return {
     ids, users, inputs, inputOrigins, inputClassifications, history, toolMedia, toolMediaPositions, ...(skillError && { skillError }),
+    ...(projectedSystemUpdates && { projectedSystemUpdates }),
   }
 }
 
@@ -456,17 +466,21 @@ export class Steering {
         const system = m.role === "system"
         const content = system ? [{ type: "text" as const, text: systemUpdate(m.content) }] : m.content
         const text = content.flatMap(p => p.type === "text" ? [p.text] : []).join("")
-        const key = `${m.role}:${visibleHash(content)}`
+        const hash = visibleHash(content)
+        const key = `${m.role}:${hash}`
         const occurrence = occurrences.get(key) ?? 0
         occurrences.set(key, occurrence + 1)
-        const id = `projected:${key}:${occurrence}`
+        // Internal ledger only: validID rejects NUL, so a host ID cannot
+        // mark a generated notice sent, refused or deferred.
+        const id = `projected:${key}\0${occurrence}`
         projection?.input(id, system ? "System" : "User", text,
           content.flatMap(part => part.type === "media" ? [{ ...part.media, filename: part.filename }] : []), content)
         const live = !session.refused.has(id) && (position > boundary || !!session.deferred?.has(id))
         if (live && session.sent.has(id)) continue
         if (live) ids.push(id)
         owner.slots.push({ role: "user", id, live, parts: content.length, resemblesMedia: mediaEnvelope(content),
-          origin: system ? "system" : "other", nonHuman: true, instruction: system })
+          origin: system ? "system" : "other", nonHuman: true, instruction: system,
+          projectedSystemHash: system && live ? hash : undefined })
         messages[kept++] = { role: "user", content }
         continue
       }

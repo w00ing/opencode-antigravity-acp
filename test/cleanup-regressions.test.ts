@@ -9,7 +9,7 @@ import {
   type AcpProcessOptions, type AcpPromptResult,
 } from "../src/acp-client.js"
 import { markConfigReceipt } from "../src/acp-config.js"
-import { harnessPersona } from "../src/harness-persona.js"
+import { harnessPersona, systemUpdate } from "../src/harness-persona.js"
 import { harnessProfileId } from "../src/harness-profile.js"
 import { ACP_PROVIDER_ID as providerID } from "../src/history-sanitizer.js"
 import { HOST_WINDOW } from "../src/history-sync.js"
@@ -942,7 +942,7 @@ test("③/④: an aborted tool plus changed launch retires the old process", asy
   await read(stream)
 })
 
-test("④/⑤: apply changed instructions through the role file, after the parked tool returns", async () => {
+test("④/⑤: defer changed instructions until the parked tool returns, then update the live session once", async () => {
   fs.mkdirSync(path.join(cwd, ".agents"))
   fs.writeFileSync(path.join(cwd, ".agents", "unrelated.md"), "Not the OpenCode role")
   const f = await fixture()
@@ -951,27 +951,37 @@ test("④/⑤: apply changed instructions through the role file, after the parke
   expect((await response).isError).toBe(false)
   expect(f.procs).toHaveLength(1)
   expect(f.proc().options.harnessContext).toContain("original")
+  expect(f.prompts.map(p => p.blocks)).toEqual([[text("a")]])
   f.answer()
   await read(next)
-  const last = await f.open([user("a"), call(id), tool(id, "ok"), assistant("ok"), user("b")], "revised")
-  expect(f.procs).toHaveLength(2)
-  expect(f.procs[0].isClosed).toBe(true)
-  expect(f.proc().options.harnessContext).toContain("revised")
-  expect(JSON.stringify(f.prompts.at(-1).blocks)).not.toMatch(/guidance update|Updated OpenCode baseline|revised/)
-  f.answer()
+  const history = () => [user("a"), call(id), tool(id, "ok"), assistant("ok"), user("b")]
+  const last = await f.open(history(), "revised")
+  expect(f.procs).toHaveLength(1)
+  expect(f.procs[0].isClosed).toBe(false)
+  const revised = harnessPersona(undefined, [text("host"), text("revised")], cwd)
+  expect(f.prompts[1]).toMatchObject({ id: f.prompts[0].id, blocks: [text(systemUpdate([text(revised)])), text("b")] })
+  f.answer("done", "m2")
   await read(last)
+  const following = await f.open([...history(), assistant("done"), user("c")], "revised")
+  expect(f.procs).toHaveLength(1)
+  expect(f.prompts[2].blocks).toEqual([text("c")])
+  f.answer("ok", "m3")
+  await read(following)
 })
 
-test("④: preserve host system updates and environment while rotating the launch profile", async () => {
+test("④: preserve host system updates and environment while updating the live session", async () => {
   const f = await fixture()
   const first = await f.open([user("a")])
   f.answer()
   await read(first)
   const stream = await f.open([user("a"), assistant("ok"), { role: "system", content: [text("one < two")] }, user("b")], "new baseline")
-  expect(f.procs).toHaveLength(2)
-  expect(f.proc().options.harnessContext).toContain("new baseline")
-  expect(f.proc().options.harnessContext).toContain(`cwd: ${cwd}`)
-  expect(f.prompts[1].blocks.slice(-2)).toEqual([text("<system-update>\none &lt; two\n</system-update>"), text("b")])
+  expect(f.procs).toHaveLength(1)
+  expect(f.procs[0].isClosed).toBe(false)
+  expect(f.prompts[1].id).toBe(f.prompts[0].id)
+  const baseline = harnessPersona(undefined, [text("host"), text("new baseline")], cwd)
+  expect(f.prompts[1].blocks).toEqual([
+    text(systemUpdate([text(baseline)])), text("<system-update>\none &lt; two\n</system-update>"), text("b"),
+  ])
   f.answer()
   await read(stream)
 })
