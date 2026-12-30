@@ -1687,12 +1687,12 @@ test("host history: historical user and tool images stay beside their turns insi
     expect(parts.some(p => p.type === "tool-call")).toBe(false)
   }))
 
-test("batch4: whole Korean checkpoint goes to a fresh worker without a synthetic continuation", () =>
+test("batch4: a small Korean checkpoint goes to a fresh worker without a synthetic continuation", () =>
   withPluginFixture(async f => {
     const first = await f.lm.doStream(await f.context([initial], durable([initial])))
     ack(f.procs[0])
     await readAll(first.stream)
-    const body = `<conversation-checkpoint>\n${"이전 기록입니다. 🧭 ".repeat(10_000)}\n</conversation-checkpoint>`
+    const body = `<conversation-checkpoint>\n${"이전 기록입니다. 🧭 ".repeat(5_000)}\n</conversation-checkpoint>`
     const opts = await f.context([human("cp", body)], [{ id: "cp", type: "compaction", reason: "auto",
       status: "completed", summary: "Summary" } as Stored])
     const response = await f.lm.doStream(opts)
@@ -1702,6 +1702,121 @@ test("batch4: whole Korean checkpoint goes to a fresh worker without a synthetic
     ack(replacement)
     expectStop(await readAll(response.stream))
   }))
+
+describe("automatic checkpoint replay", () => {
+  const raw = { id: "cp", type: "compaction", reason: "auto", status: "completed", summary: "Summary" }
+  const latest = "LATEST: 마지막 요청은 이 문장입니다 🧭"
+  const body = `<conversation-checkpoint>\n${"이전 기록입니다. 🧭 ".repeat(10_000)}\n${latest}\n</conversation-checkpoint>`
+  const terminal = (limit: string) => ({ role: "assistant", content: [text(limit)] })
+  const key = (f: Fixture) => `antigravity-acp:session:${f.sid}`
+
+  test.each(["none", "last step", "structured"])("keeps the latest request live and any control last: %s", mode =>
+    withPluginFixture(async f => {
+      const limit = mode === "none" ? "" : stepLimits[mode === "last step" ? 0 : 1]
+      const first = await f.lm.doStream(await f.context([initial], durable([initial])))
+      ack(f.procs[0])
+      expectStop(await readAll(first.stream))
+      const before = f.store.get(key(f))
+      // Also cross the cap with just the terminal control, and put the
+      // request across a forward chunk boundary on a longer checkpoint.
+      const value = !limit ? body : limit === stepLimits[0]
+        ? "x".repeat(200_001 - Buffer.byteLength(limit + latest)) + latest
+        : "🧭".repeat(149_695) + latest
+      const rows = [human("cp", value), ...(limit ? [terminal(limit)] : [])]
+      const opts = await f.context(rows, [raw])
+      const { stream } = await f.lm.doStream(opts)
+      const p = f.procs[1]
+      const ledger = f.bridge.steering["sessions"].get(f.sid)!
+      const reader = collectParts(stream)
+      const count = Number((p.promptCalls[0].blocks[0] as any).text.match(/part 1 of (\d+)/)?.[1])
+      expect(count).toBeGreaterThan(0)
+      let replayed = ""
+      for (let i = 0; i < count; i++) {
+        expect(ledger.sent.has(raw.id)).toBe(false)
+        expect(f.store.get(key(f))).toEqual(before)
+        const [header, ...blocks] = p.promptCalls[i].blocks as { text: string }[]
+        expect(header.text).toContain('reply only with "OK"')
+        const chunk = blocks.map(block => block.text).join("")
+        expect(chunk.isWellFormed()).toBe(true)
+        expect(Buffer.byteLength(header.text + chunk)).toBeLessThanOrEqual(200_000)
+        replayed += chunk
+        p.send({ sessionUpdate: "agent_message_chunk", content: text("OK") })
+        p.promptCalls[i].resolve({ stopReason: "end_turn" })
+        await waitFor(() => p.promptCalls.length > i + 1)
+      }
+      expect(ledger.sent.has(raw.id)).toBe(true)
+      expect(replayed.includes(latest)).toBe(false)
+      expect(reader.parts.map(part => part.type)).toEqual(["stream-start"])
+      const [tail, ...control] = p.promptCalls[count].blocks as { text: string }[]
+      expect(tail.text.isWellFormed()).toBe(true)
+      expect(tail.text.includes(latest)).toBe(true)
+      expect(Buffer.byteLength(tail.text + limit)).toBeLessThanOrEqual(200_000)
+      expect(replayed + tail.text === value).toBe(true)
+      expect(control).toEqual(limit ? [text(limit)] : [])
+      expect(f.store.get(key(f))).toEqual(before)
+      p.send({ sessionUpdate: "agent_message_chunk", content: text("live answer") })
+      ack(p)
+      const parts = await reader.finished
+      expectStop(parts)
+      expect(parts.filter(part => part.type === "text-delta").map(part => part.delta)).toEqual(["live answer"])
+      expect(p.promptCalls).toHaveLength(count + 1)
+      expect(f.store.get(key(f))).toMatchObject({ handoff: false })
+    }))
+
+  test("a human-written checkpoint lookalike stays verbatim in one prompt", () =>
+    withPluginFixture(async f => {
+      const rows = [human("cp", body)]
+      const { stream } = await f.lm.doStream(await f.context(rows, durable(rows)))
+      const p = f.procs[0]
+      expect(p.promptCalls.map(call => call.blocks)).toEqual([[text(body)]])
+      ack(p)
+      expectStop(await readAll(stream))
+    }))
+
+  test.each([99_967, 99_965])("terminal name of length %i leaves no complete checkpoint code point", size =>
+    withPluginFixture(async f => {
+      const name = "a".repeat(size)
+      const limit = `This is your last step: only ${name} will run. Call ${name} now with your result.`
+      expect(200_000 - Buffer.byteLength(limit)).toBe(size === 99_967 ? -1 : 3)
+      const opts = await f.context([human("cp", "🧭"), terminal(limit)], [raw])
+      expectApiFailure(await readAll((await f.lm.doStream(opts)).stream), 422, /checkpoint and terminal control/i)
+      expect(f.procs).toHaveLength(0)
+      expect(f.bridge.steering["sessions"].get(f.sid)!.sent.has("cp")).toBe(false)
+    }))
+
+  test("a parked result is historical evidence, not permission to steer the checkpoint on an old relay", () =>
+    withPluginFixture(async f => {
+      const step = await detached(f, initial, { type: "text", value: "old evidence" }, undefined, durable([initial]))
+      const rows = [...step.messages, human("cp", body), terminal(stepLimits[0])]
+      const { stream } = await f.lm.doStream(await f.context(rows, [...durable(step.messages), raw]))
+      expect(f.procs).toHaveLength(2)
+      expect(step.proc.promptCalls).toHaveLength(1)
+      expect((await step.relay).isError).toBe(true)
+      await expect(step.proc.wire.list()).rejects.toThrow("Relay tools/list failed")
+      const p = f.procs[1]
+      expect(JSON.stringify(p.promptCalls[0].blocks).includes("old evidence")).toBe(true)
+      expect(f.bridge.mcpRelay["handlers"].turnOwner?.(f.sid)).toBeUndefined()
+      p.send({ sessionUpdate: "tool_call", toolCallId: "old", name: "mcp_oc_execute" })
+      expectApiFailure(await within(readAll(stream), 500, "checkpoint tool rejection"), 422, /history/i)
+      expect(p.promptCalls).toHaveLength(1)
+      expect(f.bridge.steering["sessions"].get(f.sid)!.sent.has(raw.id)).toBe(false)
+    }))
+
+  test("a failed initial checkpoint stays unpublished and cannot send a later control alone", () =>
+    withPluginFixture(async f => {
+      const row = human("cp", body)
+      const { stream } = await f.lm.doStream(await f.context([row], [raw]))
+      const p = f.procs[0]
+      expect(f.bridge.steering["sessions"].get(f.sid)!.sent.has(raw.id)).toBe(false)
+      p.promptCalls[0].reject({ acpCode: 429 })
+      expectApiFailure(await readAll(stream), 429, /quota/i)
+      expect(f.store.has(key(f))).toBe(false)
+      const retry = await f.lm.doStream(await f.context([row, terminal(stepLimits[1])], [raw]))
+      expect(f.procs).toHaveLength(1)
+      expectStop(await readAll(retry.stream))
+      expect(p.promptCalls).toHaveLength(1)
+    }))
+})
 
 test("batch4: long missed history catches up inline in the stored conversation", () =>
   withPluginFixture(async f => {
@@ -1721,6 +1836,590 @@ test("batch4: long missed history catches up inline in the stored conversation",
     ack(p)
     expectStop(await readAll(request.stream))
   }))
+
+describe("primary history chunks", () => {
+  const key = (f: Fixture) => `antigravity-acp:session:${f.sid}`
+  const latest = human("latest", "LIVE: 끝까지 전달해 주세요 🧭")
+  const big = human("old", "이전 🧭".repeat(54_000))
+  const history = [big, persistedAnswer, latest]
+  const sent = (f: Fixture) => f.bridge.steering["sessions"].get(f.sid)!.sent.has(latest.id)
+  const chunkCount = (call: FakePromptCall) => {
+    const count = Number((call.blocks[0] as { text: string }).text.match(/part 1 of (\d+)/)?.[1])
+    expect(count).toBeGreaterThanOrEqual(3)
+    return count
+  }
+  const open = async (f: Fixture, abortSignal?: AbortSignal) => {
+    const options = await f.context(history, durable(history))
+    const { stream } = await f.lm.doStream({ ...options, abortSignal })
+    const p = f.procs[0]
+    expect(sent(f)).toBe(false)
+    expect(f.store.has(key(f))).toBe(false)
+    return { stream, p }
+  }
+
+  test.each([0, 1])("legacy checkpoint + live media at 200000 + %i estimated bytes", extra =>
+    withPluginFixture(async f => {
+      f.bridge.updateContextSnapshot(f.sid, hostSnapshot)
+      const wrap = (s: string) => `<conversation-checkpoint>\n<assistant>\n${s}\n</assistant>\n</conversation-checkpoint>`
+      const body = "x".repeat(200_000 + extra - Buffer.byteLength(wrap("") + "same") - 8_000)
+      const { stream } = await f.lm.doStream({
+        prompt: lower([{ role: "assistant", content: [text(body)] }, attached]),
+        headers: { "x-opencode-session-id": f.sid }, tools: sdkTools(hostTools),
+      })
+      const p = f.procs[0]
+      expect(p.promptCalls).toHaveLength(1)
+      if (extra) {
+        expect(p.promptCalls[0].blocks.length).toBe(2)
+        expect(p.promptCalls[0].blocks[1]).toEqual(text(wrap(body)))
+        ack(p)
+        await waitFor(() => p.promptCalls.length === 2)
+        expect(p.promptCalls[1].blocks).toEqual([text("same"), expectedImage])
+      } else {
+        expect(p.promptCalls[0].blocks).toEqual([text(wrap(body)), text("same"), expectedImage])
+      }
+      ack(p)
+      expectStop(await readAll(stream))
+    }))
+
+  test("large rebuild is sequential, ordered and silent; only the live turn streams and runs tools", () =>
+    withPluginFixture(async f => {
+      const rows = [big, persistedAnswer, attached, { ...persistedAnswer, id: "tail", content: [text("newest")] }, latest]
+      const { stream } = await f.lm.doStream(await f.context(rows, durable(rows)))
+      const p = f.procs[0]
+      const reader = collectParts(stream)
+      const calls = p.promptCalls
+      const count = chunkCount(calls[0])
+      const rendered: string[] = []
+      for (let i = 0; i < count; i++) {
+        expect(calls).toHaveLength(i + 1)
+        expect(sent(f)).toBe(false)
+        expect(f.store.has(key(f))).toBe(false)
+        expect(f.bridge.mcpRelay["handlers"].turnOwner?.(f.sid)).toBeUndefined()
+        const [note, ...blocks] = calls[i].blocks as any[]
+        expect(note.text).toContain(`part ${i + 1} of ${count}`)
+        expect(note.text).toMatch(/do not call tools.*reply only with "OK"/i)
+        let bytes = Buffer.byteLength(note.text)
+        for (const b of blocks) {
+          if (b.type === "text") {
+            expect(b.text.isWellFormed()).toBe(true)
+            bytes += Buffer.byteLength(b.text)
+            rendered.push(b.text)
+          } else {
+            expect(b).toEqual(expectedImage)
+            bytes += 8_000
+            rendered.push("[image]")
+          }
+        }
+        expect(bytes).toBeLessThanOrEqual(200_000)
+        p.send({ sessionUpdate: "agent_thought_chunk", content: text("hidden") })
+        p.send({ sessionUpdate: "agent_message_chunk", messageId: "not-a-boundary", content: text("OK") })
+        await tick()
+        expect(reader.parts.map(part => part.type)).toEqual(["stream-start"])
+        expect(calls).toHaveLength(i + 1)
+        calls[i].resolve({ stopReason: "end_turn" })
+        await waitFor(() => calls.length > i + 1)
+      }
+      const checkpoint = rendered.join("")
+      expect(checkpoint.includes(big.content[0].text)).toBe(true)
+      expect(checkpoint.endsWith("earlier attachment[image]<assistant>\nnewest\n</assistant>\n</conversation-checkpoint>")).toBe(true)
+      expect(checkpoint.includes("LIVE:")).toBe(false)
+      expect(calls[count].blocks).toEqual(latest.content)
+      expect(sent(f)).toBe(true)
+      expect(f.store.has(key(f))).toBe(false)
+      p.send({ sessionUpdate: "agent_message_chunk", content: text("live") })
+      const relay = p.wire.execute("live code")
+      const parts = await within(reader.finished, 500, "live tools")
+      expect(parts.filter(part => part.type === "text-delta").map(part => part.delta)).toEqual(["live"])
+      const callsOut = parts.filter(part => part.type === "tool-call")
+      expect(callsOut).toHaveLength(1)
+      const tool = { id: callsOut[0].toolCallId, name: "execute" }
+      const continuation = [...rows,
+        { role: "assistant", content: [text("live"), { type: "tool-call", ...tool, input: { code: "live code" } }] },
+        { role: "tool", content: [{ type: "tool-result", ...tool, result: { type: "text", value: "done" } }] }]
+      const tail = await f.lm.doStream(await f.context(continuation, durable(continuation)))
+      expect(await relay).toEqual({ content: [text("done")], isError: false })
+      ack(p)
+      expectStop(await readAll(tail.stream))
+      expect(f.store.get(key(f))).toMatchObject({ handoff: false })
+      expect(JSON.stringify(f.store.get(key(f)))).not.toContain("not-a-boundary")
+    }))
+
+  test("oversized catch-up replays only missed turns and commits just the live answer", () =>
+    withPluginFixture(async f => {
+      const first = await f.lm.doStream(await f.context([initial], durable([initial])))
+      const p = f.procs[0]
+      p.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
+      ack(p)
+      await readAll(first.stream)
+      const rows = [initial, persistedAnswer, big, { ...persistedAnswer, id: "later" }, latest]
+      const next = await f.lm.doStream(await f.context(rows, durable(rows)))
+      expect(sent(f)).toBe(false)
+      expect(f.store.get(key(f))).toMatchObject({ sync: { interrupted: true } })
+      const count = chunkCount(p.promptCalls[1])
+      for (let i = 1; i <= count; i++) {
+        expect(JSON.stringify(p.promptCalls[i].blocks).includes("inspect")).toBe(false)
+        p.send({ sessionUpdate: "agent_message_chunk", content: text("OK") })
+        p.promptCalls[i].resolve({ stopReason: "end_turn" })
+        await waitFor(() => p.promptCalls.length > i + 1)
+      }
+      expect(p.promptCalls.at(-1)?.blocks).toEqual(latest.content)
+      p.send({ sessionUpdate: "agent_message_chunk", content: text("answer") })
+      ack(p)
+      expectStop(await readAll(next.stream))
+      const after = [...rows, { role: "assistant", id: "answer", content: [text("answer")] }, another]
+      const final = await f.lm.doStream(await f.context(after, durable(after)))
+      expect(f.newSessionCalls).toBe(1)
+      expect(p.promptCalls.at(-1)?.blocks).toEqual(another.content)
+      ack(p)
+      expectStop(await readAll(final.stream))
+    }))
+
+  test.each(["abort", "cancel"])("%s immediately retires a stalled replay, even if the peer ignores the signal", mode =>
+    withPluginFixture(async f => {
+      const controller = new AbortController()
+      const { p, stream } = await open(f, controller.signal)
+      let signal: AbortSignal | undefined
+      let attempts = 0
+      const stalled = Promise.withResolvers<AcpPromptResult>()
+      p.prompt = (_id, _blocks, options) => { attempts++; signal = options?.signal; return stalled.promise }
+      ack(p)
+      await waitFor(() => !!signal)
+      if (mode === "abort") {
+        controller.abort()
+        expect((await promptly(readAll(stream))).at(-1)).toMatchObject({ type: "error", error: { name: "AbortError" } })
+      } else await promptly(stream.cancel())
+      expect(signal!.aborted).toBe(true)
+      expect(p.isClosed).toBe(true)
+      expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
+      stalled.resolve({ stopReason: "end_turn" })
+      await tick()
+      expect(attempts).toBe(1)
+      expect(p.notifyCancelCalls).toEqual([p.promptCalls[0].sessionId])
+      expect(sent(f)).toBe(false)
+      expect(f.store.has(key(f))).toBe(false)
+      const next = await f.primary([another])
+      expect(f.newSessionCalls).toBe(2)
+      ack(f.procs[1])
+      expectStop(await readAll(next.stream))
+    }))
+
+  test("an abort racing the last acknowledgement wins over live dispatch", () =>
+    withPluginFixture(async f => {
+      const controller = new AbortController()
+      const { p, stream } = await open(f, controller.signal)
+      const count = chunkCount(p.promptCalls[0])
+      for (let i = 0; i < count; i++) {
+        await waitFor(() => p.promptCalls.length > i)
+        p.promptCalls[i].resolve({ stopReason: "end_turn" })
+      }
+      controller.abort()
+      expect((await promptly(readAll(stream))).at(-1)).toMatchObject({ type: "error", error: { name: "AbortError" } })
+      await tick()
+      expect(p.promptCalls).toHaveLength(count)
+      expect(sent(f)).toBe(false)
+      expect(f.store.has(key(f))).toBe(false)
+    }))
+
+  test.each(["in-place", "replacement"])("failed %s replay cannot be resumed as a synced binding", mode =>
+    withPluginFixture(async f => {
+      const first = await f.lm.doStream(await f.context([initial], durable([initial])))
+      const original = f.procs[0]
+      original.send({ sessionUpdate: "agent_message_chunk", content: text("previous answer") })
+      ack(original)
+      expectStop(await readAll(first.stream))
+      const prior = f.store.get(key(f)) as any
+      const rows = [initial, persistedAnswer, big, { ...persistedAnswer, id: "later" }, latest]
+      const role = mode === "replacement" ? { system: [text("default"), harnessInstruction("new instructions")] } : {}
+      const { stream } = await f.lm.doStream(await f.context(rows, durable(rows), providerID, role))
+      const p = f.procs.at(-1)!
+      const offset = mode === "replacement" ? 0 : 1
+      expect(p === original).toBe(mode === "in-place")
+      expect(sent(f)).toBe(false)
+      p.promptCalls[offset].resolve({ stopReason: "end_turn" })
+      await waitFor(() => p.promptCalls.length === offset + 2)
+      p.promptCalls.at(-1)!.reject({ acpCode: 429, message: "private" })
+      p.exit()
+      expectApiFailure(await readAll(stream), 429, /quota exhausted/i)
+      expect(sent(f)).toBe(false)
+      expect(f.store.get(key(f))).toEqual(mode === "replacement" ? prior :
+        { ...prior, sync: { ...prior.sync, interrupted: true } })
+      const next = await f.primary([another])
+      const fresh = f.procs.at(-1)!
+      expect(fresh.promptCalls[0].sessionId).not.toBe(p.promptCalls[offset].sessionId)
+      ack(fresh)
+      expectStop(await readAll(next.stream))
+    }))
+
+  test.each(["max_tokens", "tool_call", "tool_call_update", "permission", "elicitation", "relay", "403", "429"])(
+    "%s fails the replay without dispatching or marking the live request", mode =>
+      withPluginFixture(async f => {
+        const { p, stream } = await open(f)
+        ack(p)
+        await waitFor(() => p.promptCalls.length === 2)
+        const call = p.promptCalls[1]
+        if (mode === "permission") {
+          const outcome = await p.permission({ sessionId: call.sessionId, toolCall: { name: "mcp_oc_execute", toolCallId: "tool" },
+            options: [{ optionId: "once", kind: "allow_once" }] })
+          expect(outcome.outcome).toBe("cancelled")
+        } else if (mode === "elicitation") {
+          const response = await p.processOptions.onElicitation!({ sessionId: call.sessionId, mode: "form", message: "do not ask" })
+          expect(response.action).toBe("cancel")
+        } else if (mode === "relay") {
+          const relay = f.bridge.mcpRelay
+          const headers = new Headers({ "Content-Type": "application/json" })
+          for (const { name, value } of relay.authHeaders(f.sid)) headers.set(name, value)
+          const response = await fetch(relay.urlForSession(f.sid), {
+            method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "execute" } }),
+          })
+          expect(response.ok).toBe(false)
+        } else if (mode === "tool_call" || mode === "tool_call_update") {
+          p.send({ sessionUpdate: mode, name: "mcp_oc_execute", toolCallId: "tool", status: "pending" })
+        } else if (mode === "max_tokens") call.resolve({ stopReason: mode })
+        else call.reject({ acpCode: Number(mode), message: "private" })
+        const parts = await within(readAll(stream), 500, mode)
+        expect(parts.map(part => part.type)).toEqual(["stream-start", "error"])
+        expectApiFailure(parts, Number(mode) || 422, /permission denied|quota exhausted|history/i)
+        expect(p.isClosed).toBe(true)
+        expect(f.bridge.hasActiveTurn(f.sid)).toBe(false)
+        expect(sent(f)).toBe(false)
+        expect(f.store.has(key(f))).toBe(false)
+        expect(p.promptCalls).toHaveLength(2)
+        expect(f.procs).toHaveLength(1)
+      }))
+})
+
+describe("split replay publication", () => {
+  const key = (f: Fixture) => `antigravity-acp:session:${f.sid}`
+  const long = human("long", "old context ".repeat(21_000))
+  const live = human("live", "LIVE ONLY ONCE")
+  const rows = [long, persistedAnswer, live]
+  const legacy = (f: Fixture, signal?: AbortSignal) => {
+    f.bridge.updateContextSnapshot(f.sid, hostSnapshot)
+    return f.lm.doStream({ prompt: lower(rows), tools: sdkTools(hostTools),
+      headers: { "x-opencode-session-id": f.sid }, abortSignal: signal })
+  }
+  const seed = async (f: Fixture, handoff = false) => {
+    const first = await f.open()
+    ack(f.procs[0])
+    expectStop(await readAll(first.stream))
+    const prior = { ...(f.store.get(key(f)) as object), id: "prior", handoff }
+    f.store.set(key(f), prior)
+    f.procs[0].exit()
+    await tick()
+    return prior
+  }
+  const finishHistory = async (p: FakeProc) => {
+    const count = Number((p.promptCalls[0].blocks[0] as any).text.match(/part 1 of (\d+)/)?.[1])
+    expect(count).toBeGreaterThan(0)
+    for (let i = 0; i < count; i++) {
+      await waitFor(() => p.promptCalls.length > i)
+      p.promptCalls[i].resolve({ stopReason: "end_turn" })
+    }
+    return count
+  }
+  const reload = async (f: Fixture, prior: string) => {
+    const next = await f.open({ text: "explicit next" })
+    const p = f.procs.at(-1)!
+    expect(p.promptCalls[0]).toMatchObject({ sessionId: prior, blocks: [text("explicit next")] })
+    ack(p)
+    expectStop(await readAll(next.stream))
+  }
+  const expectRetired = (f: Fixture) => {
+    const s = f.bridge["sessions"].get(f.sid)!
+    expect(s.proc).toBeUndefined()
+    expect(s.acpSessionId).toBeUndefined()
+    expect(s.cancelledResumeId).toBeUndefined()
+    expect(s.deferredSessionId).toBeUndefined()
+    expect(s.pendingFreshHandoff).toBeUndefined()
+    expect(s.sync).toBeUndefined()
+    expect(s.forceFreshStart).toBeUndefined()
+    expect(s.relayOwner).toBeUndefined()
+  }
+
+  test.each(["empty", "stored"])("legacy chunks never mutate a published ID, even on dispose with broken removal (%s)", mode =>
+    withPluginFixture(async f => {
+      const prior = mode === "stored" ? await seed(f, true) : undefined
+      const storage = (f.bridge as any).ctx.storage
+      storage.remove = () => Effect.fail(new Error("cannot remove"))
+      const { stream } = await legacy(f)
+      const p = f.procs.at(-1)!
+      expect(p.promptCalls[0].sessionId).not.toBe(prior?.id)
+      expect(f.store.get(key(f))).toEqual(prior)
+      await f.bridge.disposeAll()
+      await readAll(stream)
+      expect(p.isClosed).toBe(true)
+      expect(f.store.get(key(f))).toEqual(prior)
+    }))
+
+  test("a warm legacy handoff switches peers before the first history-only mutation", () =>
+    withPluginFixture(async f => {
+      f.bridge.updateContextSnapshot(f.sid, hostSnapshot)
+      const small = await f.lm.doStream({
+        prompt: lower([initial, persistedAnswer, another]), headers: { "x-opencode-session-id": f.sid },
+      })
+      const old = f.procs[0]
+      old.promptCalls[0].reject({ acpCode: -32603 })
+      expect((await readAll(small.stream)).at(-1)?.type).toBe("error")
+      const prior = f.store.get(key(f))
+      expect(prior).toMatchObject({ handoff: true })
+      expect(old.isClosed).toBe(false)
+      const { stream } = await legacy(f)
+      expect(old.isClosed).toBe(true)
+      expect(old.promptCalls).toHaveLength(1)
+      expect(f.procs[1].promptCalls[0].sessionId).not.toBe(old.promptCalls[0].sessionId)
+      await stream.cancel()
+      expect(f.store.get(key(f))).toEqual(prior)
+    }))
+
+  test.each(["429", "403", "generic", "cancelled", "abort", "storage"])("legacy live failure %s retires the replay without retry", mode =>
+    withPluginFixture(async f => {
+      const prior = await seed(f, true)
+      const controller = new AbortController()
+      const { stream } = await legacy(f, controller.signal)
+      const p = f.procs.at(-1)!
+      const n = await finishHistory(p)
+      await waitFor(() => p.promptCalls.length > n)
+      const last = p.promptCalls[n]
+      expect(last.blocks).toEqual(live.content)
+      expect(last.sessionId).not.toBe(prior.id)
+      expect(f.store.get(key(f))).toEqual(prior)
+      const storage = (f.bridge as any).ctx.storage
+      const set = storage.set
+      if (mode === "storage") {
+        storage.set = () => Effect.fail(new Error("storage unavailable"))
+        last.resolve({ stopReason: "end_turn" })
+      } else if (mode === "abort") controller.abort()
+      else if (mode === "cancelled") last.resolve({ stopReason: "cancelled" })
+      else last.reject({ acpCode: mode === "generic" ? -32603 : Number(mode), message: "private" })
+      const parts = await within(readAll(stream), 500, "failed live")
+      if (mode === "403" || mode === "429") expectApiFailure(parts, Number(mode), /quota|permission/i)
+      if (mode === "storage" || mode === "generic") expectApiFailure(parts, 502, /could not/i)
+      expect(p.isClosed).toBe(true)
+      expectRetired(f)
+      expect(f.store.get(key(f))).toEqual(prior)
+      expect(p.promptCalls).toHaveLength(n + 1)
+      storage.set = set
+      await reload(f, prior.id)
+    }))
+
+  test.each(["403", "exit", "unsettled", "missing"])("projected %s leaves no replacement state before reloading the prior binding", mode =>
+    withPluginFixture(async f => {
+      const prior = await seed(f)
+      const { stream } = await f.lm.doStream(await f.context(rows, durable(rows)))
+      const p = f.procs.at(-1)!
+      const n = await finishHistory(p)
+      await waitFor(() => p.promptCalls.length > n)
+      if (mode === "403" || mode === "exit") {
+        if (mode === "403") p.promptCalls[n].reject({ acpCode: 403 })
+        else p.exit()
+        expectApiFailure(await readAll(stream), mode === "403" ? 403 : 502, /permission|connection/i)
+      } else {
+        const relay = p.wire.execute()
+        const call = (await readAll(stream)).find(part => part.type === "tool-call")!
+        const tool = { id: call.toolCallId, name: call.toolName }
+        const messages = [
+          { role: "assistant", content: [{ type: "tool-call", ...tool, input: { code: "1" } }] },
+          { role: "tool", content: [{ type: "tool-result", ...tool, result: { type: "text", value: "done" } }] },
+        ]
+        if (mode === "missing") {
+          const options = await f.context([another])
+          const entered = Promise.withResolvers<void>()
+          const unblock = Promise.withResolvers<string>()
+          const original = f.bridge["sessionDirectory"]
+          f.bridge["sessionDirectory"] = async () => { entered.resolve(); return unblock.promise }
+          const abort = new AbortController()
+          const opening = f.lm.doStream({ ...options, abortSignal: abort.signal })
+          await within(entered.promise, 500, "recovery preflight")
+          expectRetired(f)
+          abort.abort()
+          f.bridge["sessionDirectory"] = original
+          unblock.resolve(cwd)
+          await expect(opening).rejects.toHaveProperty("name", "AbortError")
+          await f.bridge["sessions"].get(f.sid)?.startLock
+          expect((await relay).isError).toBe(true)
+        } else {
+          const tail = await f.primary(messages)
+          expect((await relay).isError).toBe(false)
+          p.promptCalls[n].resolve({ stopReason: "end_turn" })
+          expectStop(await readAll(tail.stream))
+          expectRetired(f)
+        }
+      }
+      if (mode !== "missing") expectRetired(f)
+      expect(f.store.get(key(f))).toEqual(prior)
+      await reload(f, prior.id)
+    }))
+
+  test.each(["success", "rollback"])("legacy marker cleanup follows only a confirmed split commit: %s", mode =>
+    withPluginFixture(async f => {
+      const prior = await seed(f, true)
+      const marker = `antigravity-acp:handoff:${f.sid}`
+      const pair = { profile: (prior as any).profile, id: prior.id }
+      f.store.set(key(f), pair)
+      f.store.set(marker, prior.id)
+      const { stream } = await legacy(f)
+      const p = f.procs.at(-1)!
+      const n = await finishHistory(p)
+      await waitFor(() => p.promptCalls.length > n)
+      expect(f.store.get(marker)).toBe(prior.id)
+      if (mode === "rollback") {
+        const storage = (f.bridge as any).ctx.storage
+        const set = storage.set
+        storage.set = (k: string, v: any) => Effect.tap(set(k, v), () =>
+          k === key(f) && v.id !== prior.id ? Effect.fail(new Error("write landed but failed")) : Effect.void)
+      }
+      p.promptCalls[n].resolve({ stopReason: "end_turn" })
+      const parts = await readAll(stream)
+      if (mode === "success") {
+        expectStop(parts)
+        expect(f.store.has(marker)).toBe(false)
+      } else {
+        expectApiFailure(parts, 502, /could not be saved/i)
+        expect(f.store.get(key(f))).toEqual(pair)
+        expect(f.store.get(marker)).toBe(prior.id)
+      }
+    }))
+
+  test("tool readers wait abortably for delayed split publication and its detached answer", () =>
+    withPluginFixture(async f => {
+      const { stream } = await legacy(f)
+      const p = f.procs[0]
+      const n = await finishHistory(p)
+      await waitFor(() => p.promptCalls.length > n)
+      const relay = p.wire.execute()
+      const call = (await readAll(stream)).find(part => part.type === "tool-call")!
+      const s = f.bridge["sessions"].get(f.sid)!
+      const turn = s.activeTurn!
+      const storage = (f.bridge as any).ctx.storage
+      const set = storage.set
+      const gate = Promise.withResolvers<void>()
+      const entered = Promise.withResolvers<void>()
+      storage.set = (k: string, v: unknown) => Effect.flatMap(Effect.promise(() => {
+        entered.resolve()
+        return gate.promise
+      }), () => set(k, v))
+      p.send({ sessionUpdate: "agent_message_chunk", content: text("detached answer") })
+      p.promptCalls[n].resolve({ stopReason: "end_turn" })
+      await waitFor(() => turn.promptSettled)
+      // Exercise the detached terminal path without closing the process:
+      // transport retirement itself invalidates the candidate binding.
+      f.bridge["finalizeTurnStop"](s, turn)
+      try {
+        await within(entered.promise, 500, "detached publication")
+        expect((await relay).isError).toBe(true)
+        const opts = { toolCallId: call.toolCallId }
+        const abort = new AbortController()
+        const waiting = f.open({ ...opts, abortSignal: abort.signal })
+        await tick()
+        abort.abort()
+        await expect(waiting).rejects.toHaveProperty("name", "AbortError")
+        let settled = false
+        const result = f.open(opts).then(r => { settled = true; return readAll(r.stream) })
+        await tick()
+        expect(settled).toBe(false)
+        gate.resolve()
+        const parts = await within(result, 500, "detached result")
+        expectStop(parts)
+        expect(parts.filter(part => part.type === "text-delta").map(part => part.delta)).toEqual(["detached answer"])
+        expect(s.detachedStops).toBeUndefined()
+        expect(p.promptCalls).toHaveLength(n + 1)
+      } finally { gate.resolve() }
+    }))
+
+  test("a successful legacy replay publishes once and restarts thin", () =>
+    withPluginFixture(async f => {
+      const { stream } = await legacy(f)
+      const p = f.procs[0]
+      const n = await finishHistory(p)
+      await waitFor(() => p.promptCalls.length > n)
+      expect(f.store.has(key(f))).toBe(false)
+      p.promptCalls[n].resolve({ stopReason: "end_turn" })
+      expectStop(await readAll(stream))
+      const id = p.promptCalls[n].sessionId
+      expect(f.store.get(key(f))).toMatchObject({ id, handoff: false })
+      p.exit()
+      await tick()
+      await reload(f, id)
+    }))
+
+  test.each(["config", "abort", "cancel"])("%s during the final directory check cannot publish or dispatch", mode =>
+    withPluginFixture(async f => {
+      const prior = await seed(f)
+      const controller = new AbortController()
+      const { stream } = await f.lm.doStream({ ...await f.context(rows, durable(rows)), abortSignal: controller.signal })
+      const p = f.procs.at(-1)!
+      const entered = Promise.withResolvers<void>()
+      const gate = Promise.withResolvers<string>()
+      const original = f.bridge["sessionDirectory"]
+      f.bridge["sessionDirectory"] = async () => { entered.resolve(); return gate.promise }
+      const n = await finishHistory(p)
+      await within(entered.promise, 500, "directory")
+      if (mode === "config") p.send({ sessionUpdate: "current_mode_update", currentModeId: "plan" })
+      else if (mode === "abort") controller.abort()
+      else await stream.cancel()
+      f.bridge["sessionDirectory"] = original
+      gate.resolve(cwd)
+      if (mode !== "cancel") expect((await within(readAll(stream), 500, "invalidated")).at(-1)?.type).toBe("error")
+      await tick()
+      expect(p.promptCalls).toHaveLength(n)
+      expect(f.store.get(key(f))).toEqual(prior)
+      await reload(f, prior.id)
+    }))
+
+  test.each(["abort", "cancel", "reset", "delete", "config", "dispose"])("%s during delayed publication cannot resurrect a replacement", mode =>
+    withPluginFixture(async f => {
+      const prior = await seed(f)
+      const controller = new AbortController()
+      const { stream } = await f.lm.doStream({ ...await f.context(rows, durable(rows)), abortSignal: controller.signal })
+      const p = f.procs.at(-1)!
+      const storage = (f.bridge as any).ctx.storage
+      const original = storage.set
+      const gate = Promise.withResolvers<void>()
+      let writes = 0
+      storage.set = (k: string, v: any) => {
+        if (k !== key(f) || v.id === prior.id) return original(k, v)
+        writes++
+        return Effect.flatMap(Effect.promise(() => gate.promise), () => original(k, v))
+      }
+      const n = await finishHistory(p)
+      await waitFor(() => !!writes || p.promptCalls.length > n)
+      try {
+        expect(writes).toBe(0) // no vulnerable write window before dispatch
+        expect(p.promptCalls[n].blocks).toEqual(live.content)
+        p.promptCalls[n].resolve({ stopReason: "end_turn" })
+        await waitFor(() => writes > 0)
+        expect(f.store.get(key(f))).toEqual(prior)
+        const late = ["reset", "delete", "dispose"].includes(mode) ? f.lm.doStream({
+          headers: { "x-opencode-session-id": f.sid },
+          prompt: [{ role: "tool", content: [{ type: "tool-result", toolCallId: "late", toolName: "execute",
+            output: { type: "text", value: "done" } }] }],
+        }) : undefined
+        let shutdown: Promise<unknown> | undefined
+        if (mode === "abort") controller.abort()
+        if (mode === "cancel") await stream.cancel()
+        if (mode === "reset") shutdown = f.bridge.resetSession(f.sid)
+        if (mode === "delete") shutdown = f.bridge.deleteSession(f.sid)
+        if (mode === "dispose") shutdown = f.bridge.disposeAll()
+        if (mode === "config") p.send({ sessionUpdate: "current_mode_update", currentModeId: "plan" })
+        const queued = mode === "cancel" ? reload(f, prior.id) : undefined
+        if (queued) {
+          await tick()
+          expect(f.procs).toHaveLength(2)
+        }
+        gate.resolve()
+        await shutdown
+        if (late) expect((await readAll((await late).stream)).at(-1)).toMatchObject({
+          finishReason: { raw: mode === "dispose" ? "plugin_disposed" : "stale_request" },
+        })
+        if (mode !== "cancel") await within(readAll(stream), 500, "invalidated write")
+        await f.bridge["sessions"].get(f.sid)?.startLock
+        expect(f.store.get(key(f))).toEqual(mode === "reset" || mode === "delete" ? undefined : prior)
+        expect(p.promptCalls).toHaveLength(n + 1)
+        if (queued) await queued
+        else if (!shutdown) await reload(f, prior.id)
+      } finally { gate.resolve() }
+    }))
+})
 
 test("batch4: aborting session/fork releases the start lock and allows reset", async () => {
   const entered = Promise.withResolvers<void>()

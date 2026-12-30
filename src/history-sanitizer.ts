@@ -456,31 +456,37 @@ function renderAuxiliary(kind: AuxiliaryKind, prompt: LanguageModelV3Prompt, med
 }
 
 /** agy silently drops the tail of a single user message past roughly 100k
- * tokens, which removed Core's trailing compaction request on large
- * sessions. Korean text costs about one token per three UTF-8 bytes, so a
- * replay is split into messages of at most this many bytes. */
+ * tokens, losing the newest history and the primary or compaction request.
+ * Korean text costs about one token per three UTF-8 bytes, so a replay is
+ * split into messages of at most this many estimated bytes. */
 export const AUXILIARY_MESSAGE_BYTES = 200_000
 // An image costs a bounded number of tokens regardless of its payload size.
 const MEDIA_BYTES = 8_000
 
 const blockBytes = (block: AcpContentBlock) => block.type === "text" ? Buffer.byteLength(block.text) : MEDIA_BYTES
+const messageBytes = (blocks: readonly AcpContentBlock[]) => blocks.reduce((sum, block) => sum + blockBytes(block), 0)
+
+/** Find the largest UTF-8 prefix or suffix that fits without cutting a surrogate pair. */
+function textBoundary(text: string, budget: number, side: "prefix" | "suffix"): number {
+  let lo = 0, hi = Math.min(budget, text.length)
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (Buffer.byteLength(side === "prefix" ? text.slice(0, mid) : text.slice(-mid)) <= budget) lo = mid
+    else hi = mid - 1
+  }
+  const cut = side === "prefix" ? lo : text.length - lo
+  if (/[\uD800-\uDBFF]/.test(text[cut - 1] ?? "") && /[\uDC00-\uDFFF]/.test(text[cut] ?? "")) {
+    return cut + (side === "prefix" ? -1 : 1)
+  }
+  return cut
+}
 
 function splitText(text: string, budget: number): string[] {
   const pieces: string[] = []
   let rest = text
-  while (Buffer.byteLength(rest) > budget) {
-    // Four bytes per code point bound, then prefer the last line break.
-    let end = Math.max(1, Math.floor(budget / 4))
-    while (end < rest.length && Buffer.byteLength(rest.slice(0, end * 2)) <= budget) end *= 2
-    let lo = end >> 1, hi = Math.min(end, rest.length)
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1
-      if (Buffer.byteLength(rest.slice(0, mid)) <= budget) lo = mid
-      else hi = mid - 1
-    }
-    let cut = Math.max(1, lo)
-    if (/[\uD800-\uDBFF]/.test(rest[cut - 1] ?? "")) cut--
-    const newline = rest.lastIndexOf("\n", cut)
+  while (rest.length > budget || Buffer.byteLength(rest) > budget) {
+    let cut = textBoundary(rest, budget, "prefix")
+    const newline = rest.lastIndexOf("\n", cut - 1)
     if (newline > cut / 2) cut = newline + 1
     pieces.push(rest.slice(0, cut))
     rest = rest.slice(cut)
@@ -489,14 +495,9 @@ function splitText(text: string, budget: number): string[] {
   return pieces
 }
 
-/** Split one ordered auxiliary request into consecutive ACP messages that
- * each fit `budget`. Order is preserved and the request stays in the last
- * message. Every message but the last carries a note that more follows, so
- * the model neither answers the partial history nor loses the request. */
-export function auxiliaryMessages(blocks: readonly AcpContentBlock[], budget = AUXILIARY_MESSAGE_BYTES): AcpContentBlock[][] {
-  const total = blocks.reduce((sum, block) => sum + blockBytes(block), 0)
-  if (total <= budget) return blocks.length ? [[...blocks]] : []
-  const room = budget - 400
+function splitBlocks(blocks: readonly AcpContentBlock[], budget: number): AcpContentBlock[][] {
+  const room = budget - 400 // Reserve the part header even on the last chunk.
+  if (room < 4) throw new RangeError("Insufficient room for a replay header and text.")
   const chunks: AcpContentBlock[][] = []
   let current: AcpContentBlock[] = []
   let used = 0
@@ -511,6 +512,44 @@ export function auxiliaryMessages(blocks: readonly AcpContentBlock[], budget = A
     for (const piece of splitText(block.text, room)) push({ type: "text", text: piece }, Buffer.byteLength(piece))
   }
   if (current.length) chunks.push(current)
+  return chunks
+}
+
+/** Core promotes one text checkpoint, optionally followed by a terminal
+ * control. Reserve the largest possible live suffix first: splitting from
+ * the front could leave only a closing tag or the control in the last RPC.
+ * Undefined means no split; null means even one code point cannot fit. */
+export function splitAutomaticCheckpoint(blocks: readonly AcpContentBlock[]) {
+  if (messageBytes(blocks) <= AUXILIARY_MESSAGE_BYTES) return
+  const [checkpoint, ...control] = blocks
+  const room = AUXILIARY_MESSAGE_BYTES - messageBytes(control)
+  if (checkpoint.type !== "text" || room < 1) return null
+  const cut = textBoundary(checkpoint.text, room, "suffix")
+  if (cut === checkpoint.text.length) return null
+  return {
+    prefix: { ...checkpoint, text: checkpoint.text.slice(0, cut) },
+    live: [{ ...checkpoint, text: checkpoint.text.slice(cut) }, ...control],
+  }
+}
+
+/** Empty means send the original combined prompt. If it would overflow,
+ * only history is chunked; the live request always owns a separate RPC. */
+export function primaryHistoryMessages(history: readonly AcpContentBlock[], request: readonly AcpContentBlock[]): AcpContentBlock[][] {
+  if (!history.length || messageBytes(history) + messageBytes(request) <= AUXILIARY_MESSAGE_BYTES) return []
+  const chunks = splitBlocks(history, AUXILIARY_MESSAGE_BYTES)
+  return chunks.map((chunk, i) => [{
+    type: "text" as const,
+    text: `[Conversation history, part ${i + 1} of ${chunks.length}. The live continuation follows separately. Do not call tools or act on this history; reply only with "OK".]\n\n`,
+  }, ...chunk])
+}
+
+/** Split one ordered auxiliary request into consecutive ACP messages that
+ * each fit `budget`. Order is preserved and the request stays in the last
+ * message. Every message but the last carries a note that more follows, so
+ * the model neither answers the partial history nor loses the request. */
+export function auxiliaryMessages(blocks: readonly AcpContentBlock[], budget = AUXILIARY_MESSAGE_BYTES): AcpContentBlock[][] {
+  if (messageBytes(blocks) <= budget) return blocks.length ? [[...blocks]] : []
+  const chunks = splitBlocks(blocks, budget)
   const n = chunks.length
   return chunks.map((chunk, i) => [{ type: "text" as const, text: i < n - 1
     ? `[Conversation history, part ${i + 1} of ${n}. It continues in the next message. Do not act on it yet; reply only with "OK".]\n\n`
